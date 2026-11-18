@@ -56,12 +56,13 @@ class load(object):
         'code': 'petit',
         'petit_vmr': False,
         'matern_eps': 0.01,
+        'star_effective_temperature': None,
     }
 
     def __init__(self, wavelength=None, depth=None, depth_err=None, wav_band=None, res_func=None, priors=None, mode=None,\
                  pressure_range=None, pressure_points=None, wavelength_range=None, filling_species=None, filling_line=None,\
                  cia=None, rayleigh_species=None, resolution='c-k', lbl_line_sampling=None, code=None, petit_vmr=None,\
-                 LM_regressors=None, GP_regressors=None, NLM=None, pout=None, pin=None, matern_eps=None, verbose=False):
+                 LM_regressors=None, GP_regressors=None, NLM=None, pout=None, pin=None, matern_eps=None, star_effective_temperature=None, verbose=False):
         # Normal runs save wavelength-space inputs and per-instrument modes.
         # Forward runs only need priors and output location.
         # Model settings (pressure grid, filling/CIA/Rayleigh species, etc.) are saved in setup.txt for every run;
@@ -78,6 +79,7 @@ class load(object):
             'code': code,
             'petit_vmr': petit_vmr,
             'matern_eps': matern_eps,
+            'star_effective_temperature': star_effective_temperature
         }
 
         self.wavelength = wavelength
@@ -115,6 +117,10 @@ class load(object):
         self._nlm_file = 'nlm.txt'
         self._nlm_func_file = 'nlm_functions.pkl'
         self.verbose = verbose
+
+        ## If mode is emission then the user need to provide the star's effective temperature.
+        if ( self.mode == 'forward-emission' or self.mode == 'emission' ) and self.star_effective_temperature is None:
+            raise ValueError('Forward emission mode requires the star\'s effective temperature.')
 
         if self.pin is not None:
             # Rerun mode: restore everything from the saved files.
@@ -963,7 +969,9 @@ class load(object):
                                                                     line_opacity_mode=self.data_dict[ self.instruments[i] ]['opacity_mode'],
                                                                     line_by_line_opacity_sampling=self.lbl_line_sampling,
                                                                     ## Temperature profile function
-                                                                    model_functions_map={'temperatures': self.data_dict[ self.instruments[i] ]['temperature_profile_func']}
+                                                                    model_functions_map={'temperatures': self.data_dict[ self.instruments[i] ]['temperature_profile_func']},
+                                                                    ## Stellar effective temperature
+                                                                    star_effective_temperature=self.star_effective_temperature
                                                                     )
                 else:
                     raise NotImplementedError(f"Currently only petitRADTRANS is supported for models. Unsupported code: {self.code}")
@@ -2126,6 +2134,25 @@ class model(object):
                                 forward_wav_model, forward_spec_model = self.models[ins].calculate_spectrum(mode='transmission', rebin=rebin, convolve=self.convolve)
                             self.model_spec[ins]['wavelength'] = ( forward_wav_model[0,:] * u.cm ).to(u.micron).value
                             self.model_spec[ins]['spectrum'] = ( ( forward_spec_model[0,:] / rst_cm )**2 ) * 1e6
+                        else:
+                            self.model_spec[ins]['wavelength'], self.model_spec[ins]['spectrum'] = np.copy(self.data.wavelength[ins]), np.ones(len(self.data.wavelength[ins]))
+
+                    elif self.data_dict[ins]['petitEmiss']:
+                        if self.modelOK:
+                            ## We need some more parameters to calculate the emission spectrum
+                            self.models[ins].model_parameters['star_radius'] = rst_cm
+                            self.models[ins].model_parameters['system_distance'] = ( 1 * u.pc ).to(u.cm).value
+                            self.models[ins].model_parameters['is_around_star'] = True
+                            self.models[ins].model_parameters['is_observed'] = True
+                            self.models[ins].model_parameters['orbit_semi_major_axis'] = ( 0.01 * u.au ).to(u.cm).value
+
+                            with warnings.catch_warnings():
+                                if self.composition is not None:
+                                    ## All species are imposed with mass fractions summing to 1; pRT warns about sums < 1 at the 1e-16 level.
+                                    warnings.filterwarnings('ignore', message='the sum of mass mixing ratios')
+                                forward_wav_model, forward_spec_model = self.models[ins].calculate_spectrum(mode='emission', rebin=rebin, convolve=self.convolve, scale=True)
+                            self.model_spec[ins]['wavelength'] = ( forward_wav_model[0,:] * u.cm ).to(u.micron).value
+                            self.model_spec[ins]['spectrum'] = forward_spec_model[0,:] * 1e6
                         else:
                             self.model_spec[ins]['wavelength'], self.model_spec[ins]['spectrum'] = np.copy(self.data.wavelength[ins]), np.ones(len(self.data.wavelength[ins]))
 
