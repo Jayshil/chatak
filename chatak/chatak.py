@@ -832,6 +832,16 @@ class load(object):
                         else:
                             raise NotImplementedError(f"Madhusudhan & Seager (2009) temperature profile is currently only implemented for petitRADTRANS. Unsupported code: {self.code}")
 
+                if pri[0:5].lower() == 'alpha':
+                    if ( self.instruments[i] in pri.split('_') ) or ( len(pri.split('_')) == 1 ):
+                        if self.code == 'petit':
+                            self.data_dict[ self.instruments[i] ]['temperature_profile'] = 'powerlaw'
+                            self.data_dict[ self.instruments[i] ]['temperature_profile_func'] = TP_power_law
+                            if self.verbose:
+                                print(f"Setting petitRADTRANS power-law temperature profile for instrument {self.instruments[i]}.")
+                        else:
+                            raise NotImplementedError(f"Power-law temperature profile is currently only implemented for petitRADTRANS. Unsupported code: {self.code}")
+
                         
                 if pri[0:4].lower() == 'line':
                     ## This means that the prior is for a line species.
@@ -1531,6 +1541,22 @@ class model(object):
                         self.tp_inames[ins] = ''
                     else:
                         raise Exception('Prior for log10p1 is not properly defined: must be, e.g., log10p1, log10p1_inst or log10p1_inst1_inst2. Currently is '+pri)
+
+                if pri[0:5].lower() == 'alpha':
+                    vec = pri.split('_')
+                    if len(vec) > 2:
+                        ## This means that the prior is instrument-dependent (joint for multiple instruments).
+                        if ins in vec:
+                            self.tp_inames[ins] = '_' + '_'.join(vec[1:])
+                    elif len(vec) == 2:
+                        ## This means that the prior is instrument-dependent (specific to a single instrument).
+                        if ins in vec:
+                            self.tp_inames[ins] = '_' + vec[1]
+                    elif len(vec) == 1:
+                        ## This means that the prior is global (not instrument-dependent).
+                        self.tp_inames[ins] = ''
+                    else:
+                        raise Exception('Prior for alpha is not properly defined: must be, e.g., alpha, alpha_inst or alpha_inst1_inst2. Currently is '+pri)
                 
                 if pri[0:7].lower() == 'hazefac':
                     vec = pri.split('_')
@@ -1978,6 +2004,10 @@ class model(object):
                             self.models[ins].model_parameters['b2'] = parameter_values['b2' + self.tp_inames[ins] ]
                         except:
                             self.models[ins].model_parameters['b2'] = 0.5
+
+                    elif self.data_dict[ins]['temperature_profile'] == 'powerlaw':
+                        self.models[ins].model_parameters['T0'] = parameter_values['T0' + self.tp_inames[ins] ]
+                        self.models[ins].model_parameters['alpha'] = parameter_values['alpha' + self.tp_inames[ins] ]
                         
 
                     if rebin:
