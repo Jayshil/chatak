@@ -842,6 +842,36 @@ class load(object):
                         else:
                             raise NotImplementedError(f"Power-law temperature profile is currently only implemented for petitRADTRANS. Unsupported code: {self.code}")
 
+                if pri[0:5].lower() == 'tgrad':
+                    if ( self.instruments[i] in pri.split('_') ) or ( len(pri.split('_')) == 1 ):
+                        if self.code == 'petit':
+                            self.data_dict[ self.instruments[i] ]['temperature_profile'] = 'tgrad'
+                            self.data_dict[ self.instruments[i] ]['temperature_profile_func'] = TP_gradient
+                            if self.verbose:
+                                print(f"Setting petitRADTRANS temperature gradient profile for instrument {self.instruments[i]}.")
+                        else:
+                            raise NotImplementedError(f"Temperature gradient profile is currently only implemented for petitRADTRANS. Unsupported code: {self.code}")
+
+                if pri[0:3].lower() == 'tcs':
+                    if ( self.instruments[i] in pri.split('_') ) or ( len(pri.split('_')) == 1 ):
+                        if self.code == 'petit':
+                            self.data_dict[ self.instruments[i] ]['temperature_profile'] = 'tcs'
+                            self.data_dict[ self.instruments[i] ]['temperature_profile_func'] = TP_cubic_spline
+                            if self.verbose:
+                                print(f"Setting petitRADTRANS cubic spline temperature profile for instrument {self.instruments[i]}.")
+                        else:
+                            raise NotImplementedError(f"Cubic spline temperature profile is currently only implemented for petitRADTRANS. Unsupported code: {self.code}")
+
+                if pri[0:3].lower() == 'tls':
+                    if ( self.instruments[i] in pri.split('_') ) or ( len(pri.split('_')) == 1 ):
+                        if self.code == 'petit':
+                            self.data_dict[ self.instruments[i] ]['temperature_profile'] = 'tls'
+                            self.data_dict[ self.instruments[i] ]['temperature_profile_func'] = TP_linear_interpolation
+                            if self.verbose:
+                                print(f"Setting petitRADTRANS linear interpolation temperature profile for instrument {self.instruments[i]}.")
+                        else:
+                            raise NotImplementedError(f"Linear interpolation temperature profile is currently only implemented for petitRADTRANS. Unsupported code: {self.code}")
+
                         
                 if pri[0:4].lower() == 'line':
                     ## This means that the prior is for a line species.
@@ -1557,6 +1587,54 @@ class model(object):
                         self.tp_inames[ins] = ''
                     else:
                         raise Exception('Prior for alpha is not properly defined: must be, e.g., alpha, alpha_inst or alpha_inst1_inst2. Currently is '+pri)
+
+                if pri[0:5].lower() == 'tgrad':
+                    vec = pri.split('_')
+                    if len(vec) > 2:
+                        ## This means that the prior is instrument-dependent (joint for multiple instruments).
+                        if ins in vec:
+                            self.tp_inames[ins] = '_' + '_'.join(vec[1:])
+                    elif len(vec) == 2:
+                        ## This means that the prior is instrument-dependent (specific to a single instrument).
+                        if ins in vec:
+                            self.tp_inames[ins] = '_' + vec[1]
+                    elif len(vec) == 1:
+                        ## This means that the prior is global (not instrument-dependent).
+                        self.tp_inames[ins] = ''
+                    else:
+                        raise Exception('Prior for Tgrad is not properly defined: must be, e.g., Tgrad0, Tgrad0_inst or Tgrad0_inst1_inst2. Currently is '+pri)
+
+                if pri[0:3].lower() == 'tcs':
+                    vec = pri.split('_')
+                    if len(vec) > 2:
+                        ## This means that the prior is instrument-dependent (joint for multiple instruments).
+                        if ins in vec:
+                            self.tp_inames[ins] = '_' + '_'.join(vec[1:])
+                    elif len(vec) == 2:
+                        ## This means that the prior is instrument-dependent (specific to a single instrument).
+                        if ins in vec:
+                            self.tp_inames[ins] = '_' + vec[1]
+                    elif len(vec) == 1:
+                        ## This means that the prior is global (not instrument-dependent).
+                        self.tp_inames[ins] = ''
+                    else:
+                        raise Exception('Prior for Tcs is not properly defined: must be, e.g., Tcs0, Tcs0_inst or Tcs0_inst1_inst2. Currently is '+pri)
+
+                if pri[0:3].lower() == 'tls':
+                    vec = pri.split('_')
+                    if len(vec) > 2:
+                        ## This means that the prior is instrument-dependent (joint for multiple instruments).
+                        if ins in vec:
+                            self.tp_inames[ins] = '_' + '_'.join(vec[1:])
+                    elif len(vec) == 2:
+                        ## This means that the prior is instrument-dependent (specific to a single instrument).
+                        if ins in vec:
+                            self.tp_inames[ins] = '_' + vec[1]
+                    elif len(vec) == 1:
+                        ## This means that the prior is global (not instrument-dependent).
+                        self.tp_inames[ins] = ''
+                    else:
+                        raise Exception('Prior for Tls is not properly defined: must be, e.g., Tls0, Tls0_inst or Tls0_inst1_inst2. Currently is '+pri)
                 
                 if pri[0:7].lower() == 'hazefac':
                     vec = pri.split('_')
@@ -2008,6 +2086,30 @@ class model(object):
                     elif self.data_dict[ins]['temperature_profile'] == 'powerlaw':
                         self.models[ins].model_parameters['T0'] = parameter_values['T0' + self.tp_inames[ins] ]
                         self.models[ins].model_parameters['alpha'] = parameter_values['alpha' + self.tp_inames[ins] ]
+
+                    elif self.data_dict[ins]['temperature_profile'] == 'tgrad':
+                        self.models[ins].model_parameters['Tbottom'] = parameter_values['Tbottom' + self.tp_inames[ins] ]
+                        self.models[ins].model_parameters['Ptop'] = parameter_values['Ptop' + self.tp_inames[ins] ]
+                        ## Let's create an array to save all gradiets (doesn't matter how many)
+                        tgradients = []
+                        for param in parameter_values:
+                            if param.startswith('Tgrad'):
+                                tgradients.append(parameter_values[param])
+                        self.models[ins].model_parameters['gradients'] = np.array(tgradients)
+
+                    elif self.data_dict[ins]['temperature_profile'] == 'tcs':
+                        tcs_values = []
+                        for param in parameter_values:
+                            if param.startswith('Tcs'):
+                                tcs_values.append(parameter_values[param])
+                        self.models[ins].model_parameters['T_points'] = np.array(tcs_values)
+
+                    elif self.data_dict[ins]['temperature_profile'] == 'tls':
+                        tls_values = []
+                        for param in parameter_values:
+                            if param.startswith('Tls'):
+                                tls_values.append(parameter_values[param])
+                        self.models[ins].model_parameters['T_points'] = np.array(tls_values)
                         
 
                     if rebin:
