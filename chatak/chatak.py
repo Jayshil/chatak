@@ -1061,7 +1061,7 @@ class fit(object):
 
                     d_args = {}
                     d_args['bound'] = 'multi'
-                    d_args['sample'] = 'rwalk' if nfree < 20 else 'rslice'
+                    d_args['sample'] = 'rslice'
                     d_args['nlive'] = self.n_live_points
                     # Match them with kwargs (kwargs take preference):
                     for arg in args:
@@ -1113,7 +1113,7 @@ class fit(object):
 
                     d_args = {}
                     d_args['bound'] = 'multi'
-                    d_args['sample'] = 'rwalk' if nfree < 20 else 'rslice'
+                    d_args['sample'] = 'rslice'
                     d_args['nlive'] = self.n_live_points
                     # Match them with kwargs:
                     for arg in args:
