@@ -156,3 +156,107 @@ def TP_linear_interpolation(pressures, T_points, **kwargs):
     pressure_pt = np.linspace( np.min(np.log10(pressures)), np.max(np.log10(pressures)), len(T_points) )
     interp = interp1d(pressure_pt, T_points, kind='linear', fill_value='extrapolate')
     return interp( np.log10(pressures) )
+
+# --------------------- Band integration over instrument response functions
+# Follows BeAR (Kitzmann et al.): the model spectrum is multiplied by the response function (optionally weighted
+# by wavelength for photon-counting detectors) and integrated with the trapezoidal rule over each bin:
+#     photon-counting : F_bin = int F T lambda dlambda / int T lambda dlambda
+#     energy-counting : F_bin = int F T dlambda / int T dlambda
+# Spectroscopic bin edges are the midpoints between neighbouring bin centres (outer edges extended by half of the
+# adjacent spacing); a photometric band covers the full non-zero extent of its response function.
+
+def bin_edges_from_centres(wavelength):
+    """Lower and upper bin edges (same order as the input) from bin centres, using the midpoints between
+    neighbouring centres. The outer edges are extended by half of the adjacent spacing."""
+    wav = np.asarray(wavelength, dtype=float)
+    if wav.ndim != 1 or len(wav) < 2:
+        raise ValueError('At least two wavelength points are needed to compute the bin edges.')
+    d = np.diff(wav)
+    if not ( np.all(d > 0) or np.all(d < 0) ):
+        raise ValueError('Wavelengths must be strictly monotonic to compute the bin edges.')
+    edges = np.concatenate([ [wav[0] - 0.5 * d[0]], 0.5 * ( wav[1:] + wav[:-1] ), [wav[-1] + 0.5 * d[-1]] ])
+    return np.minimum(edges[:-1], edges[1:]), np.maximum(edges[:-1], edges[1:])
+
+
+def response_extent(wav_band, res_func):
+    """Wavelength range over which the response function is non-zero (including the bracketing zero points)."""
+    wb, rf = np.asarray(wav_band, dtype=float), np.asarray(res_func, dtype=float)
+    nonzero = np.where(rf > 0)[0]
+    if len(nonzero) == 0:
+        raise ValueError('Response function is zero everywhere.')
+    i0, i1 = max(nonzero[0] - 1, 0), min(nonzero[-1] + 1, len(wb) - 1)
+    return wb[i0], wb[i1]
+
+
+def trapezoid_weights(x, a, b):
+    """Weights w (same length as the ascending grid x) such that sum(w * g) is the trapezoidal integral, from a to b,
+    of the linear interpolant of g sampled on x. The integration range is clipped to the grid."""
+    n = len(x)
+    w = np.zeros(n)
+    a, b = max(a, x[0]), min(b, x[-1])
+    if b <= a:
+        return w
+    i0 = np.searchsorted(x, a, side='right')   # first grid point > a  (i0 >= 1)
+    i1 = np.searchsorted(x, b, side='left')    # first grid point >= b (i1 <= n-1)
+    inner = np.arange(i0, i1)
+    nodes = np.concatenate([ [a], x[inner], [b] ])
+    h = np.diff(nodes)
+    node_w = np.zeros(len(nodes))
+    node_w[:-1] += 0.5 * h
+    node_w[1:] += 0.5 * h
+    # Interior nodes are grid points
+    w[inner] += node_w[1:-1]
+    # End nodes are linear interpolations between neighbouring grid points
+    ta = ( a - x[i0 - 1] ) / ( x[i0] - x[i0 - 1] )
+    w[i0 - 1] += node_w[0] * ( 1. - ta )
+    w[i0] += node_w[0] * ta
+    tb = ( b - x[i1 - 1] ) / ( x[i1] - x[i1 - 1] )
+    w[i1 - 1] += node_w[-1] * ( 1. - tb )
+    w[i1] += node_w[-1] * tb
+    return w
+
+
+def band_integration_kernel(model_wavelength, lower, upper, wav_band=None, res_func=None, detector_type='photon',
+                            extra_weights=None, name=''):
+    """Un-normalised band-integration kernel K (scipy.sparse CSR, shape (nbins, len(model_wavelength))), with
+        K[i, j] = trapezoid weight of model point j in bin [lower_i, upper_i] * T_j * d_j * e_j
+    where T is the response function interpolated onto the model grid (zero outside), d = lambda for photon-counting
+    detectors (1 for energy-counting; 1 when no response function is given, as in BeAR), and e are optional extra
+    weights (e.g., the stellar flux). The band-averaged spectrum is then (K @ S) / (K @ 1).
+
+    Raises a ValueError for bins that receive no weight (e.g., outside the response function or the model grid),
+    and warns for bins that contain fewer than 3 model points (under-resolved)."""
+    from scipy import sparse
+
+    x = np.asarray(model_wavelength, dtype=float)
+    order = np.argsort(x)
+    xs = x[order]
+
+    if wav_band is not None:
+        T = np.interp(xs, np.asarray(wav_band, dtype=float), np.asarray(res_func, dtype=float), left=0., right=0.)
+        d = xs if detector_type == 'photon' else np.ones_like(xs)
+    else:
+        T, d = np.ones_like(xs), np.ones_like(xs)
+    e = np.ones_like(xs) if extra_weights is None else np.asarray(extra_weights, dtype=float)[order]
+    pointwise = T * d * e
+
+    rows, cols, vals = [], [], []
+    n_under_resolved = 0
+    for i, (a, b) in enumerate(zip(np.atleast_1d(lower), np.atleast_1d(upper))):
+        w = trapezoid_weights(xs, a, b) * pointwise
+        nz = np.nonzero(w)[0]
+        if len(nz) == 0 or np.sum(w) <= 0.:
+            raise ValueError(f'Bin {i} ([{a:.6f}, {b:.6f}] micron) of instrument {name} receives no weight: '
+                             'it lies outside the response function and/or the model wavelength grid.')
+        if np.sum( (xs > a) & (xs < b) ) < 3:
+            n_under_resolved += 1
+        rows.append(np.full(len(nz), i))
+        cols.append(order[nz])
+        vals.append(w[nz])
+
+    if n_under_resolved > 0:
+        print(f'Warning: {n_under_resolved} bin(s) of instrument {name} contain fewer than 3 model wavelength points; '
+              'the band integration is under-resolved (consider a higher model resolution).')
+
+    return sparse.csr_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))),
+                             shape=(len(np.atleast_1d(lower)), len(x)))

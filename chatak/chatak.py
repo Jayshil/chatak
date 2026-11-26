@@ -57,12 +57,28 @@ class load(object):
         'petit_vmr': False,
         'matern_eps': 0.01,
         'star_effective_temperature': None,
+        'photometric': None,
+        'detector_type': 'photon',
+        'stellar_weighting': False,
     }
 
     def __init__(self, wavelength=None, depth=None, depth_err=None, wav_band=None, res_func=None, priors=None, mode=None,\
                  pressure_range=None, pressure_points=None, wavelength_range=None, filling_species=None, filling_line=None,\
                  cia=None, rayleigh_species=None, resolution='c-k', lbl_line_sampling=None, code=None, petit_vmr=None,\
-                 LM_regressors=None, GP_regressors=None, NLM=None, pout=None, pin=None, matern_eps=None, star_effective_temperature=None, verbose=False):
+                 LM_regressors=None, GP_regressors=None, NLM=None, pout=None, pin=None, matern_eps=None, star_effective_temperature=None,\
+                 photometric=None, detector_type=None, stellar_weighting=None, verbose=False):
+        # Instrument response functions (wav_band [micron], res_func) are optional dicts with instrument names as keys.
+        # When provided for an instrument, the forward model is integrated over the response function within each data
+        # bin (bin edges are the midpoints between neighbouring wavelengths), following BeAR.
+        # photometric: instrument name(s) (str, list, or {ins: bool} dict, or True for all) whose data are photometric.
+        #              Each photometric instrument has exactly one data point, and its response function is mandatory;
+        #              the model is integrated over the full extent of the response function.
+        # detector_type: 'photon' (default; photon-counting, response weighted by wavelength) or 'energy'
+        #                (energy-counting), either a single string or a {ins: type} dict.
+        # stellar_weighting: if True (or a list/dict of transmission instruments), the transit depth is weighted by the
+        #                    stellar spectrum (PHOENIX at star_effective_temperature) during the band integration.
+        #                    Off by default. Emission spectra are always integrated as the ratio of the band-integrated
+        #                    planet and stellar fluxes.
         # Normal runs save wavelength-space inputs and per-instrument modes.
         # Forward runs only need priors and output location.
         # Model settings (pressure grid, filling/CIA/Rayleigh species, etc.) are saved in setup.txt for every run;
@@ -79,7 +95,10 @@ class load(object):
             'code': code,
             'petit_vmr': petit_vmr,
             'matern_eps': matern_eps,
-            'star_effective_temperature': star_effective_temperature
+            'star_effective_temperature': star_effective_temperature,
+            'photometric': photometric,
+            'detector_type': detector_type,
+            'stellar_weighting': stellar_weighting
         }
 
         self.wavelength = wavelength
@@ -146,6 +165,8 @@ class load(object):
             # Forward-model runs only need priors and an output directory.
             if any(value is not None for value in [wavelength, depth, depth_err, wav_band, res_func]):
                 raise ValueError('Forward mode does not use wavelength, depth, depth_err, wav_band, or res_func.')
+            if photometric or stellar_weighting:
+                raise ValueError('Forward mode does not use photometric or stellar_weighting.')
             if self.priors is None or self.pout is None:
                 raise ValueError('Forward mode requires priors and pout.')
             self._validate_priors()
@@ -204,8 +225,16 @@ class load(object):
     def _set_wavelength_ranges(self):
         ## Calculating the wavelength ranges for each instrument and saving them in the data dictionary.
         for ins in self.instruments:
-            self.data_dict[ins]['wav_min'] = np.min(self.wavelength[ins]) - ( 1.2 * np.median( np.diff( self.wavelength[ins] ) ) )
-            self.data_dict[ins]['wav_max'] = np.max(self.wavelength[ins]) + ( 1.2 * np.median( np.diff( self.wavelength[ins] ) ) )
+            if self.photometric.get(ins, False):
+                ## Photometric data: the model must cover the full (non-zero) extent of the response function.
+                lo, hi = response_extent(self.wav_band[ins], self.res_func[ins])
+                pad = 0.01 * ( hi - lo )
+                self.data_dict[ins]['wav_min'] = lo - pad
+                self.data_dict[ins]['wav_max'] = hi + pad
+            else:
+                ## Spectroscopic data: cover the outer bin edges (half of the spacing) with some margin.
+                self.data_dict[ins]['wav_min'] = np.min(self.wavelength[ins]) - ( 1.2 * np.median( np.abs( np.diff( self.wavelength[ins] ) ) ) )
+                self.data_dict[ins]['wav_max'] = np.max(self.wavelength[ins]) + ( 1.2 * np.median( np.abs( np.diff( self.wavelength[ins] ) ) ) )
 
     def _init_composition(self):
         ## Detect composition (clr/dirichlet, with optional metal fraction) priors on the line species and validate them.
@@ -291,31 +320,145 @@ class load(object):
             if self.resolution[ins] is not None and not isinstance(self.resolution[ins], (str, int, np.integer)):
                 raise TypeError(f'resolution for instrument {ins} must be a string or integer.')
 
-        if not isinstance(self.wav_band, dict) or not isinstance(self.res_func, dict):
-            raise TypeError('wav_band and res_func must be dict objects when provided.')
-
-        if len(self.wav_band) != 0 or len(self.res_func) != 0:
-            if set(self.wav_band.keys()) != set(self.res_func.keys()):
-                raise ValueError('wav_band and res_func must have identical instrument keys.')
-
-            # Every spectrum instrument must have a response-function entry.
-            missing_response = spec_keys - set(self.wav_band.keys())
-            if missing_response:
-                missing_list = ', '.join(sorted(missing_response))
-                raise ValueError(f'Missing response data for spectrum instruments: {missing_list}.')
-
-            for ins in self.wav_band:
-                wb = np.asarray(self.wav_band[ins], dtype=float)
-                rf = np.asarray(self.res_func[ins], dtype=float)
-                if not (wb.ndim == rf.ndim == 1):
-                    raise ValueError(f'Response arrays for instrument {ins} must be 1D.')
-                if len(wb) != len(rf):
-                    raise ValueError(f'wav_band/res_func length mismatch for instrument {ins}.')
-        else:
-            raise ValueError('wav_band and res_func are required for all instruments with spectrum data.')
-
+        self._validate_responses(spec_keys)
         self._validate_priors()
         self._validate_regressors()
+
+    def _normalize_instrument_flags(self, value, instrument_keys, name):
+        # Normalise a per-instrument boolean option given as None/bool, an instrument name, a list of names, or a dict.
+        instrument_keys = set(instrument_keys)
+        if value is None or value is False:
+            return {ins: False for ins in instrument_keys}
+        if value is True:
+            return {ins: True for ins in instrument_keys}
+        if isinstance(value, str):
+            value = [value]
+        if isinstance(value, (list, tuple, set)):
+            value = {ins: True for ins in value}
+        if not isinstance(value, dict):
+            raise TypeError(f'{name} must be a bool, an instrument name, a list of instrument names, or a dict of booleans.')
+        unknown = set(value.keys()) - instrument_keys
+        if unknown:
+            raise ValueError(f'{name} has unknown instrument keys: {", ".join(sorted(unknown))}.')
+        for ins, flag in value.items():
+            if not isinstance(flag, (bool, np.bool_)):
+                raise TypeError(f'{name} value for instrument {ins} must be a bool.')
+        return {ins: bool(value.get(ins, False)) for ins in instrument_keys}
+
+    def _normalize_detector_type(self, value, instrument_keys):
+        # Detector type per instrument: 'photon' (default) or 'energy'.
+        instrument_keys = set(instrument_keys)
+        if value is None:
+            value = 'photon'
+        if isinstance(value, str):
+            value = {ins: value for ins in instrument_keys}
+        if not isinstance(value, dict):
+            raise TypeError("detector_type must be 'photon', 'energy', or a dict of these with instrument names as keys.")
+        unknown = set(value.keys()) - instrument_keys
+        if unknown:
+            raise ValueError(f'detector_type has unknown instrument keys: {", ".join(sorted(unknown))}.')
+        normalized = {}
+        for ins in instrument_keys:
+            det = str(value.get(ins, 'photon')).lower()
+            if det not in ['photon', 'energy']:
+                raise ValueError(f"detector_type for instrument {ins} must be 'photon' or 'energy', not {value[ins]}.")
+            normalized[ins] = det
+        return normalized
+
+    def _validate_responses(self, spec_keys):
+        # Validate the optional response functions, and the photometric / detector_type / stellar_weighting options.
+        if self.wav_band is None and self.res_func is None:
+            self.wav_band, self.res_func = {}, {}
+        if not isinstance(self.wav_band, dict) or not isinstance(self.res_func, dict):
+            raise TypeError('wav_band and res_func must be dict objects when provided.')
+        if set(self.wav_band.keys()) != set(self.res_func.keys()):
+            raise ValueError('wav_band and res_func must have identical instrument keys.')
+        unknown = set(self.wav_band.keys()) - spec_keys
+        if unknown:
+            raise ValueError(f'wav_band/res_func have unknown instrument keys: {", ".join(sorted(unknown))}.')
+
+        for ins in list(self.wav_band.keys()):
+            wb = np.asarray(self.wav_band[ins], dtype=float)
+            rf = np.asarray(self.res_func[ins], dtype=float)
+            if not (wb.ndim == rf.ndim == 1):
+                raise ValueError(f'Response arrays for instrument {ins} must be 1D.')
+            if len(wb) != len(rf):
+                raise ValueError(f'wav_band/res_func length mismatch for instrument {ins}.')
+            if len(wb) < 2:
+                raise ValueError(f'Response function of instrument {ins} must have at least two points.')
+            if np.any(~np.isfinite(wb)) or np.any(~np.isfinite(rf)):
+                raise ValueError(f'Response function of instrument {ins} contains non-finite values.')
+            if np.any(rf < 0):
+                raise ValueError(f'Response function of instrument {ins} must be non-negative.')
+            # Sort to ascending wavelengths (as BeAR does); wavelengths must be unique.
+            order = np.argsort(wb)
+            wb, rf = wb[order], rf[order]
+            if np.any(np.diff(wb) <= 0):
+                raise ValueError(f'wav_band of instrument {ins} must not contain duplicate wavelengths.')
+            if np.sum( 0.5 * ( rf[1:] + rf[:-1] ) * np.diff(wb) ) <= 0:
+                raise ValueError(f'Response function of instrument {ins} must have a positive integral.')
+            self.wav_band[ins], self.res_func[ins] = wb, rf
+
+        self.photometric = self._normalize_instrument_flags(self.photometric, spec_keys, 'photometric')
+        self.detector_type = self._normalize_detector_type(self.detector_type, spec_keys)
+
+        # stellar_weighting only applies to transmission instruments (emission is always stellar-weighted).
+        if self.stellar_weighting is True:
+            self.stellar_weighting = [ins for ins in spec_keys if self.mode[ins] == 'transmission']
+        self.stellar_weighting = self._normalize_instrument_flags(self.stellar_weighting, spec_keys, 'stellar_weighting')
+        for ins, flag in self.stellar_weighting.items():
+            if flag and self.mode[ins] != 'transmission':
+                raise ValueError(f'stellar_weighting only applies to transmission instruments; {ins} is in {self.mode[ins]} mode '
+                                 '(emission spectra are always integrated as band-integrated planet flux / stellar flux).')
+        if any(self.stellar_weighting.values()) and self.star_effective_temperature is None:
+            raise ValueError('stellar_weighting requires star_effective_temperature.')
+
+        for ins in spec_keys:
+            nwav = len(self.wavelength[ins])
+            if self.photometric[ins]:
+                if ins not in self.wav_band:
+                    raise ValueError(f'Instrument {ins} is photometric: its response function (wav_band, res_func) must be provided.')
+                if nwav != 1:
+                    raise ValueError(f'Photometric instrument {ins} must have exactly one data point (one data point per filter); '
+                                     f'got {nwav}. Give each filter its own instrument name.')
+            else:
+                if nwav < 2:
+                    raise ValueError(f'Instrument {ins} has a single data point; if it is photometric, add it to photometric '
+                                     'and provide its response function.')
+                if ins in self.wav_band or self.stellar_weighting[ins]:
+                    # Bin edges are computed from the midpoints, so the wavelengths must be monotonic.
+                    lower, upper = bin_edges_from_centres(self.wavelength[ins])
+                    if ins in self.wav_band:
+                        # Every bin must overlap a non-zero part of the response function.
+                        wb, rf = self.wav_band[ins], self.res_func[ins]
+                        for a, b in zip(lower, upper):
+                            inside = rf[(wb > a) & (wb < b)]
+                            edge_vals = np.interp([a, b], wb, rf, left=0., right=0.)
+                            if np.max(np.concatenate([inside, edge_vals])) <= 0:
+                                raise ValueError(f'Data bin [{a:.6f}, {b:.6f}] micron of instrument {ins} lies where its '
+                                                 'response function is zero.')
+
+    def _instrument_flag(self, name, ins):
+        # Per-instrument boolean option (photometric, stellar_weighting); False when not normalised (e.g., forward runs).
+        value = getattr(self, name, None)
+        return bool(value.get(ins, False)) if isinstance(value, dict) else False
+
+    def band_integrated(self, ins):
+        # True if the forward model of this instrument is integrated with our own band integration (instead of pRT rebinning).
+        has_response = isinstance(self.wav_band, dict) and ( ins in self.wav_band )
+        return has_response or self._instrument_flag('photometric', ins) or self._instrument_flag('stellar_weighting', ins)
+
+    def get_stellar_spectrum(self):
+        # PHOENIX stellar spectrum (wavelength [micron], F_lambda [erg/s/cm^2/cm]) at star_effective_temperature.
+        # It is computed only once and cached (the PHOENIX table is read/downloaded only at the first call).
+        if getattr(self, '_stellar_spectrum', None) is None:
+            from petitRADTRANS.stellar_spectra.phoenix import phoenix_star_table
+            star_data, _ = phoenix_star_table.compute_spectrum(self.star_effective_temperature)
+            wav_cm, f_nu = star_data[:, 0], star_data[:, 1]
+            f_lambda = f_nu * con.c.cgs.value / wav_cm**2
+            order = np.argsort(wav_cm)
+            self._stellar_spectrum = ( ( wav_cm[order] * u.cm ).to(u.micron).value, f_lambda[order] )
+        return self._stellar_spectrum
 
     def _validate_regressors(self):
         # Validate the optional LM_regressors / GP_regressors / NLM inputs. Each may be provided
@@ -474,19 +617,24 @@ class load(object):
             '# wavelength_micron depth_ppm depth_err_ppm instrument mode resolution',
         )
 
-        response_rows = []
-        for ins in self.wav_band:
-            wb = np.asarray(self.wav_band[ins], dtype=float)
-            rf = np.asarray(self.res_func[ins], dtype=float)
-            # Response files keep the instrument label in the last column.
-            for i in range(len(wb)):
-                response_rows.append(f'{wb[i]:.16e} {rf[i]:.16e} {ins}')
+        # Response functions are optional, so the response file is only written when they are provided.
+        if len(self.wav_band) > 0:
+            response_rows = []
+            for ins in self.wav_band:
+                wb = np.asarray(self.wav_band[ins], dtype=float)
+                rf = np.asarray(self.res_func[ins], dtype=float)
+                # Response files keep the instrument label in the last column.
+                for i in range(len(wb)):
+                    response_rows.append(f'{wb[i]:.16e} {rf[i]:.16e} {ins}')
 
-        self._write_multicolumn_txt(
-            response_path,
-            response_rows,
-            '# wav_band_micron response_function instrument',
-        )
+            self._write_multicolumn_txt(
+                response_path,
+                response_rows,
+                '# wav_band_micron response_function instrument',
+            )
+        elif os.path.exists(response_path):
+            # Do not leave a stale response file from an earlier run in the same directory.
+            os.remove(response_path)
 
         self._save_regressors()
 
@@ -602,9 +750,6 @@ class load(object):
             self.instruments = []
             return
 
-        if not os.path.exists(response_path):
-            raise FileNotFoundError(f'Missing saved response data file: {response_path}')
-
         spec_rows = self._read_multicolumn_txt(spectrum_path, expected_cols=6)
         wavelength, depth, depth_err, mode, resolution = {}, {}, {}, {}, {}
         for row in spec_rows:
@@ -628,7 +773,8 @@ class load(object):
         self.resolution = {k: self._parse_resolution_value(v) for k, v in resolution.items()}
         self.instruments = sorted(self.wavelength.keys())
 
-        resp_rows = self._read_multicolumn_txt(response_path, expected_cols=3)
+        # The response file is optional (response functions are optional).
+        resp_rows = self._read_multicolumn_txt(response_path, expected_cols=3) if os.path.exists(response_path) else []
         wav_band, res_func = {}, {}
         for row in resp_rows:
             wb, rf, ins = row
@@ -741,6 +887,12 @@ class load(object):
 
             ### If there is GP, then we also initialise the GP object for this instrument.
             self.data_dict[ self.instruments[i] ]['noise_model'] = None#GaussianProcesses(self, instrument=self.instruments[i], matern_eps=self.matern_eps)
+
+            ### Band integration over the instrument response function (see load.__init__)
+            self.data_dict[ self.instruments[i] ]['band_integrate'] = self.band_integrated(self.instruments[i])
+            self.data_dict[ self.instruments[i] ]['photometric'] = self._instrument_flag('photometric', self.instruments[i])
+            self.data_dict[ self.instruments[i] ]['stellar_weighting'] = self._instrument_flag('stellar_weighting', self.instruments[i])
+            self.data_dict[ self.instruments[i] ]['detector_type'] = self.detector_type.get(self.instruments[i], 'photon') if isinstance(self.detector_type, dict) else 'photon'
 
         ## Checking if any of the instruments have linear, GP, or non-linear regressors and updating the flags accordingly.
         for i in range( len(self.instruments) ):
@@ -1451,6 +1603,10 @@ class model(object):
         self.convolve = convolve
         self.resolving_power = resolving_power
 
+        ## Band-integration kernels (one per band-integrated instrument), built at the first model evaluation on the
+        ## native model wavelength grid and then reused.
+        self._band_kernels = {}
+
         ## Instrumental dependence of various parameters
         self.line_inames = {}
         self.cloud_inames = {}
@@ -1694,6 +1850,37 @@ class model(object):
         self.evaluate = self.evaluate_model
         self.generate = self.generate_forward_models
 
+    def get_band_kernel(self, ins, model_wavelength):
+        ## Band-integration kernel for instrument ins on the native model wavelength grid (micron); cached, and rebuilt
+        ## only if the model wavelength grid changes.
+        cached = self._band_kernels.get(ins, None)
+        if cached is not None and len(cached['grid']) == len(model_wavelength) and np.array_equal(cached['grid'], model_wavelength):
+            return cached
+
+        if self.data_dict[ins]['photometric']:
+            ## Photometric band: integrate over the full (non-zero) extent of the response function.
+            lo, hi = response_extent(self.data.wav_band[ins], self.data.res_func[ins])
+            lower, upper = np.array([lo]), np.array([hi])
+        else:
+            ## Spectroscopic bins: edges are the midpoints between neighbouring wavelengths (BeAR).
+            lower, upper = bin_edges_from_centres(self.data.wavelength[ins])
+
+        extra_weights = None
+        if self.data_dict[ins]['stellar_weighting']:
+            ## Transit depth weighted by the (cached) stellar spectrum.
+            star_wav, star_flux = self.data.get_stellar_spectrum()
+            extra_weights = np.interp(model_wavelength, star_wav, star_flux)
+
+        kernel = band_integration_kernel(model_wavelength, lower, upper,
+                                         wav_band=self.data.wav_band.get(ins, None), res_func=self.data.res_func.get(ins, None),
+                                         detector_type=self.data_dict[ins]['detector_type'], extra_weights=extra_weights, name=ins)
+        ## Row-normalised kernel (for transit depths), and the raw kernel (for emission: planet flux / stellar flux).
+        norm = np.asarray(kernel.sum(axis=1)).ravel()
+        from scipy import sparse
+        cached = {'grid': np.copy(model_wavelength), 'kernel': kernel, 'normalised': sparse.diags(1. / norm) @ kernel}
+        self._band_kernels[ins] = cached
+        return cached
+
     def internal_parameter_names(self, parameter_values):
         ## Sampled composition parameters are saved as xi-<species>/u-<species> in the outputs; the model uses the prior names.
         if self.composition is None:
@@ -1828,6 +2015,8 @@ class model(object):
                     if resolution is None:
                         self.generate_forward_models(current_parameter_values, rebin=True)
                         self.residuals = self.data.depth[instrument] - self.model_spec[instrument]['deterministic']
+                        ## No GP: the GP component is zero.
+                        gp_model = np.zeros_like(self.model_spec[instrument]['deterministic'])
                         if self.data_dict[instrument]['has_GP']:
                             _, gp_model, _ = self.get_GP_plus_deterministic_model(current_parameter_values, instrument)
                             if return_components:
@@ -1835,6 +2024,8 @@ class model(object):
                     else:
                         self.generate_forward_models(current_parameter_values, rebin=False)
                         output_model_wavelengths = self.model_spec[instrument]['wavelength']
+                        ## No GP: the GP component is zero.
+                        gp_model = np.zeros_like(self.model_spec[instrument]['deterministic'])
                         ## Now if there is a GP model, we can calculate it at the higher resolution using the residuals
                         if self.data_dict[instrument]['has_GP']:
                             # In this case, we still need to calculate the GP regressor at the higher resolution, we will do this by interpolating the wavelength
@@ -1867,13 +2058,21 @@ class model(object):
                     
             else:
                 ## This means that the parameter values are single values. We will generate the model spectrum for those values.
-                if resolution is None:
+                ## The GP is conditioned on the residuals at the data resolution (as for the samples above).
+                if resolution is None or self.data_dict[instrument]['has_GP']:
                     self.generate_forward_models(parameter_values, rebin=True)
+                    self.residuals = self.data.depth[instrument] - self.model_spec[instrument]['deterministic']
+                if resolution is None:
+                    gp_model = np.zeros_like(self.model_spec[instrument]['deterministic'])
                     if self.data_dict[instrument]['has_GP']:
                         _, gp_model, _ = self.get_GP_plus_deterministic_model(parameter_values, instrument=instrument)
                 else:
                     self.generate_forward_models(parameter_values, rebin=False)
                     output_model_wavelengths = self.model_spec[instrument]['wavelength']
+                    gp_model = np.zeros_like(self.model_spec[instrument]['deterministic'])
+                    if self.data_dict[instrument]['has_GP']:
+                        Xpred = np.interp(output_model_wavelengths, self.data.wavelength[instrument], self.data.GP_regressors[instrument])
+                        _, gp_model, _ = self.get_GP_plus_deterministic_model(parameter_values, instrument, Xpred=Xpred)
 
                 output_model = self.model_spec[instrument]['deterministic'] + gp_model
                 if return_components:
@@ -1883,7 +2082,7 @@ class model(object):
 
         else:
             ## We will use the posteriors to generate the model spectrum.
-            x = self.evaluate_model(instrument=instrument, parameter_values=self.posteriors, all_samples=all_samples, nsamples=nsamples, return_samples=return_samples, resolution=resolution, return_err=return_err, alpha=alpha)
+            x = self.evaluate_model(instrument=instrument, parameter_values=self.posteriors, all_samples=all_samples, nsamples=nsamples, return_samples=return_samples, resolution=resolution, return_err=return_err, return_components=return_components, alpha=alpha)
             if return_samples:
                 if return_err:
                     if resolution is None:
@@ -2027,7 +2226,7 @@ class model(object):
                     self.models[ins].model_parameters['reference_pressure'] = parameter_values['refP']
 
                     ## Convolution settings for the model
-                    if self.convolve:
+                    if self.convolve and not self.data_dict[ins]['photometric']:
                         if 'FORWARD' in self.data.mode.keys():
                             self.models[ins].model_parameters['convolve_resolving_power'] = self.resolving_power
                         else:
@@ -2120,7 +2319,14 @@ class model(object):
                         self.models[ins].model_parameters['T_points'] = np.array(tls_values)
                         
 
-                    if rebin:
+                    ## Band-integrated instruments (response function, photometry, or stellar weighting): pRT computes the
+                    ## spectrum on its native grid and we integrate it over the bins ourselves. Otherwise, pRT rebins.
+                    band_integrate = rebin and self.data_dict[ins]['band_integrate']
+                    prt_rebin = rebin and not band_integrate
+                    ## No instrumental-profile convolution for photometric data (as in BeAR).
+                    prt_convolve = self.convolve and not self.data_dict[ins]['photometric']
+
+                    if prt_rebin:
                         self.models[ins].model_parameters['rebinned_wavelengths'] = ( self.data.wavelength[ins] * u.micron ).to(u.cm).value
 
                     # ------ Calculating the spectrum
@@ -2131,9 +2337,16 @@ class model(object):
                                 if self.composition is not None:
                                     ## All species are imposed with mass fractions summing to 1; pRT warns about sums < 1 at the 1e-16 level.
                                     warnings.filterwarnings('ignore', message='the sum of mass mixing ratios')
-                                forward_wav_model, forward_spec_model = self.models[ins].calculate_spectrum(mode='transmission', rebin=rebin, convolve=self.convolve)
-                            self.model_spec[ins]['wavelength'] = ( forward_wav_model[0,:] * u.cm ).to(u.micron).value
-                            self.model_spec[ins]['spectrum'] = ( ( forward_spec_model[0,:] / rst_cm )**2 ) * 1e6
+                                forward_wav_model, forward_spec_model = self.models[ins].calculate_spectrum(mode='transmission', rebin=prt_rebin, convolve=prt_convolve)
+                            self.model_spec[ins]['wavelength'] = np.ravel( ( forward_wav_model[0] * u.cm ).to(u.micron).value )
+                            ## pRT returns (1, 1, N) when rebinning and (1, N) otherwise; flatten to (N,).
+                            self.model_spec[ins]['spectrum'] = ( ( np.ravel(forward_spec_model[0]) / rst_cm )**2 ) * 1e6
+
+                            if band_integrate:
+                                ## Transit depth averaged over each bin, weighted by the response function (and the stellar spectrum if requested)
+                                kernel = self.get_band_kernel(ins, self.model_spec[ins]['wavelength'])
+                                self.model_spec[ins]['spectrum'] = kernel['normalised'] @ self.model_spec[ins]['spectrum']
+                                self.model_spec[ins]['wavelength'] = np.copy(self.data.wavelength[ins])
                         else:
                             self.model_spec[ins]['wavelength'], self.model_spec[ins]['spectrum'] = np.copy(self.data.wavelength[ins]), np.ones(len(self.data.wavelength[ins]))
 
@@ -2150,9 +2363,19 @@ class model(object):
                                 if self.composition is not None:
                                     ## All species are imposed with mass fractions summing to 1; pRT warns about sums < 1 at the 1e-16 level.
                                     warnings.filterwarnings('ignore', message='the sum of mass mixing ratios')
-                                forward_wav_model, forward_spec_model = self.models[ins].calculate_spectrum(mode='emission', rebin=rebin, convolve=self.convolve, scale=True)
-                            self.model_spec[ins]['wavelength'] = ( forward_wav_model[0,:] * u.cm ).to(u.micron).value
-                            self.model_spec[ins]['spectrum'] = forward_spec_model[0,:] * 1e6
+                                forward_wav_model, forward_spec_model = self.models[ins].calculate_spectrum(mode='emission', rebin=prt_rebin, convolve=prt_convolve, scale=True)
+                            self.model_spec[ins]['wavelength'] = np.ravel( ( forward_wav_model[0] * u.cm ).to(u.micron).value )
+                            ## pRT returns (1, 1, N) when rebinning and (1, N) otherwise; flatten to (N,).
+                            self.model_spec[ins]['spectrum'] = np.ravel(forward_spec_model[0]) * 1e6
+
+                            if band_integrate:
+                                ## As in BeAR, band-integrate the planet flux and the stellar flux separately and take their ratio:
+                                ##     Fp/Fs = int (Fp/Fs) Fs T w dlambda / int Fs T w dlambda
+                                ## pRT stores the observed stellar flux on the native wavelength grid.
+                                star_flux = np.ravel( self.models[ins].model_parameters['star_observed_spectrum'] )
+                                kernel = self.get_band_kernel(ins, self.model_spec[ins]['wavelength'])
+                                self.model_spec[ins]['spectrum'] = ( kernel['kernel'] @ ( self.model_spec[ins]['spectrum'] * star_flux ) ) / ( kernel['kernel'] @ star_flux )
+                                self.model_spec[ins]['wavelength'] = np.copy(self.data.wavelength[ins])
                         else:
                             self.model_spec[ins]['wavelength'], self.model_spec[ins]['spectrum'] = np.copy(self.data.wavelength[ins]), np.ones(len(self.data.wavelength[ins]))
 

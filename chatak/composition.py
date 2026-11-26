@@ -2,8 +2,8 @@ import numpy as np
 from scipy.stats import beta
 from scipy.special import logsumexp
 
-from utils import transform_uniform, transform_loguniform, transform_beta, transform_truncated_normal, \
-                   transform_logituniform
+from .utils import transform_uniform, transform_loguniform, transform_beta, transform_truncated_normal, \
+                    transform_logituniform
 
 try:
     from petitRADTRANS.chemistry.utils import compute_mean_molar_masses_from_volume_mixing_ratios

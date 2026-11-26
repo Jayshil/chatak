@@ -47,6 +47,7 @@ for ins in instruments:
     # Instrumental response function data
     ins1 = ins.split('-')[0]
     wav_band[ins], res_func[ins] = np.loadtxt(os.getcwd() + f'/Data/M3/JWST_NIRCam.{ins1}.dat', usecols=(0,1), unpack=True)
+    wav_band[ins] = wav_band[ins] * 1e-4   # Angstrom -> micron (same units as the data wavelengths)
 
 # -------------------------------------------------
 #    Method 2: Setting up the priors
