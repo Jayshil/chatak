@@ -1,0 +1,57 @@
+#!/bin/bash
+# Equilibrium-chemistry injection-recovery retrievals (tests/Retrieval_eq_injection.py) as an LSF job array.
+#
+# One-time setup (with the chatak conda environment activated, on a node with internet access and a C++ compiler):
+#     bash tests/cluster/setup_fastchem.sh
+#
+# Submit from the repository's tests/ folder (edit the queue and environment lines first). Note the "<":
+#     mkdir -p logs && bsub < cluster/submit_eq_retrievals.lsf
+# Run only some configurations of the array, e.g. the first one, or the 3rd and 5th:
+#     bsub -J "chatak-eq[1]" < cluster/submit_eq_retrievals.lsf
+#     bsub -J "chatak-eq[3,5]" < cluster/submit_eq_retrievals.lsf
+# Resume checkpointed runs (dynesty checkpoints every 10 minutes; LSF copies the submission environment):
+#     RESUME=1 bsub < cluster/submit_eq_retrievals.lsf
+#
+#BSUB -J "chatak-eq[1-7]"
+#BSUB -n 32
+#BSUB -R "span[hosts=1]"
+#BSUB -R "rusage[mem=2GB]"
+#BSUB -W 12:00
+#BSUB -o logs/chatak-eq_%J_%I.out
+#BSUB -e logs/chatak-eq_%J_%I.err
+#BSUB -q hpc
+#
+# -n 32 with span[hosts=1]: 32 cores on a single node (the sampler uses multiprocessing, not MPI).
+# rusage[mem=...] is per core on most LSF sites (check your site's documentation); each sampler process holds a copy of
+# the model (~0.3-0.5 GB), so 2 GB per core leaves ample margin.
+
+set -eo pipefail
+
+# ---- Environment (edit) ----
+source ~/miniforge3/bin/activate
+conda activate /work2/lbuc/japa/env/petit/
+export FASTCHEM_INPUT_PATH="${FASTCHEM_INPUT_PATH:-$HOME/FastChem/input}"
+
+# One sampler process per core: keep FastChem/numpy single-threaded inside each process.
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+
+# ---- Configurations (LSB_JOBINDEX = 1, 2, ...) ----
+CONFIGS=(
+    "--chemistry easychem"
+    "--chemistry fastchem"
+    "--chemistry fastchem --mode grid"
+    "--chemistry fastchem --elements H He C N O"
+    "--chemistry easychem --hybrid"
+    "--chemistry fastchem --hybrid --quench"
+    "--chemistry easychem --truth-chemistry fastchem"
+)
+INDEX="${LSB_JOBINDEX:-1}"
+CONFIG="${CONFIGS[$((INDEX - 1))]}"
+EXTRA=""
+if [ "${RESUME:-0}" = "1" ]; then EXTRA="--resume"; fi
+NCORES="${LSB_DJOB_NUMPROC:-1}"
+
+echo "Host: $(hostname); configuration $INDEX: $CONFIG; cores: $NCORES"
+python /work2/lbuc/japa/Codes/chatak/tests/cluster/check_fastchem_speed.py || echo "Continuing despite the FastChem speed warning."
+
+python -u /work2/lbuc/japa/Codes/chatak/tests/Retrieval_eq_injection.py $CONFIG --nthreads "$NCORES" $EXTRA

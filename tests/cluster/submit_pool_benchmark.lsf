@@ -1,0 +1,29 @@
+#!/bin/bash
+# Speed of parallel dynesty runs: plain multiprocessing.Pool (old chatak) vs chatak's LikelihoodPool (new).
+# Takes roughly 10-30 minutes. Submit from the repository's tests/ folder (edit the queue and environment lines; note "<"):
+#     mkdir -p logs && bsub < cluster/submit_pool_benchmark.lsf
+# Other settings, e.g. equilibrium chemistry or another core count (command-line options override the #BSUB lines):
+#     BENCH_ARGS="--chemistry fastchem" bsub < cluster/submit_pool_benchmark.lsf
+#     bsub -n 16 < cluster/submit_pool_benchmark.lsf
+# The results are printed in the log and written to Analysis/pool_benchmark_<chemistry>_<cores>.txt.
+#
+#BSUB -J chatak-pool-bench
+#BSUB -n 32
+#BSUB -R "span[hosts=1]"
+#BSUB -R "rusage[mem=2GB]"
+#BSUB -W 2:00
+#BSUB -o logs/chatak-pool-bench_%J.out
+#BSUB -e logs/chatak-pool-bench_%J.err
+#BSUB -q hpc
+
+set -eo pipefail
+
+# ---- Environment (edit) ----
+source ~/miniforge3/bin/activate
+conda activate /work2/lbuc/japa/env/petit/
+export FASTCHEM_INPUT_PATH="${FASTCHEM_INPUT_PATH:-$HOME/FastChem/input}"
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+
+NCORES="${LSB_DJOB_NUMPROC:-1}"
+echo "Host: $(hostname); cores: $NCORES"
+python -u /work2/lbuc/japa/Codes/chatak/tests/cluster/benchmark_pool.py --nthreads "$NCORES" ${BENCH_ARGS:-}

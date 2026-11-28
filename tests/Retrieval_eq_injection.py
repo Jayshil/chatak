@@ -43,7 +43,8 @@ def parse_args():
                         help='backend used for the synthetic data (default: --chemistry; FastChem truths use direct mode)')
     parser.add_argument('--sampler', default='dynamic_dynesty')
     parser.add_argument('--nlive', type=int, default=500)
-    parser.add_argument('--nthreads', type=int, default=int(os.environ.get('SLURM_CPUS_PER_TASK', 1)))
+    parser.add_argument('--nthreads', type=int, default=int(os.environ.get('SLURM_CPUS_PER_TASK', os.environ.get('LSB_DJOB_NUMPROC', 1))),
+                        help='sampler processes (default: the cores of the SLURM/LSF job)')
     parser.add_argument('--grid-nthreads', type=int, default=None, help='processes for the FastChem grid (default: nthreads)')
     parser.add_argument('--fastchem-input', default=None, help="FastChem's input/ folder (default: $FASTCHEM_INPUT_PATH)")
     parser.add_argument('--seed', type=int, default=42)
