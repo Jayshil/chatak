@@ -39,8 +39,71 @@ import warnings
 import multiprocessing
 from .utils import *
 from . import composition
+from . import chemistry as chem
 
 log2pi = np.log(2. * np.pi)  # ln(2*pi)
+
+
+## ---------------------------------------------------------------------------------------------------------------------
+## Multiprocessing pool for the samplers.
+## A plain multiprocessing.Pool given to dynesty pickles the likelihood with every task. chatak's likelihood is a bound
+## method of the fit object, so every task would copy the whole model (all pRT opacities, ~200 MB) through a pipe from the
+## main process, which then limits the speed of the whole run. LikelihoodPool sends the likelihood and the prior transform
+## to each worker once (as dynesty.pool.Pool does), and the tasks only refer to the small module-level functions below.
+## Unlike dynesty.pool.Pool (always 'spawn'), it uses the platform's default start method ('fork' on Linux), so scripts
+## without an `if __name__ == '__main__':` guard keep working on Linux.
+class _FunctionCache(object):
+    loglike = None
+    prior_transform = None
+
+def _pool_initializer(loglike, prior_transform):
+    _FunctionCache.loglike = loglike
+    _FunctionCache.prior_transform = prior_transform
+
+def cached_loglike(x):
+    return _FunctionCache.loglike(x)
+
+def cached_prior_transform(x):
+    return _FunctionCache.prior_transform(x)
+
+
+class LikelihoodPool(object):
+    ## Context manager: with LikelihoodPool(n, loglike, prior_transform) as pool: give pool.loglike,
+    ## pool.prior_transform, and pool (for map) to the sampler.
+    def __init__(self, njobs, loglike, prior_transform, start_method=None):
+        self.njobs = self.size = int(njobs)
+        self._functions = (loglike, prior_transform)
+        self.start_method = start_method
+        self.loglike = cached_loglike
+        self.prior_transform = cached_prior_transform
+        self.pool = None
+
+    def __enter__(self):
+        context = multiprocessing.get_context(self.start_method)
+        self.pool = context.Pool(self.njobs, _pool_initializer, self._functions)
+        ## Also in the main process (used by the sampler outside of the pool, e.g., when restoring a checkpoint).
+        _pool_initializer(*self._functions)
+        return self
+
+    def map(self, F, x):
+        return self.pool.map(F, x, chunksize=1)
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.pool.terminate()
+        self.pool.join()
+        self.pool = None
+
+
+def _use_cached_functions(sampler):
+    ## Point a (restored) dynesty sampler to the cached functions, so that checkpoints written before LikelihoodPool
+    ## existed (which store the full fit object) do not bring back the per-task pickling.
+    for obj in (sampler, getattr(sampler, 'sampler', None)):
+        if obj is None:
+            continue
+        if hasattr(obj, 'loglikelihood') and hasattr(obj.loglikelihood, 'loglikelihood'):
+            obj.loglikelihood.loglikelihood = cached_loglike
+        if hasattr(obj, 'prior_transform'):
+            obj.prior_transform = cached_prior_transform
 
 class load(object):
     ## Model settings that are saved in (and restored from) setup.txt. A value of None means "use the default".
@@ -60,13 +123,17 @@ class load(object):
         'photometric': None,
         'detector_type': 'photon',
         'stellar_weighting': False,
+        'chemistry': 'free',
+        'line_species': [],
+        'chemistry_settings': {},
     }
 
     def __init__(self, wavelength=None, depth=None, depth_err=None, wav_band=None, res_func=None, priors=None, mode=None,\
                  pressure_range=None, pressure_points=None, wavelength_range=None, filling_species=None, filling_line=None,\
                  cia=None, rayleigh_species=None, resolution='c-k', lbl_line_sampling=None, code=None, petit_vmr=None,\
                  LM_regressors=None, GP_regressors=None, NLM=None, pout=None, pin=None, matern_eps=None, star_effective_temperature=None,\
-                 photometric=None, detector_type=None, stellar_weighting=None, verbose=False):
+                 photometric=None, detector_type=None, stellar_weighting=None, chemistry=None, line_species=None,\
+                 chemistry_settings=None, verbose=False):
         # Instrument response functions (wav_band [micron], res_func) are optional dicts with instrument names as keys.
         # When provided for an instrument, the forward model is integrated over the response function within each data
         # bin (bin edges are the midpoints between neighbouring wavelengths), following BeAR.
@@ -79,6 +146,16 @@ class load(object):
         #                    stellar spectrum (PHOENIX at star_effective_temperature) during the band integration.
         #                    Off by default. Emission spectra are always integrated as the ratio of the band-integrated
         #                    planet and stellar fluxes.
+        # chemistry: 'free' (default; abundances from line-* priors), 'easychem' (pRT's pre-calculated equilibrium
+        #            chemistry table) or 'fastchem' (FastChem). Equilibrium chemistry needs logZ ([M/H] in dex) and CtoO
+        #            priors, and optionally logPquench (log10 of the quench pressure in bar, for CH4, CO and H2O).
+        #            line-* priors on top of equilibrium chemistry impose free (vertically constant) abundances of these
+        #            species (hybrid chemistry; VMRs if petit_vmr, otherwise mass fractions).
+        # line_species: species with line opacities whose abundances come from the equilibrium chemistry (e.g.,
+        #               ['H2O', 'CO', 'CO2', 'CH4']); only used with equilibrium chemistry.
+        # chemistry_settings: FastChem settings (see chemistry.FASTCHEM_DEFAULTS), e.g., {'mode': 'direct' or 'grid',
+        #                     'input_path': FastChem's input/ folder, 'elements': ['H', 'He', 'C', 'N', 'O'] for a
+        #                     reduced network, 'condensation': None, 'equilibrium' or 'rainout'}.
         # Normal runs save wavelength-space inputs and per-instrument modes.
         # Forward runs only need priors and output location.
         # Model settings (pressure grid, filling/CIA/Rayleigh species, etc.) are saved in setup.txt for every run;
@@ -98,7 +175,10 @@ class load(object):
             'star_effective_temperature': star_effective_temperature,
             'photometric': photometric,
             'detector_type': detector_type,
-            'stellar_weighting': stellar_weighting
+            'stellar_weighting': stellar_weighting,
+            'chemistry': chemistry,
+            'line_species': line_species,
+            'chemistry_settings': chemistry_settings,
         }
 
         self.wavelength = wavelength
@@ -156,6 +236,7 @@ class load(object):
             if isinstance(self.resolution, (str, int, np.integer)):
                 self.resolution = self._normalize_resolution(self.resolution, self.instruments)
             self._init_composition()
+            self._init_chemistry()
             self.datadict_preparation()
             self._set_wavelength_ranges()
             self.init_models()
@@ -173,6 +254,7 @@ class load(object):
             self._init_composition()
             if self.composition is not None:
                 raise ValueError('clr/dirichlet priors are only for retrievals; for forward models, provide fixed abundances (VMRs with petit_vmr=True).')
+            self._init_chemistry()
             if not os.path.exists(self.pout):
                 os.makedirs(self.pout)
             self.instruments = ['FORWARD']
@@ -210,6 +292,7 @@ class load(object):
             raise ValueError('resolution must be provided for all instruments in normal runs.')
         self._validate_inputs()
         self._init_composition()
+        self._init_chemistry()
         self.instruments = sorted(self.wavelength.keys())
 
         if not os.path.exists(self.pout):
@@ -243,6 +326,67 @@ class load(object):
                                                                filling_line=self.filling_line, petit_vmr=self.petit_vmr)
         if self.composition is not None and self.verbose:
             print(f"Using {self.composition['scheme']} composition priors on {self.composition['species']} with background {self.composition['background']}.")
+
+    @staticmethod
+    def _prior_support(prior):
+        ## Range of values a prior can take (used to check/define the equilibrium chemistry ranges).
+        dist, hyper = prior['distribution'].lower(), prior['hyperparameters']
+        if dist == 'fixed':
+            return float(hyper), float(hyper)
+        if dist in ('uniform', 'loguniform', 'jeffreys'):
+            return float(hyper[0]), float(hyper[1])
+        if dist == 'truncatednormal':
+            return float(hyper[2]), float(hyper[3])
+        if dist in ('beta', 'logituniform'):
+            return 0., 1.
+        return -np.inf, np.inf
+
+    def _init_chemistry(self):
+        ## Validate the chemistry model ('free', 'easychem', or 'fastchem') and its settings.
+        self.chemistry_settings = chem.normalize_settings(self.chemistry, self.chemistry_settings)
+        self.line_species = list(self.line_species)
+        self._chemistry_ranges = {}
+        if self.chemistry == 'free':
+            if len(self.line_species) > 0:
+                raise ValueError("line_species is only used with equilibrium chemistry; with chemistry='free', the line "
+                                 "species are set by the line-* priors.")
+            return
+
+        if self.composition is not None:
+            raise ValueError('clr/dirichlet composition priors are only for free chemistry.')
+        if len(self.filling_species) > 0 or len(self.filling_line) > 0:
+            raise ValueError('filling_species and filling_line are not used with equilibrium chemistry '
+                             '(H2, He, and the other species come from the chemistry).')
+        for species in self.line_species:
+            if not isinstance(species, str):
+                raise TypeError(f'line_species must be a list of species names, not {self.line_species}.')
+
+        ## Equilibrium chemistry priors: logZ and CtoO are required, logPquench is optional.
+        for name in chem.EQUILIBRIUM_PRIORS:
+            names = [pri for pri in self.priors if pri.split('_')[0] == name]
+            if len(names) == 0:
+                if name != 'logPquench':
+                    raise ValueError(f"chemistry='{self.chemistry}' requires a {name} prior "
+                                     f"({'[M/H] in dex' if name == 'logZ' else 'C/O number ratio'}).")
+                continue
+            supports = [self._prior_support(self.priors[pri]) for pri in names]
+            self._chemistry_ranges[name] = (min(s[0] for s in supports), max(s[1] for s in supports))
+            if name == 'CtoO' and self._chemistry_ranges[name][0] <= 0:
+                raise ValueError('The CtoO prior must only allow positive values.')
+
+        if self.chemistry == 'easychem':
+            ## pRT clips values outside its pre-calculated table without warning, so check the ranges here.
+            bounds = chem.PRTTableChemistry().bounds()
+            for name in ('logZ', 'CtoO'):
+                lo, hi = self._chemistry_ranges[name]
+                ## Tolerance: the table bounds are stored in single precision (e.g., C/O = 0.1000000015).
+                if lo < bounds[name][0] - 1e-6 or hi > bounds[name][1] + 1e-6:
+                    raise ValueError(f'The {name} priors allow [{lo}, {hi}], outside the range of pRT\'s equilibrium '
+                                     f'chemistry table [{bounds[name][0]:.3g}, {bounds[name][1]:.3g}].')
+            p_lo, p_hi = 10.**self.pressure_range[0], 10.**self.pressure_range[1]
+            if p_lo < bounds['P'][0] * ( 1 - 1e-6 ) or p_hi > bounds['P'][1] * ( 1 + 1e-6 ):
+                raise ValueError(f'pressure_range {self.pressure_range} is outside the pressure range of pRT\'s '
+                                 f'equilibrium chemistry table [{bounds["P"][0]:.1e}, {bounds["P"][1]:.1e}] bar.')
 
     def _normalize_mode(self, mode, instrument_keys):
         # Allow either a single legacy mode string or a per-instrument mode dict.
@@ -863,6 +1007,8 @@ class load(object):
             self.data_dict[ self.instruments[i] ]['line_species'] = []
             ### Line species whose abundances are given in log10 (i.e., line-log<species> priors).
             self.data_dict[ self.instruments[i] ]['log_line_species'] = []
+            ### Line species with line-* priors (with equilibrium chemistry, these are the free species of hybrid chemistry).
+            self.data_dict[ self.instruments[i] ]['free_line_species'] = []
 
             ### Array to save the filling species which will be used in the modelling.
             self.data_dict[ self.instruments[i] ]['filling_species'] = []
@@ -1037,10 +1183,12 @@ class load(object):
                         if pri.split('-')[1][0:3] == 'log':
                             self.data_dict[ self.instruments[i] ]['line_species'].append( pri.split('-')[1][3:] + resolution )
                             self.data_dict[ self.instruments[i] ]['log_line_species'].append( pri.split('-')[1][3:] + resolution )
+                            self.data_dict[ self.instruments[i] ]['free_line_species'].append( pri.split('-')[1][3:] + resolution )
                             if self.verbose:
                                 print(f"Adding line species {pri.split('-')[1][3:]} to instrument {self.instruments[i]} with log-abundance.")
                         else:
                             self.data_dict[ self.instruments[i] ]['line_species'].append( pri.split('-')[1] + resolution )
+                            self.data_dict[ self.instruments[i] ]['free_line_species'].append( pri.split('-')[1] + resolution )
                             if self.verbose:
                                 print(f"Adding line species {pri.split('-')[1]} to instrument {self.instruments[i]}.")
 
@@ -1081,6 +1229,15 @@ class load(object):
                 #            print(f"Adding Rayleigh scattering species {pri.split('-')[1]} to instrument {self.instruments[i]}.")
 
 
+            ## With equilibrium chemistry, add the line species whose abundances come from the chemistry
+            ## (species that also have a line-* prior are free species, and are already included).
+            if self.chemistry != 'free':
+                for species in self.line_species:
+                    if species + resolution not in self.data_dict[ self.instruments[i] ]['line_species']:
+                        self.data_dict[ self.instruments[i] ]['line_species'].append( species + resolution )
+                        if self.verbose:
+                            print(f"Adding line species {species} to instrument {self.instruments[i]} (equilibrium chemistry).")
+
             ## Add species to the line_species if self.filling_line is not empty.
             ## This means that there are some filling species that should also be treated as line species.
             if len(self.filling_line) > 0:
@@ -1107,27 +1264,91 @@ class load(object):
             if len(set(filling_sets)) > 1:
                 print('Warning: Filling species are different across instruments.')
 
+    def _chemistry_species_names(self, ins):
+        ## Species needed by the pRT model of instrument ins with equilibrium chemistry, as {formula: [pRT names]}:
+        ## line species (under their opacity names), Rayleigh species, CIA components, H2, and He.
+        names = {}
+        def add(base, key):
+            names.setdefault(base, [])
+            if key not in names[base]:
+                names[base].append(key)
+
+        opacity_names = {}
+        for ls in self.data_dict[ins]['line_species']:
+            base = chem.species_basename(ls)
+            if base in opacity_names:
+                raise ValueError(f'Line species {opacity_names[base]} and {ls} of instrument {ins} are the same species '
+                                 f'({base}); use only one of them.')
+            opacity_names[base] = ls
+            add(base, ls)
+        for rs in self.rayleigh_species:
+            add(chem.species_basename(rs), rs)
+        for cia in self.cia:
+            for comp in chem.cia_components(cia):
+                add(comp, comp)
+                if comp == 'H-':
+                    add('H', 'H')
+                    add('e-', 'e-')
+        add('H2', 'H2')
+        add('He', 'He')
+
+        free = { chem.species_basename(ls) for ls in self.data_dict[ins]['free_line_species'] }
+        missing = [base for base in names if base not in free and not self.chemistry_backend.available(base)]
+        if missing:
+            raise ValueError(f"Species {missing} (needed for instrument {ins}) are not in the '{self.chemistry}' "
+                             "equilibrium chemistry network; remove them, or give them free abundances with line-* priors.")
+        return names
+
     def init_models(self):
         self.models = {}
+        self.chemistry_backend = None
+        self.chemistry_adapters = {}
+        pressures = np.logspace(self.pressure_range[0], self.pressure_range[1], self.pressure_points)
+        if self.chemistry != 'free':
+            work_dir = os.path.join(self.pout, 'fastchem') if self.pout is not None else None
+            self.chemistry_backend = chem.make_backend(self.chemistry, self.chemistry_settings, work_dir=work_dir,
+                                                       verbose=self.verbose)
+
         for i in range( len( self.instruments ) ):
-            if self.data_dict[ self.instruments[i] ]['temperature_profile'] is not None:
+            ins = self.instruments[i]
+            if self.data_dict[ins]['temperature_profile'] is not None:
                 if self.code == 'petit':
-                    self.models[ self.instruments[i] ] = SpectralModel(
-                                                                    pressures=np.logspace(self.pressure_range[0], self.pressure_range[1], self.pressure_points),
-                                                                    line_species=self.data_dict[ self.instruments[i] ]['line_species'],
-                                                                    rayleigh_species=self.rayleigh_species,
-                                                                    gas_continuum_contributors=self.cia,
-                                                                    wavelength_boundaries=[self.data_dict[ self.instruments[i] ]['wav_min'], self.data_dict[ self.instruments[i] ]['wav_max']],
-                                                                    line_opacity_mode=self.data_dict[ self.instruments[i] ]['opacity_mode'],
-                                                                    line_by_line_opacity_sampling=self.lbl_line_sampling,
-                                                                    ## Temperature profile function
-                                                                    model_functions_map={'temperatures': self.data_dict[ self.instruments[i] ]['temperature_profile_func']},
-                                                                    ## Stellar effective temperature
-                                                                    star_effective_temperature=self.star_effective_temperature
-                                                                    )
+                    model_functions = {'temperatures': self.data_dict[ins]['temperature_profile_func']}
+                    chemistry_parameters = {}
+                    if self.chemistry != 'free':
+                        ## Equilibrium chemistry: chatak computes the mass fractions and the mean molar mass from the
+                        ## temperature profile (see chemistry.py).
+                        self.chemistry_adapters[ins] = chem.InstrumentChemistry(self.chemistry_backend,
+                                                                                self._chemistry_species_names(ins))
+                        model_functions['mass_fractions'] = chem.prt_mass_fractions
+                        model_functions['mean_molar_masses'] = chem.prt_mean_molar_masses
+                        chemistry_parameters = {'chatak_chemistry': self.chemistry_adapters[ins],
+                                                'chatak_chemistry_parameters': {}}
+
+                    with warnings.catch_warnings():
+                        ## pRT's default chemistry parameters are unused when chatak computes the chemistry.
+                        warnings.filterwarnings('ignore', message="model parameter '(co_ratio|carbon_pressure_quench)' is not used")
+                        self.models[ins] = SpectralModel(
+                                                        pressures=pressures,
+                                                        line_species=self.data_dict[ins]['line_species'],
+                                                        rayleigh_species=self.rayleigh_species,
+                                                        gas_continuum_contributors=self.cia,
+                                                        wavelength_boundaries=[self.data_dict[ins]['wav_min'], self.data_dict[ins]['wav_max']],
+                                                        line_opacity_mode=self.data_dict[ins]['opacity_mode'],
+                                                        line_by_line_opacity_sampling=self.lbl_line_sampling,
+                                                        ## Temperature profile function (and chemistry functions)
+                                                        model_functions_map=model_functions,
+                                                        ## Stellar effective temperature
+                                                        star_effective_temperature=self.star_effective_temperature,
+                                                        **chemistry_parameters
+                                                        )
                 else:
                     raise NotImplementedError(f"Currently only petitRADTRANS is supported for models. Unsupported code: {self.code}")
-    
+
+        ## With all species known, load the chemistry table or compute/load the FastChem grid.
+        if self.chemistry_backend is not None:
+            self.chemistry_backend.prepare(pressures=pressures, ranges=self._chemistry_ranges)
+
     def generate_forward_models(self, save=True, **kwargs):
         # This function will generate forward models using model class.
         ## ------ Loading the model class.
@@ -1152,6 +1373,11 @@ class load(object):
                 f.write('# wavelength_micron spectrum [ppm]\n')
                 for w, s in zip(forward_wavelength, forward_spectrum):
                     f.write(f'{w:.16e} {s:.16e}\n')
+
+            ## With equilibrium chemistry, also save the abundance profiles.
+            profiles = mod.chemistry_profiles.get('FORWARD', None)
+            if profiles is not None:
+                chem.write_chemistry_profiles(os.path.join(self.pout, 'forward_abundances.txt'), profiles)
 
         return forward_wavelength, forward_spectrum
 
@@ -1344,18 +1570,20 @@ class fit(object):
                         ds_args['resume'] = self.dynesty_resume
 
 
-                    with multiprocessing.Pool(self.nthreads) as pool:
+                    ### The likelihood (and the model it carries) is sent to each worker once, not with every task (see LikelihoodPool).
+                    with LikelihoodPool(self.nthreads, self.loglike, self.prior_transform_r) as pool:
 
                         ### NOTE: In case we are resuming a dynesty run, we need to restore from checkpoint file:
                         if not self.dynesty_resume:
-                            sampler = DynestySampler(self.loglike,
-                                                    self.prior_transform_r,
+                            sampler = DynestySampler(pool.loglike,
+                                                    pool.prior_transform,
                                                     nfree,
-                                                    pool = pool, 
+                                                    pool = pool,
                                                     queue_size=self.nthreads,
                                                     **d_args)
                         else:
                             sampler = DynestySampler.restore(self.pout + self.sampler_prefix + '_checkpoint.pkl', pool=pool)
+                            _use_cached_functions(sampler)
 
                         sampler.run_nested(**ds_args)
 
@@ -1615,6 +1843,15 @@ class model(object):
         self.ctp_inames = {}
         self.haze_inames = {}
         self.lm_inames = {}
+        self.chem_inames = { name: {} for name in chem.EQUILIBRIUM_PRIORS }
+        ## Prior-name prefixes (lower case) and the dictionary saving their instrument suffixes.
+        iname_prefixes = [('line', self.line_inames), ('cloud', self.cloud_inames), ('isotemp', self.tp_inames),
+                          ('tint', self.tp_inames), ('log10p1', self.tp_inames), ('alpha', self.tp_inames),
+                          ('tgrad', self.tp_inames), ('tcs', self.tp_inames), ('tls', self.tp_inames),
+                          ('hazefac', self.haze_inames), ('ctp', self.ctp_inames)]
+
+        ## Abundance profiles of the last model of each instrument (equilibrium chemistry only).
+        self.chemistry_profiles = {}
 
         # Define a variable that will save the posterior samples:
         self.posteriors = None
@@ -1645,192 +1882,18 @@ class model(object):
                 self.model_spec[ins]['GP'] = np.zeros( 1000 )
 
             for pri in self.priors.keys():
-                if pri[0:4].lower() == 'line':
-                    vec = pri.split('_')
-                    if len(vec) > 2:
-                        ## This means that the prior is instrument-dependent (joint for multiple instruments).
-                        if ins in vec:
-                            self.line_inames[ins] = '_' + '_'.join(vec[1:])
-                    elif len(vec) == 2:
-                        ## This means that the prior is instrument-dependent (specific to a single instrument).
-                        if ins in vec:
-                            self.line_inames[ins] = '_' + vec[1]
-                    elif len(vec) == 1:
-                        ## This means that the prior is global (not instrument-dependent).
-                        self.line_inames[ins] = ''
-                    else:
-                        raise Exception('Prior for line species is not properly defined: must be, e.g., line-CO2, line-CO2_inst or line-CO2_inst1_inst2. Currently is '+pri)
-                
-                if pri[0:5].lower() == 'cloud':
-                    vec = pri.split('_')
-                    if len(vec) > 2:
-                        ## This means that the prior is instrument-dependent (joint for multiple instruments).
-                        if ins in vec:
-                            self.cloud_inames[ins] = '_' + '_'.join(vec[1:])
-                    elif len(vec) == 2:
-                        ## This means that the prior is instrument-dependent (specific to a single instrument).
-                        if ins in vec:
-                            self.cloud_inames[ins] = '_' + vec[1]
-                    elif len(vec) == 1:
-                        ## This means that the prior is global (not instrument-dependent).
-                        self.cloud_inames[ins] = ''
-                    else:
-                        raise Exception('Prior for cloud species is not properly defined: must be, e.g., cloud, cloud_inst or cloud_inst1_inst2. Currently is '+pri)
+                ## Instrument suffixes of the prior names ('' for global priors), see _instrument_suffix.
+                for prefix, inames in iname_prefixes:
+                    if pri[0:len(prefix)].lower() == prefix:
+                        suffix = self._instrument_suffix(pri, ins)
+                        if suffix is not None:
+                            inames[ins] = suffix
 
-                ### No longer needed as Rayleigh species are now provided differently.
-                #if pri[0:8].lower() == 'rayleigh':
-                #    vec = pri.split('_')
-                #    if len(vec) > 1:
-                #        ## This means that the prior is instrument-dependent.
-                #        if ins in vec:
-                #            self.rayleigh_inames[ins] = '_' + '_'.join(vec[1:])
-                #    else:
-                #        ## This means that the prior is global (not instrument-dependent).
-                #        self.rayleigh_inames[ins] = ''
-
-                if pri[0:7].lower() == 'isotemp':
-                    vec = pri.split('_')
-                    if len(vec) > 2:
-                        ## This means that the prior is instrument-dependent (joint for multiple instruments).
-                        if ins in vec:
-                            self.tp_inames[ins] = '_' + '_'.join(vec[1:])
-                    elif len(vec) == 2:
-                        ## This means that the prior is instrument-dependent (specific to a single instrument).
-                        if ins in vec:
-                            self.tp_inames[ins] = '_' + vec[1]
-                    elif len(vec) == 1:
-                        ## This means that the prior is global (not instrument-dependent).
-                        self.tp_inames[ins] = ''
-                    else:
-                        raise Exception('Prior for isotemp is not properly defined: must be, e.g., isotemp, isotemp_inst or isotemp_inst1_inst2. Currently is '+pri)
-
-                if pri[0:4].lower() == 'tint':
-                    vec = pri.split('_')
-                    if len(vec) > 2:
-                        ## This means that the prior is instrument-dependent (joint for multiple instruments).
-                        if ins in vec:
-                            self.tp_inames[ins] = '_' + '_'.join(vec[1:])
-                    elif len(vec) == 2:
-                        ## This means that the prior is instrument-dependent (specific to a single instrument).
-                        if ins in vec:
-                            self.tp_inames[ins] = '_' + vec[1]
-                    elif len(vec) == 1:
-                        ## This means that the prior is global (not instrument-dependent).
-                        self.tp_inames[ins] = ''
-                    else:
-                        raise Exception('Prior for Tint is not properly defined: must be, e.g., Tint, Tint_inst or Tint_inst1_inst2. Currently is '+pri)
-
-                if pri[0:7].lower() == 'log10p1':
-                    vec = pri.split('_')
-                    if len(vec) > 2:
-                        ## This means that the prior is instrument-dependent (joint for multiple instruments).
-                        if ins in vec:
-                            self.tp_inames[ins] = '_' + '_'.join(vec[1:])
-                    elif len(vec) == 2:
-                        ## This means that the prior is instrument-dependent (specific to a single instrument).
-                        if ins in vec:
-                            self.tp_inames[ins] = '_' + vec[1]
-                    elif len(vec) == 1:
-                        ## This means that the prior is global (not instrument-dependent).
-                        self.tp_inames[ins] = ''
-                    else:
-                        raise Exception('Prior for log10p1 is not properly defined: must be, e.g., log10p1, log10p1_inst or log10p1_inst1_inst2. Currently is '+pri)
-
-                if pri[0:5].lower() == 'alpha':
-                    vec = pri.split('_')
-                    if len(vec) > 2:
-                        ## This means that the prior is instrument-dependent (joint for multiple instruments).
-                        if ins in vec:
-                            self.tp_inames[ins] = '_' + '_'.join(vec[1:])
-                    elif len(vec) == 2:
-                        ## This means that the prior is instrument-dependent (specific to a single instrument).
-                        if ins in vec:
-                            self.tp_inames[ins] = '_' + vec[1]
-                    elif len(vec) == 1:
-                        ## This means that the prior is global (not instrument-dependent).
-                        self.tp_inames[ins] = ''
-                    else:
-                        raise Exception('Prior for alpha is not properly defined: must be, e.g., alpha, alpha_inst or alpha_inst1_inst2. Currently is '+pri)
-
-                if pri[0:5].lower() == 'tgrad':
-                    vec = pri.split('_')
-                    if len(vec) > 2:
-                        ## This means that the prior is instrument-dependent (joint for multiple instruments).
-                        if ins in vec:
-                            self.tp_inames[ins] = '_' + '_'.join(vec[1:])
-                    elif len(vec) == 2:
-                        ## This means that the prior is instrument-dependent (specific to a single instrument).
-                        if ins in vec:
-                            self.tp_inames[ins] = '_' + vec[1]
-                    elif len(vec) == 1:
-                        ## This means that the prior is global (not instrument-dependent).
-                        self.tp_inames[ins] = ''
-                    else:
-                        raise Exception('Prior for Tgrad is not properly defined: must be, e.g., Tgrad0, Tgrad0_inst or Tgrad0_inst1_inst2. Currently is '+pri)
-
-                if pri[0:3].lower() == 'tcs':
-                    vec = pri.split('_')
-                    if len(vec) > 2:
-                        ## This means that the prior is instrument-dependent (joint for multiple instruments).
-                        if ins in vec:
-                            self.tp_inames[ins] = '_' + '_'.join(vec[1:])
-                    elif len(vec) == 2:
-                        ## This means that the prior is instrument-dependent (specific to a single instrument).
-                        if ins in vec:
-                            self.tp_inames[ins] = '_' + vec[1]
-                    elif len(vec) == 1:
-                        ## This means that the prior is global (not instrument-dependent).
-                        self.tp_inames[ins] = ''
-                    else:
-                        raise Exception('Prior for Tcs is not properly defined: must be, e.g., Tcs0, Tcs0_inst or Tcs0_inst1_inst2. Currently is '+pri)
-
-                if pri[0:3].lower() == 'tls':
-                    vec = pri.split('_')
-                    if len(vec) > 2:
-                        ## This means that the prior is instrument-dependent (joint for multiple instruments).
-                        if ins in vec:
-                            self.tp_inames[ins] = '_' + '_'.join(vec[1:])
-                    elif len(vec) == 2:
-                        ## This means that the prior is instrument-dependent (specific to a single instrument).
-                        if ins in vec:
-                            self.tp_inames[ins] = '_' + vec[1]
-                    elif len(vec) == 1:
-                        ## This means that the prior is global (not instrument-dependent).
-                        self.tp_inames[ins] = ''
-                    else:
-                        raise Exception('Prior for Tls is not properly defined: must be, e.g., Tls0, Tls0_inst or Tls0_inst1_inst2. Currently is '+pri)
-                
-                if pri[0:7].lower() == 'hazefac':
-                    vec = pri.split('_')
-                    if len(vec) > 2:
-                        ## This means that the prior is instrument-dependent (joint for multiple instruments).
-                        if ins in vec:
-                            self.haze_inames[ins] = '_' + '_'.join(vec[1:])
-                    elif len(vec) == 2:
-                        ## This means that the prior is instrument-dependent (specific to a single instrument).
-                        if ins in vec:
-                            self.haze_inames[ins] = '_' + vec[1]
-                    elif len(vec) == 1:
-                        ## This means that the prior is global (not instrument-dependent).
-                        self.haze_inames[ins] = ''
-                    else:
-                        raise Exception('Prior for hazefac species is not properly defined: must be, e.g., hazefac, hazefac_inst or hazefac_inst1_inst2. Currently is '+pri)
-
-                if pri[0:3].lower() == 'ctp':
-                    vec = pri.split('_')
-                    if len(vec) > 2:
-                        ## This means that the prior is instrument-dependent (joint for multiple instruments).
-                        if ins in vec:
-                            self.ctp_inames[ins] = '_' + '_'.join(vec[1:])
-                    elif len(vec) == 2:
-                        ## This means that the prior is instrument-dependent (specific to a single instrument).
-                        if ins in vec:
-                            self.ctp_inames[ins] = '_' + vec[1]
-                    elif len(vec) == 1:
-                        ## This means that the prior is global (not instrument-dependent).
-                        self.ctp_inames[ins] = ''
-                    else:
-                        raise Exception('Prior for ctp species is not properly defined: must be, e.g., ctp, ctp_inst or ctp_inst1_inst2. Currently is '+pri)
+                ## Equilibrium chemistry parameters (logZ, CtoO, logPquench), with exact (case-sensitive) names.
+                if pri.split('_')[0] in self.chem_inames:
+                    suffix = self._instrument_suffix(pri, ins)
+                    if suffix is not None:
+                        self.chem_inames[pri.split('_')[0]][ins] = suffix
 
                 if pri[0:5].lower() == 'theta':
                     vec = pri.split('_')
@@ -1846,9 +1909,24 @@ class model(object):
                     else:
                         raise Exception('Prior for theta species is not properly defined: must be, e.g., theta0_inst or theta0_inst1_inst2. Currently is '+pri)
         
+            ## With equilibrium chemistry, every modelled instrument needs logZ and CtoO priors.
+            if self.data.chemistry != 'free' and self.data_dict[ins]['temperature_profile'] is not None:
+                for name in ('logZ', 'CtoO'):
+                    if ins not in self.chem_inames[name]:
+                        raise ValueError(f'No {name} prior applies to instrument {ins} (equilibrium chemistry).')
+
         # Set the model-type to M(t):
         self.evaluate = self.evaluate_model
         self.generate = self.generate_forward_models
+
+    @staticmethod
+    def _instrument_suffix(pri, ins):
+        ## Instrument suffix of prior pri for instrument ins: '' for a global prior (e.g., isotemp), '_ins' or
+        ## '_ins1_ins2' for a prior of (or shared by) the listed instruments, and None if the prior does not apply to ins.
+        vec = pri.split('_')
+        if len(vec) == 1:
+            return ''
+        return '_' + '_'.join(vec[1:]) if ins in vec else None
 
     def get_band_kernel(self, ins, model_wavelength):
         ## Band-integration kernel for instrument ins on the native model wavelength grid (micron); cached, and rebuilt
@@ -2202,7 +2280,10 @@ class model(object):
                 if self.data.code == 'petit':
                     # Alright, we will generate the forward model using petitRADTRANS for this instrument.
 
-                    self.set_abundances(ins=ins, parameter_values=parameter_values)
+                    if self.data.chemistry == 'free':
+                        self.set_abundances(ins=ins, parameter_values=parameter_values)
+                    else:
+                        self.set_equilibrium_chemistry(ins=ins, parameter_values=parameter_values)
                     
                     ## Setting up other planetary parameters
                     ### Calculating and extracting the stellar radius in cm
@@ -2244,7 +2325,10 @@ class model(object):
                     ## In case there are filling species, we do not calculate the absolute abundances of the filling species, but rather, their ratio.
                     ## So in that case, we need to check that the sum of the non-filling species' abundances is less than or equal to 1
                     ## With composition priors, the abundances sum to 1 by construction, so no check is needed.
-                    if self.composition is None and len(self.data_dict[ins]['filling_species']) == 0:
+                    ## Free chemistry only: equilibrium chemistry gives abundances summing to 1 by construction.
+                    if self.data.chemistry != 'free':
+                        pass
+                    elif self.composition is None and len(self.data_dict[ins]['filling_species']) == 0:
                         ## That means there no filling species, so the sum of all species' abundances should ideally be 1
                         total_abundance = np.sum([ self.models[ins].model_parameters['imposed_mass_fractions'][key] for key in self.models[ins].model_parameters['imposed_mass_fractions'].keys() ])
                         if not np.isclose(total_abundance, 1.0):
@@ -2333,11 +2417,9 @@ class model(object):
                     if self.data_dict[ins]['petitTrans']:
 
                         if self.modelOK:
-                            with warnings.catch_warnings():
-                                if self.composition is not None:
-                                    ## All species are imposed with mass fractions summing to 1; pRT warns about sums < 1 at the 1e-16 level.
-                                    warnings.filterwarnings('ignore', message='the sum of mass mixing ratios')
-                                forward_wav_model, forward_spec_model = self.models[ins].calculate_spectrum(mode='transmission', rebin=prt_rebin, convolve=prt_convolve)
+                            forward = self._prt_spectrum(ins, mode='transmission', rebin=prt_rebin, convolve=prt_convolve)
+                        if self.modelOK:
+                            forward_wav_model, forward_spec_model = forward
                             self.model_spec[ins]['wavelength'] = np.ravel( ( forward_wav_model[0] * u.cm ).to(u.micron).value )
                             ## pRT returns (1, 1, N) when rebinning and (1, N) otherwise; flatten to (N,).
                             self.model_spec[ins]['spectrum'] = ( ( np.ravel(forward_spec_model[0]) / rst_cm )**2 ) * 1e6
@@ -2359,11 +2441,9 @@ class model(object):
                             self.models[ins].model_parameters['is_observed'] = True
                             self.models[ins].model_parameters['orbit_semi_major_axis'] = ( 0.01 * u.au ).to(u.cm).value
 
-                            with warnings.catch_warnings():
-                                if self.composition is not None:
-                                    ## All species are imposed with mass fractions summing to 1; pRT warns about sums < 1 at the 1e-16 level.
-                                    warnings.filterwarnings('ignore', message='the sum of mass mixing ratios')
-                                forward_wav_model, forward_spec_model = self.models[ins].calculate_spectrum(mode='emission', rebin=prt_rebin, convolve=prt_convolve, scale=True)
+                            forward = self._prt_spectrum(ins, mode='emission', rebin=prt_rebin, convolve=prt_convolve, scale=True)
+                        if self.modelOK:
+                            forward_wav_model, forward_spec_model = forward
                             self.model_spec[ins]['wavelength'] = np.ravel( ( forward_wav_model[0] * u.cm ).to(u.micron).value )
                             ## pRT returns (1, 1, N) when rebinning and (1, N) otherwise; flatten to (N,).
                             self.model_spec[ins]['spectrum'] = np.ravel(forward_spec_model[0]) * 1e6
@@ -2425,6 +2505,48 @@ class model(object):
             if 'FORWARD' not in self.data.mode.keys():
                 self.model_spec[ins]['variances'] = self.data.depth_err[ins] ** 2 + parameter_values['sigma_w_' + ins ] ** 2
 
+
+    def _prt_spectrum(self, ins, **kwargs):
+        ## pRT spectrum of instrument ins; returns None (and sets modelOK to False) if the chemistry cannot be computed.
+        try:
+            with warnings.catch_warnings():
+                if self.composition is not None:
+                    ## All species are imposed with mass fractions summing to 1; pRT warns about sums < 1 at the 1e-16 level.
+                    warnings.filterwarnings('ignore', message='the sum of mass mixing ratios')
+                result = self.models[ins].calculate_spectrum(**kwargs)
+        except chem.ChemistryError as error:
+            if self.data.verbose:
+                print(f'Invalid chemistry for instrument {ins}: {error}')
+            self.modelOK = False
+            return None
+        if self.data.chemistry != 'free':
+            self.chemistry_profiles[ins] = self.data.chemistry_adapters[ins].last
+        return result
+
+    def set_equilibrium_chemistry(self, ins, parameter_values):
+        ## Parameters of the equilibrium chemistry (computed inside pRT, see chemistry.py); line-* priors give the
+        ## free species of hybrid chemistry (VMRs if petit_vmr, otherwise mass fractions).
+        free = {}
+        for ls in self.data_dict[ins]['free_line_species']:
+            free[ chem.species_basename(ls) ] = self.line_abundance(ins, ls, parameter_values)
+        quench = self.chem_inames['logPquench'].get(ins, None)
+        self.models[ins].model_parameters['chatak_chemistry_parameters'] = {
+            'logZ': parameter_values['logZ' + self.chem_inames['logZ'][ins]],
+            'CtoO': parameter_values['CtoO' + self.chem_inames['CtoO'][ins]],
+            'logPquench': parameter_values['logPquench' + quench] if quench is not None else None,
+            'free': free if len(free) > 0 else None,
+            'free_is_vmr': bool(self.data.petit_vmr),
+        }
+
+    def get_chemistry_profiles(self, parameter_values, instrument=None):
+        ## Abundance profiles (pressures [bar], temperatures [K], VMRs, mean molar mass) of the model for the given
+        ## parameter values (equilibrium chemistry only).
+        if self.data.chemistry == 'free':
+            raise ValueError('Chemistry profiles are only available with equilibrium chemistry.')
+        self.generate_forward_models(self.internal_parameter_names(dict(parameter_values)), rebin=False)
+        if instrument is None:
+            return dict(self.chemistry_profiles)
+        return self.chemistry_profiles.get(instrument, None)
 
     def line_abundance(self, ins, ls, parameter_values):
         ## Abundance of line species ls (with the resolution suffix, if any) from the parameter values.
