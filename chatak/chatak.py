@@ -2281,14 +2281,9 @@ class model(object):
 
         ## With composition priors, compute the VMRs once (they are the same for all instruments);
         ## invalid compositions (CLR points outside the floor) are rejected without calling the forward model.
-        if self.composition is not None:
-            theta = composition.theta_from_parameters(parameter_values, self.composition)
-            X, valid = composition.params_to_vmr(theta, self.composition)
-            if not valid:
-                self.modelOK = False
-                return
-            self.composition_vmr = { sp: float(x) for sp, x in X.items() }
-        
+        if not self._set_composition(parameter_values):
+            return
+
         for ins in self.instruments:
 
             ## We do the calculation ONLY is there is temperature profile available for this instrument. Otherwise the spectrum is simply zeros
@@ -2297,128 +2292,7 @@ class model(object):
                 if self.data.code == 'petit':
                     # Alright, we will generate the forward model using petitRADTRANS for this instrument.
 
-                    if self.data.chemistry == 'free':
-                        self.set_abundances(ins=ins, parameter_values=parameter_values)
-                    else:
-                        self.set_equilibrium_chemistry(ins=ins, parameter_values=parameter_values)
-                    
-                    ## Setting up other planetary parameters
-                    ### Calculating and extracting the stellar radius in cm
-                    rst = parameter_values['rst']
-                    rst_cm = ( rst * u.R_sun ).to(u.cm).value
-
-                    rp = ( parameter_values['rprs'] * rst * u.R_sun ).to(u.cm).value
-                    self.models[ins].model_parameters['planet_radius'] = rp
-
-                    ### Either mass or surface gravity must be provided.
-                    if self.data_dict['mass_fit']:
-                        mp = parameter_values['mp'] * u.M_earth
-                        #self.models[ins].model_parameters['planet_mass'] = mp.to(u.g).value
-                        # Converting the mass to surface gravity using the radius:
-                        g = ( con.G * mp / ( rp * u.cm )**2 ).to(u.cm / u.s**2).value
-                        self.models[ins].model_parameters['reference_gravity'] = g
-                    else:
-                        self.models[ins].model_parameters['reference_gravity'] = parameter_values['surfgrav']
-
-                    ## Reference pressure
-                    self.models[ins].model_parameters['reference_pressure'] = parameter_values['refP']
-
-                    ## Convolution settings for the model
-                    if self.convolve and not self.data_dict[ins]['photometric']:
-                        if 'FORWARD' in self.data.mode.keys():
-                            self.models[ins].model_parameters['convolve_resolving_power'] = self.resolving_power
-                        else:
-                            self.models[ins].model_parameters['convolve_resolving_power'] = self.resolving_power[ins]
-
-                    ## See if the user has provided cloud top pressure
-                    if self.data_dict[ins]['gray_cloud']:
-                        self.models[ins].model_parameters['opaque_cloud_top_pressure'] = parameter_values['ctp' + self.ctp_inames[ins]]
-
-                    ## Setting the parameters for haze factor
-                    if self.data_dict[ins]['haze']:
-                        self.models[ins].model_parameters['haze_factor'] = parameter_values['hazefac' + self.haze_inames[ins]]
-
-                    ## Let's check the sum of the abundances of all species (it should ideally be 1)
-                    ## In case there are filling species, we do not calculate the absolute abundances of the filling species, but rather, their ratio.
-                    ## So in that case, we need to check that the sum of the non-filling species' abundances is less than or equal to 1
-                    ## With composition priors, the abundances sum to 1 by construction, so no check is needed.
-                    ## Free chemistry only: equilibrium chemistry gives abundances summing to 1 by construction.
-                    if self.data.chemistry != 'free':
-                        pass
-                    elif self.composition is None and len(self.data_dict[ins]['filling_species']) == 0:
-                        ## That means there no filling species, so the sum of all species' abundances should ideally be 1
-                        total_abundance = np.sum([ self.models[ins].model_parameters['imposed_mass_fractions'][key] for key in self.models[ins].model_parameters['imposed_mass_fractions'].keys() ])
-                        if not np.isclose(total_abundance, 1.0):
-                            print(f"Total abundance of all species should ideally be 1, but got {total_abundance}")
-                            self.modelOK = False
-                    elif self.composition is None:
-                        ## There are filling species, so the sum of the non-filling species' abundances should be less than or equal to 1
-                        total_abundance = np.sum([ self.models[ins].model_parameters['imposed_mass_fractions'][key] for key in self.models[ins].model_parameters['imposed_mass_fractions'].keys() ])
-                        if total_abundance > 1.0:
-                            print(f"Total abundance of non-filling species should be less than or equal to 1, but got {total_abundance}")
-                            self.modelOK = False
-
-                    ## ------ Setting the temperature profile parameters
-                    if self.data_dict[ins]['temperature_profile'] == 'isothermal':
-                        self.models[ins].model_parameters['T_iso'] = parameter_values['isotemp' + self.tp_inames[ins] ]
-                    
-                    elif self.data_dict[ins]['temperature_profile'] == 'guillot':
-                        self.models[ins].model_parameters['T_int'] = parameter_values['Tint' + self.tp_inames[ins] ]
-                        self.models[ins].model_parameters['T_eq'] = parameter_values['Teq' + self.tp_inames[ins] ]
-                        self.models[ins].model_parameters['kappa_IR'] = parameter_values['kappaIR' + self.tp_inames[ins] ]
-                        self.models[ins].model_parameters['g'] = parameter_values['gamma' + self.tp_inames[ins] ]
-
-                        if self.data_dict['mass_fit']:
-                            self.models[ins].model_parameters['surf_grav'] = g
-                        else:
-                            self.models[ins].model_parameters['surf_grav'] = parameter_values['surfgrav']
-
-                    elif self.data_dict[ins]['temperature_profile'] == 'madhu':
-                        self.models[ins].model_parameters['a1'] = parameter_values['a1' + self.tp_inames[ins] ]
-                        self.models[ins].model_parameters['a2'] = parameter_values['a2' + self.tp_inames[ins] ]
-                        self.models[ins].model_parameters['log10P1'] = parameter_values['log10P1' + self.tp_inames[ins] ]
-                        self.models[ins].model_parameters['log10P2'] = parameter_values['log10P2' + self.tp_inames[ins] ]
-                        self.models[ins].model_parameters['log10P3'] = parameter_values['log10P3' + self.tp_inames[ins] ]
-                        self.models[ins].model_parameters['Tref'] = parameter_values['Tref' + self.tp_inames[ins] ]
-                        
-                        try:
-                            self.models[ins].model_parameters['b1'] = parameter_values['b1' + self.tp_inames[ins] ]
-                        except:
-                            self.models[ins].model_parameters['b1'] = 0.5
-
-                        try:
-                            self.models[ins].model_parameters['b2'] = parameter_values['b2' + self.tp_inames[ins] ]
-                        except:
-                            self.models[ins].model_parameters['b2'] = 0.5
-
-                    elif self.data_dict[ins]['temperature_profile'] == 'powerlaw':
-                        self.models[ins].model_parameters['T0'] = parameter_values['T0' + self.tp_inames[ins] ]
-                        self.models[ins].model_parameters['alpha'] = parameter_values['alpha' + self.tp_inames[ins] ]
-
-                    elif self.data_dict[ins]['temperature_profile'] == 'tgrad':
-                        self.models[ins].model_parameters['Tbottom'] = parameter_values['Tbottom' + self.tp_inames[ins] ]
-                        self.models[ins].model_parameters['Ptop'] = parameter_values['Ptop' + self.tp_inames[ins] ]
-                        ## Let's create an array to save all gradiets (doesn't matter how many)
-                        tgradients = []
-                        for param in parameter_values:
-                            if param.startswith('Tgrad'):
-                                tgradients.append(parameter_values[param])
-                        self.models[ins].model_parameters['gradients'] = np.array(tgradients)
-
-                    elif self.data_dict[ins]['temperature_profile'] == 'tcs':
-                        tcs_values = []
-                        for param in parameter_values:
-                            if param.startswith('Tcs'):
-                                tcs_values.append(parameter_values[param])
-                        self.models[ins].model_parameters['T_points'] = np.array(tcs_values)
-
-                    elif self.data_dict[ins]['temperature_profile'] == 'tls':
-                        tls_values = []
-                        for param in parameter_values:
-                            if param.startswith('Tls'):
-                                tls_values.append(parameter_values[param])
-                        self.models[ins].model_parameters['T_points'] = np.array(tls_values)
-                        
+                    rst_cm = self._set_model_parameters(ins, parameter_values)
 
                     ## Band-integrated instruments (response function, photometry, or stellar weighting): pRT computes the
                     ## spectrum on its native grid and we integrate it over the bins ourselves. Otherwise, pRT rebins.
@@ -2451,13 +2325,6 @@ class model(object):
 
                     elif self.data_dict[ins]['petitEmiss']:
                         if self.modelOK:
-                            ## We need some more parameters to calculate the emission spectrum
-                            self.models[ins].model_parameters['star_radius'] = rst_cm
-                            self.models[ins].model_parameters['system_distance'] = ( 1 * u.pc ).to(u.cm).value
-                            self.models[ins].model_parameters['is_around_star'] = True
-                            self.models[ins].model_parameters['is_observed'] = True
-                            self.models[ins].model_parameters['orbit_semi_major_axis'] = ( 0.01 * u.au ).to(u.cm).value
-
                             forward = self._prt_spectrum(ins, mode='emission', rebin=prt_rebin, convolve=prt_convolve, scale=True)
                         if self.modelOK:
                             forward_wav_model, forward_spec_model = forward
@@ -2522,6 +2389,199 @@ class model(object):
             if 'FORWARD' not in self.data.mode.keys():
                 self.model_spec[ins]['variances'] = self.data.depth_err[ins] ** 2 + parameter_values['sigma_w_' + ins ] ** 2
 
+
+    def _set_composition(self, parameter_values):
+        ## With composition priors, compute the VMRs (the same for all instruments). Returns False (and sets modelOK to
+        ## False) for an invalid composition; always True without composition priors.
+        if self.composition is None:
+            return True
+        theta = composition.theta_from_parameters(parameter_values, self.composition)
+        X, valid = composition.params_to_vmr(theta, self.composition)
+        if not valid:
+            self.modelOK = False
+            return False
+        self.composition_vmr = { sp: float(x) for sp, x in X.items() }
+        return True
+
+    def get_atmosphere(self, parameter_values, instrument=None):
+        ## Atmospheric structure of the model for the given parameter values, computed without radiative transfer (only the
+        ## temperature profile and the chemistry): {'pressures' [bar], 'temperatures' [K], 'vmr': {species: VMR},
+        ## 'mmw': mean molar mass [amu]}, all arrays over the pressure layers (ascending pressures). Works for free,
+        ## composition, and equilibrium chemistry. Returns a dict over the modelled instruments (or the profiles of
+        ## instrument); the entry is None for an invalid model (e.g., invalid abundances or chemistry).
+        parameter_values = self.internal_parameter_names(dict(parameter_values))
+        instruments = self.instruments if instrument is None else [instrument]
+        instruments = [ins for ins in instruments if self.data_dict[ins]['temperature_profile'] is not None]
+        self.modelOK = True
+        out = { ins: None for ins in instruments }
+        if self._set_composition(parameter_values):
+            for ins in instruments:
+                self.modelOK = True
+                self._set_model_parameters(ins, parameter_values)
+                if not self.modelOK:
+                    continue
+                try:
+                    with warnings.catch_warnings():
+                        warnings.filterwarnings('ignore', message='the sum of mass mixing ratios')
+                        self.models[ins].update_spectral_calculation_parameters(**self.models[ins].model_parameters)
+                except chem.ChemistryError:
+                    continue
+                out[ins] = self.current_atmosphere(ins)
+        self.modelOK = all(value is not None for value in out.values())
+        return out if instrument is None else out.get(instrument, None)
+
+    def current_atmosphere(self, ins):
+        ## Atmospheric structure (see get_atmosphere) of the last model computed for instrument ins.
+        m = self.models[ins]
+        pressures = np.asarray(m.pressures, dtype=float) * 1e-6       # cgs -> bar
+        ones = np.ones(pressures.size)
+        mmw = ones * np.ravel(m.mean_molar_masses)
+        if not hasattr(self, '_molar_masses'):
+            self._molar_masses = {}
+        vmr = {}
+        for name, w in m.mass_fractions.items():
+            base = chem.species_basename(name)
+            if base in vmr:
+                continue
+            if base not in self._molar_masses:
+                self._molar_masses[base] = chem.molar_mass(base)
+            vmr[base] = ones * np.ravel(w) * mmw / self._molar_masses[base]
+        return {'pressures': pressures, 'temperatures': ones * np.ravel(m.temperatures), 'vmr': vmr, 'mmw': mmw}
+
+    def _set_model_parameters(self, ins, parameter_values):
+        ## Set the pRT model parameters of instrument ins (abundances, planet, clouds, temperature profile) from the
+        ## parameter values; sets modelOK to False for invalid free abundances. Returns the stellar radius in cm.
+        if self.data.chemistry == 'free':
+            self.set_abundances(ins=ins, parameter_values=parameter_values)
+        else:
+            self.set_equilibrium_chemistry(ins=ins, parameter_values=parameter_values)
+
+        ## Setting up other planetary parameters
+        ### Calculating and extracting the stellar radius in cm
+        rst = parameter_values['rst']
+        rst_cm = ( rst * u.R_sun ).to(u.cm).value
+
+        rp = ( parameter_values['rprs'] * rst * u.R_sun ).to(u.cm).value
+        self.models[ins].model_parameters['planet_radius'] = rp
+
+        ### Either mass or surface gravity must be provided.
+        if self.data_dict['mass_fit']:
+            mp = parameter_values['mp'] * u.M_earth
+            #self.models[ins].model_parameters['planet_mass'] = mp.to(u.g).value
+            # Converting the mass to surface gravity using the radius:
+            g = ( con.G * mp / ( rp * u.cm )**2 ).to(u.cm / u.s**2).value
+            self.models[ins].model_parameters['reference_gravity'] = g
+        else:
+            self.models[ins].model_parameters['reference_gravity'] = parameter_values['surfgrav']
+
+        ## Reference pressure
+        self.models[ins].model_parameters['reference_pressure'] = parameter_values['refP']
+
+        ## Convolution settings for the model
+        if self.convolve and not self.data_dict[ins]['photometric']:
+            if 'FORWARD' in self.data.mode.keys():
+                self.models[ins].model_parameters['convolve_resolving_power'] = self.resolving_power
+            else:
+                self.models[ins].model_parameters['convolve_resolving_power'] = self.resolving_power[ins]
+
+        ## See if the user has provided cloud top pressure
+        if self.data_dict[ins]['gray_cloud']:
+            self.models[ins].model_parameters['opaque_cloud_top_pressure'] = parameter_values['ctp' + self.ctp_inames[ins]]
+
+        ## Setting the parameters for haze factor
+        if self.data_dict[ins]['haze']:
+            self.models[ins].model_parameters['haze_factor'] = parameter_values['hazefac' + self.haze_inames[ins]]
+
+        ## Let's check the sum of the abundances of all species (it should ideally be 1)
+        ## In case there are filling species, we do not calculate the absolute abundances of the filling species, but rather, their ratio.
+        ## So in that case, we need to check that the sum of the non-filling species' abundances is less than or equal to 1
+        ## With composition priors, the abundances sum to 1 by construction, so no check is needed.
+        ## Free chemistry only: equilibrium chemistry gives abundances summing to 1 by construction.
+        if self.data.chemistry != 'free':
+            pass
+        elif self.composition is None and len(self.data_dict[ins]['filling_species']) == 0:
+            ## That means there no filling species, so the sum of all species' abundances should ideally be 1
+            total_abundance = np.sum([ self.models[ins].model_parameters['imposed_mass_fractions'][key] for key in self.models[ins].model_parameters['imposed_mass_fractions'].keys() ])
+            if not np.isclose(total_abundance, 1.0):
+                print(f"Total abundance of all species should ideally be 1, but got {total_abundance}")
+                self.modelOK = False
+        elif self.composition is None:
+            ## There are filling species, so the sum of the non-filling species' abundances should be less than or equal to 1
+            total_abundance = np.sum([ self.models[ins].model_parameters['imposed_mass_fractions'][key] for key in self.models[ins].model_parameters['imposed_mass_fractions'].keys() ])
+            if total_abundance > 1.0:
+                print(f"Total abundance of non-filling species should be less than or equal to 1, but got {total_abundance}")
+                self.modelOK = False
+
+        ## ------ Setting the temperature profile parameters
+        if self.data_dict[ins]['temperature_profile'] == 'isothermal':
+            self.models[ins].model_parameters['T_iso'] = parameter_values['isotemp' + self.tp_inames[ins] ]
+
+        elif self.data_dict[ins]['temperature_profile'] == 'guillot':
+            self.models[ins].model_parameters['T_int'] = parameter_values['Tint' + self.tp_inames[ins] ]
+            self.models[ins].model_parameters['T_eq'] = parameter_values['Teq' + self.tp_inames[ins] ]
+            self.models[ins].model_parameters['kappa_IR'] = parameter_values['kappaIR' + self.tp_inames[ins] ]
+            self.models[ins].model_parameters['g'] = parameter_values['gamma' + self.tp_inames[ins] ]
+
+            if self.data_dict['mass_fit']:
+                self.models[ins].model_parameters['surf_grav'] = g
+            else:
+                self.models[ins].model_parameters['surf_grav'] = parameter_values['surfgrav']
+
+        elif self.data_dict[ins]['temperature_profile'] == 'madhu':
+            self.models[ins].model_parameters['a1'] = parameter_values['a1' + self.tp_inames[ins] ]
+            self.models[ins].model_parameters['a2'] = parameter_values['a2' + self.tp_inames[ins] ]
+            self.models[ins].model_parameters['log10P1'] = parameter_values['log10P1' + self.tp_inames[ins] ]
+            self.models[ins].model_parameters['log10P2'] = parameter_values['log10P2' + self.tp_inames[ins] ]
+            self.models[ins].model_parameters['log10P3'] = parameter_values['log10P3' + self.tp_inames[ins] ]
+            self.models[ins].model_parameters['Tref'] = parameter_values['Tref' + self.tp_inames[ins] ]
+
+            try:
+                self.models[ins].model_parameters['b1'] = parameter_values['b1' + self.tp_inames[ins] ]
+            except:
+                self.models[ins].model_parameters['b1'] = 0.5
+
+            try:
+                self.models[ins].model_parameters['b2'] = parameter_values['b2' + self.tp_inames[ins] ]
+            except:
+                self.models[ins].model_parameters['b2'] = 0.5
+
+        elif self.data_dict[ins]['temperature_profile'] == 'powerlaw':
+            self.models[ins].model_parameters['T0'] = parameter_values['T0' + self.tp_inames[ins] ]
+            self.models[ins].model_parameters['alpha'] = parameter_values['alpha' + self.tp_inames[ins] ]
+
+        elif self.data_dict[ins]['temperature_profile'] == 'tgrad':
+            self.models[ins].model_parameters['Tbottom'] = parameter_values['Tbottom' + self.tp_inames[ins] ]
+            self.models[ins].model_parameters['Ptop'] = parameter_values['Ptop' + self.tp_inames[ins] ]
+            ## Let's create an array to save all gradiets (doesn't matter how many)
+            tgradients = []
+            for param in parameter_values:
+                if param.startswith('Tgrad'):
+                    tgradients.append(parameter_values[param])
+            self.models[ins].model_parameters['gradients'] = np.array(tgradients)
+
+        elif self.data_dict[ins]['temperature_profile'] == 'tcs':
+            tcs_values = []
+            for param in parameter_values:
+                if param.startswith('Tcs'):
+                    tcs_values.append(parameter_values[param])
+            self.models[ins].model_parameters['T_points'] = np.array(tcs_values)
+
+        elif self.data_dict[ins]['temperature_profile'] == 'tls':
+            tls_values = []
+            for param in parameter_values:
+                if param.startswith('Tls'):
+                    tls_values.append(parameter_values[param])
+            self.models[ins].model_parameters['T_points'] = np.array(tls_values)
+
+        if self.data_dict[ins]['petitEmiss']:
+            ## We need some more parameters to calculate the emission spectrum
+            self.models[ins].model_parameters['star_radius'] = rst_cm
+            self.models[ins].model_parameters['system_distance'] = ( 1 * u.pc ).to(u.cm).value
+            self.models[ins].model_parameters['is_around_star'] = True
+            self.models[ins].model_parameters['is_observed'] = True
+            self.models[ins].model_parameters['orbit_semi_major_axis'] = ( 0.01 * u.au ).to(u.cm).value
+
+        return rst_cm
 
     def _prt_spectrum(self, ins, **kwargs):
         ## pRT spectrum of instrument ins; returns None (and sets modelOK to False) if the chemistry cannot be computed.
@@ -2709,7 +2769,6 @@ class GaussianProcesses(object):
 
         # Name of input instrument if given:
         self.instrument = instrument
-        self.sigma_factor = 1e-6                    # White noise term
 
         self.X = data.GP_regressors[instrument]     # Input GP regressor
         self.yerr = data.depth_err[instrument]      # Error on the transit depth
@@ -2809,8 +2868,8 @@ class GaussianProcesses(object):
                     self.input_instrument.append( '_'.join(vec[2:]) )
 
     def update_GP(self, parameter_values):
-        # Calculating the jitter term
-        jitter = parameter_values['sigma_w_' + self.instrument] * self.sigma_factor
+        # Jitter term: sigma_w is in ppm, the same units as the depths and their errors (as for instruments without GP)
+        jitter = parameter_values['sigma_w_' + self.instrument]
 
         ## And now updating th GP parameters with the given values
         if self.kernel_name == 'CeleriteExpKernel':

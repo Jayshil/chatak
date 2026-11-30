@@ -5,6 +5,7 @@ except ImportError:
     __version__ = 'unknown'
 
 from .chatak import load, fit, model
-from . import utils, composition
+from . import utils, composition, plots
+from .plots import ForwardPlots, RetrievalPlots
 
-__all__ = ['load', 'fit', 'model', 'utils', 'composition']
+__all__ = ['load', 'fit', 'model', 'utils', 'composition', 'plots', 'ForwardPlots', 'RetrievalPlots']
