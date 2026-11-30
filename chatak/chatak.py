@@ -105,6 +105,27 @@ def _use_cached_functions(sampler):
         if hasattr(obj, 'prior_transform'):
             obj.prior_transform = cached_prior_transform
 
+
+## Equal-weighted posterior samples and their log-likelihoods, read from the sampler outputs. The samplers store the
+## log-likelihood of every point they evaluate, so it does not need to be computed again after the run.
+def dynesty_equal_weighted(results):
+    ## Resample the row indices (instead of the samples), so that the samples and the log-likelihoods stay matched.
+    weights = np.exp(results['logwt'] - results['logz'][-1])
+    idx = resample_equal(np.arange(len(weights)), weights)
+    return results['samples'][idx], np.asarray(results['logl'])[idx]
+
+def ultranest_equal_weighted(results):
+    ## UltraNest draws results['samples'] as copies of the weighted points, so each row is looked up there.
+    points = np.ascontiguousarray(results['weighted_samples']['points'])
+    logl = np.asarray(results['weighted_samples']['logl'])
+    lookup = { row.tobytes(): ll for row, ll in zip(points, logl) }
+    samples = np.ascontiguousarray(results['samples'], dtype=points.dtype)
+    return results['samples'], np.array([ lookup[row.tobytes()] for row in samples ])
+
+def multinest_equal_weighted(equal_weighted_posterior):
+    ## pymultinest.Analyzer.get_equal_weighted_posterior() has (samples, n_params+1); the last column is the log-likelihood.
+    return equal_weighted_posterior[:, :-1], equal_weighted_posterior[:, -1]
+
 class load(object):
     ## Model settings that are saved in (and restored from) setup.txt. A value of None means "use the default".
     _setup_defaults = {
@@ -1592,9 +1613,8 @@ class fit(object):
                 # Extract dynesty outputs:
                 out['dynesty_output'] = results
 
-                # Get weighted posterior:
-                weights = np.exp(results['logwt'] - results['logz'][-1])
-                posterior_samples = resample_equal(results.samples, weights)
+                # Get equal-weighted posterior (and the log-likelihood of each sample):
+                posterior_samples, posterior_loglike = dynesty_equal_weighted(results)
 
                 # Get lnZ:
                 out['lnZ'] = results.logz[-1]
@@ -1653,8 +1673,8 @@ class fit(object):
 
                 # Save ultranest outputs:
                 out['ultranest_output'] = results
-                # Get weighted posterior:
-                posterior_samples = results['samples']
+                # Get equal-weighted posterior (and the log-likelihood of each sample):
+                posterior_samples, posterior_loglike = ultranest_equal_weighted(results)
                 # Get lnZ:
                 out['lnZ'] = results['logz']
                 out['lnZerr'] = results['logzerr']
@@ -1689,9 +1709,8 @@ class fit(object):
                         mna_args[arg] = kwargs[arg]
                 # Run and get output:
                 output = pymultinest.Analyzer(**mna_args)
-                # Get out parameters: this matrix has (samples,n_params+1):
-                posterior_samples = output.get_equal_weighted_posterior(
-                )[:, :-1]
+                # Get out parameters (and the log-likelihood of each sample, the last column of this (samples,n_params+1) matrix):
+                posterior_samples, posterior_loglike = multinest_equal_weighted(output.get_equal_weighted_posterior())
                 # Get INS lnZ:
                 out['lnZ'] = output.get_stats()['global evidence']
                 out['lnZerr'] = output.get_stats()['global evidence error']
@@ -1701,10 +1720,8 @@ class fit(object):
             out['posterior_samples'] = {}
             out['posterior_samples']['unnamed'] = posterior_samples
 
-            # Save log-likelihood of each of the samples:
-            out['posterior_samples']['loglike'] = np.zeros(posterior_samples.shape[0])
-            for i in tqdm(range(posterior_samples.shape[0])):
-                out['posterior_samples']['loglike'][i] = self.loglike(posterior_samples[i, :])
+            # Save log-likelihood of each of the samples (as stored by the sampler during the run):
+            out['posterior_samples']['loglike'] = posterior_loglike
 
             for pcounter, pname in enumerate(self.paramnames):
                 self.posteriors[pname] = np.median(posterior_samples[:, pcounter])
