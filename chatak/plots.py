@@ -392,7 +392,8 @@ def _continuum(prt, cia=True, rayleigh=True):
         prt._gas_continuum_contributors, prt._rayleigh_species = saved
 
 
-def contribution_spectra(mod, instrument, parameter_values, species=None, mode='only', include_continuum=True):
+def contribution_spectra(mod, instrument, parameter_values, species=None, mode='only', include_continuum=True,
+                         return_baseline=False):
     """Opacity contributions to the spectrum of a model.
 
     The atmosphere of the model is computed for the given parameter values; the spectrum is then re-computed with
@@ -415,6 +416,9 @@ def contribution_spectra(mod, instrument, parameter_values, species=None, mode='
         'removed': spectrum without the opacity of each species (and without the CIA, Rayleigh, and cloud).
     include_continuum : bool
         Include the CIA and Rayleigh opacities in the spectra of the species (mode='only').
+    return_baseline : bool
+        Also return the baseline of the species spectra: the spectrum without line opacities (the continuum, with
+        include_continuum) for mode='only', and the total spectrum for mode='removed'.
 
     Returns
     -------
@@ -422,6 +426,8 @@ def contribution_spectra(mod, instrument, parameter_values, species=None, mode='
         Wavelengths (micron) of the model (native resolution).
     spectra : dict
         Spectra (ppm), with 'Total' and one entry per species and continuum source.
+    baseline : array
+        Baseline of the species spectra (ppm), if return_baseline.
     """
     if mode not in ('only', 'removed'):
         raise ValueError("mode must be 'only' or 'removed'.")
@@ -494,6 +500,8 @@ def contribution_spectra(mod, instrument, parameter_values, species=None, mode='
                 spectra[rayleigh_name] = scale * run(set(), cia=False, cloud=False)
             if has_cloud:
                 spectra['Gray cloud'] = scale * run(set(), cia=False, rayleigh=False, cloud=True)
+            if return_baseline:
+                baseline = scale * run(set(), cia=include_continuum, rayleigh=include_continuum, cloud=False)
         else:
             for sp in selected:
                 spectra[sp] = scale * run(everything - {sp})
@@ -503,9 +511,12 @@ def contribution_spectra(mod, instrument, parameter_values, species=None, mode='
                 spectra[rayleigh_name] = scale * run(everything, rayleigh=False)
             if has_cloud:
                 spectra['Gray cloud'] = scale * run(everything, cloud=False)
+            baseline = np.copy(total)
     finally:
         for key, value in saved.items():
             setattr(prt, key, value)
+    if return_baseline:
+        return wavelength, spectra, baseline
     return wavelength, spectra
 
 
@@ -587,10 +598,46 @@ def _atmosphere_figure(profiles, species, colors, quantile_models=True, nrandom=
     return fig, (ax_vmr, ax_t)
 
 
-def _contribution_axes(ax, wavelength, spectra, colors, R_bin=None, lw=1.2, removed=False):
+def _fill_ranks(curves):
+    ## Drawing order of the filled contributions: the largest (by median) at the back, so the smaller ones stay visible.
+    ## curves is {name: [spectrum, ...]} (one spectrum per instrument).
+    medians = { name: np.nanmedian(np.concatenate([np.ravel(c) for c in spectra]))
+                for name, spectra in curves.items() if name != 'Total' }
+    return { name: rank for rank, name in enumerate(sorted(medians, key=medians.get, reverse=True)) }
+
+
+def _ylim_from_curves(ax, extra=None, margin=0.05):
+    ## y-limits from the lines only (the fills below the spectra go down to zero and are ignored), extended to include
+    ## extra [(lower, upper) arrays] (e.g., the data with their error bars).
+    ax.relim()                  # Collections (fills, error bars) are not included
+    ax.autoscale_view(scalex=False, scaley=True)
+    lo, hi = ax.get_ylim()
+    for lower, upper in ( extra or [] ):
+        pad = margin * ( hi - lo )
+        lo, hi = min(lo, np.nanmin(lower) - pad), max(hi, np.nanmax(upper) + pad)
+    ax.set_ylim(lo, hi)
+
+
+def _fills_to_baseline(name, colors, removed):
+    ## True if the fill of this contribution goes to the baseline (the species in mode 'only'; all sources in mode
+    ## 'removed'), False if it goes down to zero (the continuum sources in mode 'only').
+    if name == 'Total':
+        return False
+    return removed or name in colors
+
+
+def _contribution_axes(ax, wavelength, spectra, colors, R_bin=None, lw=1.2, removed=False, fill_below=False,
+                       fill_alpha=0.5, fill_ranks=None, baseline=None):
     ## Draw the contribution spectra (from contribution_spectra) on ax; returns the legend entries. With removed=True
     ## (mode='removed'), the labels say which opacity source is removed.
+    ## fill_below=True fills the area of each contribution with its colour (as in petitRADTRANS'
+    ## plot_opacity_contributions), in the order of fill_ranks (rank 0 at the back): between the spectrum and the
+    ## baseline (from contribution_spectra) for the species in mode 'only' and all sources in mode 'removed', so that
+    ## the coloured area is the part of the spectrum due to that source; down to zero for the continuum sources
+    ## (CIA, Rayleigh, cloud) in mode 'only'.
     handles, labels = [], []
+    if baseline is not None and R_bin is not None:
+        baseline = bin_spectrum(wavelength, baseline, R_bin)[1]
     for name, spectrum in spectra.items():
         w, s = (wavelength, spectrum) if R_bin is None else bin_spectrum(wavelength, spectrum, R_bin)
         if name == 'Total':
@@ -603,8 +650,16 @@ def _contribution_axes(ax, wavelength, spectra, colors, R_bin=None, lw=1.2, remo
             (color, ls), width, z = CONTINUUM_STYLES['Cloud'], lw, 3
         else:
             color, ls, width, z = colors[name], '-', lw, 4
-        ax.plot(w, s, color=color, ls=ls, lw=width, zorder=z)
-        handles.append(Line2D([], [], color=color, ls=ls, lw=width))
+        if fill_below and name != 'Total':
+            to_baseline = baseline is not None and _fills_to_baseline(name, colors, removed)
+            alpha = fill_alpha if to_baseline or name in colors else 0.6 * fill_alpha   # lighter grey continuum
+            z = 1. + 0.01 * ( fill_ranks or {} ).get(name, 0)
+            ax.fill_between(w, s, baseline if to_baseline else 0., color=color, alpha=alpha, lw=0, zorder=z)
+            ax.plot(w, s, color=color, ls=ls, lw=0.8, zorder=z + 0.005)
+            handles.append(Patch(facecolor=to_rgba(color, alpha), edgecolor=color, lw=0.8, ls=ls))
+        else:
+            ax.plot(w, s, color=color, ls=ls, lw=width, zorder=z)
+            handles.append(Line2D([], [], color=color, ls=ls, lw=width))
         label = species_label(name) if name in colors else name
         labels.append('Without ' + label if ( removed and name != 'Total' ) else label)
     return handles, labels
@@ -752,7 +807,7 @@ class ForwardPlots(object):
 
     @styled
     def opacity_contributions(self, species=None, mode='only', include_continuum=True, R_bin=None, xscale='linear',
-                              ax=None, save=False):
+                              fill_below=False, fill_alpha=0.5, ax=None, save=False):
         """Plot the contributions of the opacity sources to the spectrum (see :func:`contribution_spectra`).
 
         Parameters
@@ -767,11 +822,17 @@ class ForwardPlots(object):
             Bin the spectra to this resolving power.
         xscale : 'linear' or 'log'
             Scale of the wavelength axis.
+        fill_below : bool
+            Fill the area below the spectrum of each opacity source with its colour (the total stays a line), as in
+            petitRADTRANS' plot_opacity_contributions.
+        fill_alpha : float
+            Opacity of the fills (fill_below=True).
         save : bool
             Save the figure as <pout>/forward_opacity_contributions.<format>.
         """
-        wavelength, spectra = contribution_spectra(self.model, self.instrument, self.parameters, species=species,
-                                                   mode=mode, include_continuum=include_continuum)
+        wavelength, spectra, baseline = contribution_spectra(self.model, self.instrument, self.parameters,
+                                                             species=species, mode=mode,
+                                                             include_continuum=include_continuum, return_baseline=True)
         if ax is None:
             figsize = (WIDTH, 0.45 * WIDTH)
             fig = plt.figure(figsize=figsize)
@@ -780,7 +841,11 @@ class ForwardPlots(object):
             ax = fig.add_axes([0.09, 0.13, 0.89, top - 0.13])
         else:
             fig, top, ncol = ax.figure, None, None
-        handles, labels = _contribution_axes(ax, wavelength, spectra, self.colors, R_bin=R_bin, removed=mode == 'removed')
+        handles, labels = _contribution_axes(ax, wavelength, spectra, self.colors, R_bin=R_bin, removed=mode == 'removed',
+                                             fill_below=fill_below, fill_alpha=fill_alpha, baseline=baseline,
+                                             fill_ranks=_fill_ranks({ k: [v] for k, v in spectra.items() }))
+        if fill_below:
+            _ylim_from_curves(ax)
         if top is not None:
             _legend_above(fig, handles, labels, top, ncol=ncol)
         else:
@@ -1512,7 +1577,8 @@ class RetrievalPlots(object):
     # ----------------------------------------------------------------------------------------- contributions
     @styled
     def opacity_contributions(self, species=None, instruments=None, mode='only', include_continuum=True, R_bin=None,
-                              show_data=True, xscale='linear', parameter_values=None, save=False):
+                              show_data=True, xscale='linear', fill_below=False, fill_alpha=0.5, parameter_values=None,
+                              save=False):
         """Plot the contributions of the opacity sources to the posterior median model (see
         :func:`contribution_spectra`), with the detrended data.
 
@@ -1532,6 +1598,11 @@ class RetrievalPlots(object):
             Overplot the detrended data.
         xscale : 'linear' or 'log'
             Scale of the wavelength axis.
+        fill_below : bool
+            Fill the area below the spectrum of each opacity source with its colour (the total stays a line), as in
+            petitRADTRANS' plot_opacity_contributions.
+        fill_alpha : float
+            Opacity of the fills (fill_below=True).
         parameter_values : dict or None
             Parameter values of the model (default: :attr:`median_parameters`).
         save : bool
@@ -1544,12 +1615,14 @@ class RetrievalPlots(object):
             groups.setdefault(_mode_name(self.data.mode[ins]), []).append(ins)
         figs, all_axes = [], []
         for mode_name, group in groups.items():
-            curves = {}
+            curves, baselines = {}, []
             for ins in group:
-                wavelength, spectra = contribution_spectra(self.model, ins, p, species=species, mode=mode,
-                                                           include_continuum=include_continuum)
+                wavelength, spectra, baseline = contribution_spectra(self.model, ins, p, species=species, mode=mode,
+                                                                     include_continuum=include_continuum,
+                                                                     return_baseline=True)
                 for name, spectrum in spectra.items():
                     curves.setdefault(name, []).append((wavelength, spectrum))
+                baselines.append((wavelength, baseline))
             figsize = (WIDTH, 0.47 * WIDTH)
             fig = plt.figure(figsize=figsize)
             nentries = len(curves) + ( len(group) if show_data else 0 )
@@ -1558,24 +1631,37 @@ class RetrievalPlots(object):
             ax = fig.add_axes([0.09, 0.13, 0.89, top - 0.13])
             handles, labels = [], []
             merge = self._global_atmosphere() and len(group) > 1
-            for name, segments in curves.items():
+            ranks = _fill_ranks({ name: [s for _, s in segments] for name, segments in curves.items() })
+
+            def prepare(segments):
+                ## Bin and (for a shared atmosphere) merge the segments of the instruments.
                 if R_bin is not None:
                     segments = [bin_spectrum(w, s, R_bin) for w, s in segments]
                 if merge:
                     w, s = _merge_segments(segments)
                     segments = [(w, s[0])]
-                for k, (w, s) in enumerate(segments):
-                    h, l = _contribution_axes(ax, w, { name: s }, self.colors, removed=mode == 'removed')
+                return segments
+
+            base_segments = prepare(baselines)
+            for name, segments in curves.items():
+                for k, (w, s) in enumerate(prepare(segments)):
+                    h, l = _contribution_axes(ax, w, { name: s }, self.colors, removed=mode == 'removed',
+                                              fill_below=fill_below, fill_alpha=fill_alpha, fill_ranks=ranks,
+                                              baseline=base_segments[k][1])
                     if k == 0:
                         handles += h
                         labels += l
             wmin = min(np.nanmin(w) for segs in curves.values() for w, _ in segs)
             wmax = max(np.nanmax(w) for segs in curves.values() for w, _ in segs)
+            data_ranges = []
             if show_data:
                 for ins in group:
                     wav, detrended, errors = self.detrended_data(ins)
                     handles.append(_errorbar(ax, wav, detrended, errors, self.instrument_colors[ins], zorder=4))
                     labels.append(ins)
+                    data_ranges.append((detrended - errors, detrended + errors))
+            if fill_below:
+                _ylim_from_curves(ax, extra=data_ranges)
             _legend_above(fig, handles, labels, top, ncol=ncol)
             _wavelength_axis(ax, xscale)
             ax.set_xlim(wmin, wmax)
