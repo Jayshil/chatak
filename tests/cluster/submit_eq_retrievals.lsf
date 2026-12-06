@@ -9,16 +9,19 @@
 # Run only some configurations of the array, e.g. the first one, or the 3rd and 5th:
 #     bsub -J "chatak-eq[1]" < cluster/submit_eq_retrievals.lsf
 #     bsub -J "chatak-eq[3,5]" < cluster/submit_eq_retrievals.lsf
-# Resume checkpointed runs (dynesty checkpoints every 10 minutes; LSF copies the submission environment):
-#     RESUME=1 bsub < cluster/submit_eq_retrievals.lsf
+# Resuming is automatic: a configuration with a checkpoint (written every 10 minutes) continues from it, and a finished
+# one (posteriors.pkl present) only reloads its results. Just submit again, e.g. with a different wall time:
+#     bsub -W 24:00 -J "chatak-eq[2]" < cluster/submit_eq_retrievals.lsf
+# To start a configuration from scratch, set RESTART=1 (as an export inside this script: the submission environment
+# does not reach the job on every cluster) or delete its Analysis/EqInjection_<name>/retrieval/ folder.
 #
 #BSUB -J "chatak-eq[1-7]"
 #BSUB -n 32
 #BSUB -R "span[hosts=1]"
 #BSUB -R "rusage[mem=2GB]"
-#BSUB -W 12:00
-#BSUB -o logs/chatak-eq_%J_%I.out
-#BSUB -e logs/chatak-eq_%J_%I.err
+#BSUB -W 16:00
+#BSUB -o chatak-eq_%J_%I.out
+#BSUB -e chatak-eq_%J_%I.err
 #BSUB -q hpc
 #
 # -n 32 with span[hosts=1]: 32 cores on a single node (the sampler uses multiprocessing, not MPI).
@@ -48,10 +51,12 @@ CONFIGS=(
 INDEX="${LSB_JOBINDEX:-1}"
 CONFIG="${CONFIGS[$((INDEX - 1))]}"
 EXTRA=""
-if [ "${RESUME:-0}" = "1" ]; then EXTRA="--resume"; fi
+if [ "${RESTART:-0}" = "1" ]; then EXTRA="--restart"; fi
 NCORES="${LSB_DJOB_NUMPROC:-1}"
 
 echo "Host: $(hostname); configuration $INDEX: $CONFIG; cores: $NCORES"
 python /work2/lbuc/japa/Codes/chatak/tests/cluster/check_fastchem_speed.py || echo "Continuing despite the FastChem speed warning."
 
-python -u /work2/lbuc/japa/Codes/chatak/tests/Retrieval_eq_injection.py $CONFIG --nthreads "$NCORES" $EXTRA
+CMD="python -u /work2/lbuc/japa/Codes/chatak/tests/Retrieval_eq_injection.py $CONFIG --nthreads $NCORES $EXTRA"
+echo "Running: $CMD"
+$CMD

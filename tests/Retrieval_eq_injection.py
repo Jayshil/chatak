@@ -49,8 +49,17 @@ def parse_args():
     parser.add_argument('--fastchem-input', default=None, help="FastChem's input/ folder (default: $FASTCHEM_INPUT_PATH)")
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--out', default=None, help='output folder (default: Analysis/EqInjection_<configuration>)')
-    parser.add_argument('--resume', action='store_true', help='resume a checkpointed dynesty run')
+    parser.add_argument('--resume', action='store_true',
+                        help='resume the checkpointed dynesty run (automatic when a checkpoint exists; fails without one)')
+    parser.add_argument('--restart', action='store_true',
+                        help='start the sampling from scratch even if a checkpoint exists (the checkpoint is overwritten)')
     return parser.parse_args()
+
+
+def checkpoint_file(args, out):
+    ## As named by chatak.fit: <pout>/<sampler prefix>_checkpoint.pkl
+    prefix = {'dynamic_dynesty': '_dynesty_DNS_', 'dynesty': '_dynesty_NS_'}.get(args.sampler, args.sampler + '_')
+    return os.path.join(out, 'retrieval', prefix + '_checkpoint.pkl')
 
 
 def configuration_tag(args):
@@ -194,6 +203,16 @@ def main():
     print(f'Configuration: {configuration_tag(args)}; output: {out}; nthreads: {args.nthreads}')
     print(f'OMP_NUM_THREADS={os.environ.get("OMP_NUM_THREADS", "unset")}')
 
+    ## Resume automatically from an existing checkpoint: a new run would overwrite it within checkpoint_every.
+    checkpoint = checkpoint_file(args, out)
+    if args.resume and args.restart:
+        raise SystemExit('--resume and --restart exclude each other.')
+    if args.resume and not os.path.exists(checkpoint):
+        raise SystemExit(f'--resume: no checkpoint at {checkpoint}')
+    resume = os.path.exists(checkpoint) and not args.restart
+    print(f'Resuming from {checkpoint}' if resume else
+          'Starting a new run' + (' (overwriting the existing checkpoint)' if os.path.exists(checkpoint) else ''))
+
     from chatak import load
     t0 = time.time()
     wav, dep, err, wav_band, res_func = synthetic_data(args, out)
@@ -205,7 +224,7 @@ def main():
 
     t0 = time.time()
     res = data.fit(sampler=args.sampler, n_live_points=args.nlive, nthreads=args.nthreads if args.nthreads > 1 else None,
-                   dynesty_save_states=True, checkpoint_every=10 * 60, dynesty_resume=args.resume, resume=args.resume)
+                   dynesty_save_states=True, checkpoint_every=10 * 60, dynesty_resume=resume, resume=resume)
     print(f'Retrieval finished ({( time.time() - t0 ) / 3600.:.2f} h).')
     summarize(res, names, dists, out)
 

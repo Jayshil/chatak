@@ -12,8 +12,8 @@
 #BSUB -R "span[hosts=1]"
 #BSUB -R "rusage[mem=2GB]"
 #BSUB -W 2:00
-#BSUB -o logs/chatak-pool-bench_%J.out
-#BSUB -e logs/chatak-pool-bench_%J.err
+#BSUB -o chatak-pool-bench_%J.out
+#BSUB -e chatak-pool-bench_%J.err
 #BSUB -q hpc
 
 set -eo pipefail

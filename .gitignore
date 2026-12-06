@@ -223,4 +223,7 @@ chatak/tests
 test*.py
 test*.ipynb
 tests/Analysis
+tests/Analysis__OLD
 tests/logs
+*.out
+*.err
