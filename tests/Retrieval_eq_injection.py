@@ -11,6 +11,7 @@ Examples:
     python Retrieval_eq_injection.py --chemistry fastchem --elements H He C N O    # reduced network
     python Retrieval_eq_injection.py --chemistry fastchem --hybrid --quench        # free SO2 + CH4/CO/H2O quenching
     python Retrieval_eq_injection.py --chemistry easychem --truth-chemistry fastchem   # cross-backend test
+    python Retrieval_eq_injection.py --chemistry fastchem --elements H He C N O --truth-elements full   # reduced-network bias
 
 Run it from the tests/ folder or anywhere (paths are relative to this file). FastChem needs FASTCHEM_INPUT_PATH (or
 --fastchem-input) pointing to FastChem's input/ folder.
@@ -41,6 +42,10 @@ def parse_args():
     parser.add_argument('--quench', action='store_true', help='add a quench pressure (logPquench)')
     parser.add_argument('--truth-chemistry', choices=['easychem', 'fastchem'], default=None,
                         help='backend used for the synthetic data (default: --chemistry; FastChem truths use direct mode)')
+    parser.add_argument('--truth-elements', nargs='+', default=None,
+                        help='FastChem network of the synthetic data: "full" or elements, e.g., H He C N O '
+                             '(default: --elements). E.g., --elements H He C N O --truth-elements full measures the '
+                             'bias of a reduced network')
     parser.add_argument('--sampler', default='dynamic_dynesty')
     parser.add_argument('--nlive', type=int, default=500)
     parser.add_argument('--nthreads', type=int, default=int(os.environ.get('SLURM_CPUS_PER_TASK', os.environ.get('LSB_DJOB_NUMPROC', 1))),
@@ -53,6 +58,8 @@ def parse_args():
                         help='resume the checkpointed dynesty run (automatic when a checkpoint exists; fails without one)')
     parser.add_argument('--restart', action='store_true',
                         help='start the sampling from scratch even if a checkpoint exists (the checkpoint is overwritten)')
+    parser.add_argument('--plot-only', action='store_true',
+                        help='only redraw corner.png from the finished run (retrieval/*posteriors.pkl); no models are built')
     return parser.parse_args()
 
 
@@ -74,7 +81,18 @@ def configuration_tag(args):
         tag += '_quench'
     if args.truth_chemistry and args.truth_chemistry != args.chemistry:
         tag += f'_truth-{args.truth_chemistry}'
+    if args.truth_elements is not None and truth_elements(args) != args.elements:
+        tag += '_truth-' + ( ''.join(truth_elements(args)) if truth_elements(args) else 'full' )
     return tag
+
+
+def truth_elements(args):
+    ## FastChem elements of the synthetic data: None = full network.
+    if args.truth_elements is None:
+        return args.elements
+    if [e.lower() for e in args.truth_elements] == ['full']:
+        return None
+    return args.truth_elements
 
 
 def load_observations():
@@ -92,7 +110,8 @@ def load_observations():
 def chemistry_settings(args, chemistry, truth=False):
     if chemistry != 'fastchem':
         return {}
-    settings = {'mode': 'direct' if truth else args.mode, 'elements': args.elements, 'condensation': args.condensation,
+    settings = {'mode': 'direct' if truth else args.mode, 'elements': truth_elements(args) if truth else args.elements,
+                'condensation': args.condensation,
                 'grid_nthreads': args.grid_nthreads or args.nthreads}
     if args.fastchem_input:
         settings['input_path'] = args.fastchem_input
@@ -182,23 +201,54 @@ def summarize(res, names, dists, out):
     with open(os.path.join(out, 'recovery_summary.txt'), 'w') as f:
         f.write(text + '\n')
 
+    corner_plot(samples, names, dists, out)
+
+
+def corner_plot(samples, names, dists, out):
+    ## Corner plot of the free parameters with the injected values; log-uniform parameters (refP) are shown as log10.
     try:
         import corner
         import matplotlib
         matplotlib.use('Agg')
         import matplotlib.pyplot as plt
-        free = [n for n, d in zip(names, dists) if d != 'fixed' and n in samples]
-        fig = corner.corner(np.vstack([samples[n] for n in free]).T, labels=free, show_titles=True,
-                            truths=[TRUTHS.get(n, 0. if n.startswith('offset_') else None) for n in free])
-        fig.savefig(os.path.join(out, 'corner.png'), dpi=120)
-        plt.close(fig)
     except ImportError:
         print('corner/matplotlib not available: no corner plot.')
+        return
+    columns, labels, truths = [], [], []
+    for name, dist in zip(names, dists):
+        if dist == 'fixed' or name not in samples:
+            continue
+        truth = TRUTHS.get(name, 0. if name.startswith('offset_') else None)
+        if dist == 'loguniform':
+            columns.append(np.log10(samples[name]))
+            labels.append(f'log10({name})')
+            truths.append(None if truth is None else np.log10(truth))
+        else:
+            columns.append(samples[name])
+            labels.append(name)
+            truths.append(truth)
+    fig = corner.corner(np.vstack(columns).T, labels=labels, truths=truths, show_titles=True, title_fmt='.4g',
+                        title_kwargs={'fontsize': 9}, label_kwargs={'fontsize': 10})
+    fig.savefig(os.path.join(out, 'corner.png'), dpi=120)
+    plt.close(fig)
 
 
 def main():
     args = parse_args()
+    if args.truth_elements is not None and ( args.truth_chemistry or args.chemistry ) != 'fastchem':
+        raise SystemExit('--truth-elements needs FastChem synthetic data (--chemistry or --truth-chemistry fastchem).')
     out = args.out or os.path.join(HERE, 'Analysis', 'EqInjection_' + configuration_tag(args))
+    if args.plot_only:
+        import pickle
+        posteriors = glob(os.path.join(out, 'retrieval', '*posteriors.pkl'))
+        if not posteriors:
+            raise SystemExit(f'--plot-only: no finished run in {out}')
+        with open(posteriors[0], 'rb') as f:
+            samples = pickle.load(f)['posterior_samples']
+        _, names, dists = build_priors(args, fixed=False)
+        corner_plot(samples, names, dists, out)
+        print(f'Wrote {os.path.join(out, "corner.png")}')
+        return
     os.makedirs(out, exist_ok=True)
     print(f'Configuration: {configuration_tag(args)}; output: {out}; nthreads: {args.nthreads}')
     print(f'OMP_NUM_THREADS={os.environ.get("OMP_NUM_THREADS", "unset")}')

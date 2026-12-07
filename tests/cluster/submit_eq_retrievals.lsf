@@ -15,7 +15,7 @@
 # To start a configuration from scratch, set RESTART=1 (as an export inside this script: the submission environment
 # does not reach the job on every cluster) or delete its Analysis/EqInjection_<name>/retrieval/ folder.
 #
-#BSUB -J "chatak-eq[1-7]"
+#BSUB -J "chatak-eq[1-8]"
 #BSUB -n 32
 #BSUB -R "span[hosts=1]"
 #BSUB -R "rusage[mem=2GB]"
@@ -47,6 +47,7 @@ CONFIGS=(
     "--chemistry easychem --hybrid"
     "--chemistry fastchem --hybrid --quench"
     "--chemistry easychem --truth-chemistry fastchem"
+    "--chemistry fastchem --elements H He C N O --truth-elements full"
 )
 INDEX="${LSB_JOBINDEX:-1}"
 CONFIG="${CONFIGS[$((INDEX - 1))]}"
