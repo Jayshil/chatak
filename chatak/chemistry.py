@@ -58,7 +58,9 @@ FASTCHEM_DEFAULTS = {
     'abundance_file': 'element_abundances/asplund_2009.dat',
     'logK_file': 'logK/logK.dat',
     'cond_file': 'logK/logK_condensates.dat',
-    'condensation': None,                   # None, 'equilibrium', or 'rainout'
+    'condensation': None,                   # None (gas only), 'equilibrium' (condensates stay in each layer), or
+                                            # 'rainout' (condensed elements are removed from all layers above; the
+                                            # model layers are passed to FastChem from the bottom up; direct mode only)
     'elements': None,                       # None: full network; otherwise a reduced network with these elements
     'ions': True,                           # include ions (adds e- to the reduced network)
     'grid_logZ': None,                      # [min, max, n]; default: from the logZ priors in steps of 0.2 dex
@@ -169,6 +171,12 @@ def normalize_settings(chemistry, settings):
         raise ValueError(f"FastChem mode must be 'direct' or 'grid', not {normalized['mode']!r}.")
     if normalized['condensation'] not in (None, 'equilibrium', 'rainout'):
         raise ValueError(f"condensation must be None, 'equilibrium', or 'rainout', not {normalized['condensation']!r}.")
+    if normalized['mode'] == 'grid' and normalized['condensation'] == 'rainout':
+        ## Rainout depletes each layer by the condensation in the layers below it, so it depends on the whole
+        ## temperature profile and cannot be tabulated point by point.
+        raise ValueError("condensation='rainout' needs FastChem's direct mode (chemistry_settings['mode'] = 'direct'): "
+                         "rainout depends on the whole temperature profile, so it cannot be pre-computed on a grid. "
+                         "condensation='equilibrium' works in both modes.")
     if normalized['elements'] is not None:
         elements = [str(el) for el in normalized['elements'] if el != 'e-']
         missing = [el for el in ('H', 'He', 'C', 'O') if el not in elements]
@@ -534,11 +542,18 @@ class _FastChemSolver(object):
 
     def solve(self, temperatures, pressures, logZ, CtoO, ratios=None):
         ## Returns (VMRs [n_points, n_species], mean molecular weight [n_points], number of non-converged calls).
+        ## The points form one atmospheric profile when condensation='rainout' (any pressure order).
         self.fc.setElementAbundances(self.element_abundances(logZ, CtoO, ratios))
+        temperatures = np.asarray(temperatures, dtype=float)
+        pressures = np.asarray(pressures, dtype=float)
 
+        ## FastChem's rainout processes the points in array order and removes the condensed elements from all later
+        ## points, so the layers must go from the bottom (highest pressure) to the top. pRT's order is the reverse:
+        ## sort here and restore the original order of the results below.
+        order = np.argsort(-pressures, kind='stable') if self.condensation == 'rainout' else None
         inp, out = self.pyfastchem.FastChemInput(), self.pyfastchem.FastChemOutput()
-        inp.temperature = np.asarray(temperatures, dtype=float)
-        inp.pressure = np.asarray(pressures, dtype=float)
+        inp.temperature = temperatures if order is None else temperatures[order]
+        inp.pressure = pressures if order is None else pressures[order]
         if self.condensation == 'equilibrium':
             inp.equilibrium_condensation = True
         elif self.condensation == 'rainout':
@@ -550,6 +565,10 @@ class _FastChemSolver(object):
         densities = np.asarray(out.number_densities, dtype=float)
         vmr = densities[:, self.index] / np.sum(densities, axis=1)[:, None]
         mmw = np.asarray(out.mean_molecular_weight, dtype=float)
+        if order is not None:
+            inverse = np.empty_like(order)
+            inverse[order] = np.arange(order.size)
+            vmr, mmw = vmr[inverse], mmw[inverse]
         return vmr, mmw, int(flag == self.pyfastchem.FASTCHEM_NO_CONVERGENCE)
 
 
