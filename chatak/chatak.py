@@ -1411,6 +1411,9 @@ class load(object):
 
         ## ------- Calculating the forward model for the given parameters.
         mod.generate_forward_models(parameter_values=post, rebin=False)
+        if not mod.modelOK:
+            ## E.g., an invalid composition, which stops before any spectrum is computed.
+            raise ValueError(f'Invalid forward model: {mod.invalid_reason or "the model could not be computed"}.')
 
         ## ------- Extracting the forward model
         forward_wavelength = mod.model_spec['FORWARD']['wavelength']
@@ -1873,6 +1876,7 @@ class model(object):
         self.models = self.data.models
 
         self.modelOK = True
+        self.invalid_reason = None      # why the last model was invalid (modelOK False), see _set_invalid
 
         ## Composition (clr/dirichlet) priors, if any; the VMRs of the current model are saved in composition_vmr.
         self.composition = self.data.composition
@@ -2313,6 +2317,7 @@ class model(object):
         ## We will loop through the instruments and generate the model spectrum for each instrument using the SpectralModel class from petitRADTRANS (or the appropriate class for the chosen forward model code).
 
         self.modelOK = True
+        self.invalid_reason = None
 
         ## With composition priors, compute the VMRs once (they are the same for all instruments);
         ## invalid compositions (CLR points outside the floor) are rejected without calling the forward model.
@@ -2356,7 +2361,7 @@ class model(object):
                                 self.model_spec[ins]['spectrum'] = kernel['normalised'] @ self.model_spec[ins]['spectrum']
                                 self.model_spec[ins]['wavelength'] = np.copy(self.data.wavelength[ins])
                         else:
-                            self.model_spec[ins]['wavelength'], self.model_spec[ins]['spectrum'] = np.copy(self.data.wavelength[ins]), np.ones(len(self.data.wavelength[ins]))
+                            self._invalid_model_spectrum(ins)
 
                     elif self.data_dict[ins]['petitEmiss']:
                         if self.modelOK:
@@ -2376,7 +2381,7 @@ class model(object):
                                 self.model_spec[ins]['spectrum'] = ( kernel['kernel'] @ ( self.model_spec[ins]['spectrum'] * star_flux ) ) / ( kernel['kernel'] @ star_flux )
                                 self.model_spec[ins]['wavelength'] = np.copy(self.data.wavelength[ins])
                         else:
-                            self.model_spec[ins]['wavelength'], self.model_spec[ins]['spectrum'] = np.copy(self.data.wavelength[ins]), np.ones(len(self.data.wavelength[ins]))
+                            self._invalid_model_spectrum(ins)
 
                 else:
                     raise NotImplementedError(f"Currently only petitRADTRANS is supported for models. Unsupported code: {self.data.code}")
@@ -2425,6 +2430,20 @@ class model(object):
                 self.model_spec[ins]['variances'] = self.data.depth_err[ins] ** 2 + parameter_values['sigma_w_' + ins ] ** 2
 
 
+    def _set_invalid(self, reason):
+        ## Mark the current model as invalid (the likelihood rejects it); the reason is reported by forward runs.
+        self.modelOK = False
+        if getattr(self, 'invalid_reason', None) is None:
+            self.invalid_reason = reason
+
+    def _invalid_model_spectrum(self, ins):
+        ## Placeholder spectrum of an invalid model at the data wavelengths (fits reject it through modelOK). Forward runs
+        ## have no data wavelengths and need the spectrum itself, so they raise an error with the reason instead.
+        if self.data.wavelength is None:
+            raise ValueError(f'Invalid model for instrument {ins}: '
+                             f'{getattr(self, "invalid_reason", None) or "the model could not be computed"}.')
+        self.model_spec[ins]['wavelength'], self.model_spec[ins]['spectrum'] = np.copy(self.data.wavelength[ins]), np.ones(len(self.data.wavelength[ins]))
+
     def _set_composition(self, parameter_values):
         ## With composition priors, compute the VMRs (the same for all instruments). Returns False (and sets modelOK to
         ## False) for an invalid composition; always True without composition priors.
@@ -2433,7 +2452,8 @@ class model(object):
         theta = composition.theta_from_parameters(parameter_values, self.composition)
         X, valid = composition.params_to_vmr(theta, self.composition)
         if not valid:
-            self.modelOK = False
+            self._set_invalid('the composition parameters give abundances outside the allowed range (below the '
+                              'abundance floor of the composition priors)')
             return False
         self.composition_vmr = { sp: float(x) for sp, x in X.items() }
         return True
@@ -2448,6 +2468,7 @@ class model(object):
         instruments = self.instruments if instrument is None else [instrument]
         instruments = [ins for ins in instruments if self.data_dict[ins]['temperature_profile'] is not None]
         self.modelOK = True
+        self.invalid_reason = None
         out = { ins: None for ins in instruments }
         if self._set_composition(parameter_values):
             for ins in instruments:
@@ -2539,13 +2560,15 @@ class model(object):
             total_abundance = np.sum([ self.models[ins].model_parameters['imposed_mass_fractions'][key] for key in self.models[ins].model_parameters['imposed_mass_fractions'].keys() ])
             if not np.isclose(total_abundance, 1.0):
                 print(f"Total abundance of all species should ideally be 1, but got {total_abundance}")
-                self.modelOK = False
+                self._set_invalid(f'without filling species, the abundances of all species must sum to 1, but they sum '
+                                  f'to {total_abundance}')
         elif self.composition is None:
             ## There are filling species, so the sum of the non-filling species' abundances should be less than or equal to 1
             total_abundance = np.sum([ self.models[ins].model_parameters['imposed_mass_fractions'][key] for key in self.models[ins].model_parameters['imposed_mass_fractions'].keys() ])
             if total_abundance > 1.0:
                 print(f"Total abundance of non-filling species should be less than or equal to 1, but got {total_abundance}")
-                self.modelOK = False
+                self._set_invalid(f'the abundances of the non-filling species must sum to <= 1, but they sum to '
+                                  f'{total_abundance}')
 
         ## ------ Setting the temperature profile parameters
         if self.data_dict[ins]['temperature_profile'] == 'isothermal':
@@ -2629,7 +2652,7 @@ class model(object):
         except chem.ChemistryError as error:
             if self.data.verbose:
                 print(f'Invalid chemistry for instrument {ins}: {error}')
-            self.modelOK = False
+            self._set_invalid(f'invalid chemistry ({error})')
             return None
         if self.data.chemistry != 'free':
             self.chemistry_profiles[ins] = self.data.chemistry_adapters[ins].last
