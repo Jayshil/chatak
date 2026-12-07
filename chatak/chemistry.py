@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import hashlib
 import warnings
@@ -21,6 +22,10 @@ except ImportError:
 ## Conventions (identical for both backends):
 ##   - logZ = [M/H]: all elements except H, He (and electrons) are scaled by 10**logZ relative to solar.
 ##   - CtoO: the C/O number ratio is set by changing O at fixed (metallicity-scaled) C, as in pRT's table.
+##   - Element ratios (optional, FastChem direct mode only): priors named XtoY (X, Y element symbols, e.g., NtoO, SitoO,
+##                 MgtoSi, NatoH) set the number ratio X/Y by changing X: X = (X/Y) * Y, with Y after logZ, CtoO, and the
+##                 other ratios (chains such as SitoO + MgtoSi are applied in order). logZ then scales the elements
+##                 that no ratio sets. An element can only be set by one prior; H and He cannot be set.
 ##   - logPquench: CH4, CO and H2O VMRs are held at their value at the quench pressure for all lower pressures
 ##                 (same layer rule as pRT's table); the other species are rescaled so that the VMRs sum to 1.
 ##   - Free (hybrid) species: line-* priors impose vertically constant abundances (VMRs if petit_vmr, otherwise
@@ -35,6 +40,14 @@ CHEMISTRY_MODELS = ('free', 'easychem', 'fastchem')
 EQUILIBRIUM_PRIORS = ('logZ', 'CtoO', 'logPquench')
 QUENCH_SPECIES = ('CH4', 'CO', 'H2O')
 MIN_VMR = 1e-40   # floor before taking logs (grid interpolation)
+
+## Element ratio priors: XtoY with X and Y element symbols (see element_ratio).
+ELEMENT_SYMBOLS = frozenset((
+    'H He Li Be B C N O F Ne Na Mg Al Si P S Cl Ar K Ca Sc Ti V Cr Mn Fe Co Ni Cu Zn Ga Ge As Se Br Kr Rb Sr Y Zr Nb Mo '
+    'Tc Ru Rh Pd Ag Cd In Sn Sb Te I Xe Cs Ba La Ce Pr Nd Pm Sm Eu Gd Tb Dy Ho Er Tm Yb Lu Hf Ta W Re Os Ir Pt Au Hg Tl '
+    'Pb Bi Po At Rn Fr Ra Ac Th Pa U Np Pu Am Cm Bk Cf Es Fm Md No Lr Rf Db Sg Bh Hs Mt Ds Rg Cn Nh Fl Mc Lv Ts Og').split())
+_ELEMENT_RATIO_PATTERN = re.compile(r'^([A-Z][a-z]?)to([A-Z][a-z]?)$')
+FIXED_ELEMENTS = ('H', 'He')     # elements that element ratios cannot set
 
 ## Species names whose FastChem names cannot be obtained with convertToHillNotation.
 FASTCHEM_SPECIAL_NAMES = {'H-': 'H1-', 'e-': 'e-'}
@@ -75,6 +88,65 @@ def molar_mass(species):
 def cia_components(cia):
     ## Species needed by a collision-induced absorption pair, e.g., 'H2--He' -> ['H2', 'He'].
     return [species_basename(sp) for sp in cia.split('--')]
+
+
+def species_elements(species):
+    ## Elements of a chemical formula, e.g., 'CO2' -> {'C', 'O'}, 'H-' -> {'H'}.
+    return { el for el in re.findall(r'[A-Z][a-z]?', species) if el in ELEMENT_SYMBOLS }
+
+
+# --------------------------------------------------------------------------------------------------------------------
+#                                                  Element ratios
+# --------------------------------------------------------------------------------------------------------------------
+
+def element_ratio(name):
+    ## (X, Y) for an element ratio name 'XtoY' (e.g., 'SitoO' -> ('Si', 'O')), otherwise None.
+    match = _ELEMENT_RATIO_PATTERN.match(name)
+    if match is None or match.group(1) not in ELEMENT_SYMBOLS or match.group(2) not in ELEMENT_SYMBOLS:
+        return None
+    return match.group(1), match.group(2)
+
+
+def ratio_elements(name):
+    ## (element set by the ratio, reference element): X = ratio * Y, except CtoO, which sets O = C / CtoO (pRT's table).
+    x, y = element_ratio(name)
+    return ( y, x ) if name == 'CtoO' else ( x, y )
+
+
+def order_element_ratios(names):
+    ## Check a set of element ratios (including CtoO) and return them in the order to apply them: every ratio comes after
+    ## the ratio that sets its reference element (e.g., SitoO before MgtoSi).
+    setter = {}
+    for name in names:
+        if element_ratio(name) is None:
+            raise ValueError(f'{name!r} is not an element ratio (XtoY with element symbols X and Y).')
+        element, reference = ratio_elements(name)
+        if element == reference:
+            raise ValueError(f'The element ratio {name} relates {element} to itself.')
+        if element in FIXED_ELEMENTS:
+            raise ValueError(f'The element ratio {name} would set {element}; {" and ".join(FIXED_ELEMENTS)} cannot be '
+                             'set by element ratios (use the inverse ratio, e.g., NtoH instead of HtoN).')
+        if element in setter:
+            raise ValueError(f'The element ratios {setter[element][0]} and {name} both set {element}; only one prior can '
+                             f'set an element (CtoO sets O).')
+        setter[element] = (name, reference)
+
+    order, done = [], set()
+    def visit(element, path):
+        if element in done:
+            return
+        if element in path:
+            loop = path[path.index(element):] + [element]
+            raise ValueError('The element ratios ' + ', '.join(setter[el][0] for el in loop[:-1]) +
+                             f' form a loop ({" -> ".join(loop)}); one of the elements must be a fixed reference.')
+        name, reference = setter[element]
+        if reference in setter:
+            visit(reference, path + [element])
+        done.add(element)
+        order.append(name)
+    for element in setter:
+        visit(element, [])
+    return order
 
 
 def normalize_settings(chemistry, settings):
@@ -194,13 +266,14 @@ class InstrumentChemistry(object):
         ## Profiles of the last model: pressures (bar), temperatures (K), VMRs of the needed species, mean molar mass.
         return self._shared['last']
 
-    def mass_fractions(self, pressures, temperatures, logZ, CtoO, logPquench=None, free=None, free_is_vmr=False):
+    def mass_fractions(self, pressures, temperatures, logZ, CtoO, logPquench=None, free=None, free_is_vmr=False,
+                       ratios=None):
         pressures = np.asarray(pressures, dtype=float).ravel()
         temperatures = np.asarray(temperatures, dtype=float).ravel()
         if np.any(~np.isfinite(temperatures)) or np.any(temperatures <= 0):
             raise ChemistryError('Non-physical temperature profile.')
 
-        vmr, mmw = self.backend.equilibrium(pressures, temperatures, logZ, CtoO)
+        vmr, mmw = self.backend.equilibrium(pressures, temperatures, logZ, CtoO, ratios=ratios)
         masses = self.backend.molar_masses(list(vmr.keys()) + list(free.keys() if free else []))
         if logPquench is not None:
             vmr, mmw = apply_quench(pressures, vmr, mmw, 10**logPquench, masses)
@@ -216,7 +289,8 @@ class InstrumentChemistry(object):
             w = vmr[sp] * masses[sp] / mmw
             for name in names:
                 mass_fractions[name] = np.copy(w)
-        self._shared['last'] = {'pressures': pressures, 'temperatures': temperatures, 'vmr': vmr, 'mmw': mmw}
+        self._shared['last'] = {'pressures': pressures, 'temperatures': temperatures, 'vmr': vmr, 'mmw': mmw,
+                                'parameters': {'logZ': logZ, 'CtoO': CtoO, 'ratios': dict(ratios) if ratios else None}}
         return mass_fractions
 
 
@@ -230,15 +304,16 @@ def prt_mean_molar_masses(mass_fractions, chatak_chemistry, **kwargs):
 
 
 class _CachedEquilibrium(object):
-    ## Base class of the backends: the chemistry only depends on (pressures, temperatures, logZ, C/O), so the last result
-    ## is kept and reused. Instruments sharing the temperature profile and chemistry parameters (the usual case) then
-    ## compute the chemistry once per likelihood evaluation instead of once per instrument.
-    def equilibrium(self, pressures, temperatures, logZ, CtoO):
-        key = (float(logZ), float(CtoO), len(self.species), np.ascontiguousarray(pressures, dtype=float).tobytes(),
-               np.ascontiguousarray(temperatures, dtype=float).tobytes())
+    ## Base class of the backends: the chemistry only depends on (pressures, temperatures, logZ, C/O, element ratios), so
+    ## the last result is kept and reused. Instruments sharing the temperature profile and chemistry parameters (the usual
+    ## case) then compute the chemistry once per likelihood evaluation instead of once per instrument.
+    def equilibrium(self, pressures, temperatures, logZ, CtoO, ratios=None):
+        ratios = { name: float(value) for name, value in ratios.items() } if ratios else None
+        key = (float(logZ), float(CtoO), tuple(sorted(ratios.items())) if ratios else (), len(self.species),
+               np.ascontiguousarray(pressures, dtype=float).tobytes(), np.ascontiguousarray(temperatures, dtype=float).tobytes())
         cache = getattr(self, '_last_equilibrium', None)
         if cache is None or cache[0] != key:
-            cache = (key, self._equilibrium(pressures, temperatures, logZ, CtoO))
+            cache = (key, self._equilibrium(pressures, temperatures, logZ, CtoO, ratios))
             self._last_equilibrium = cache
         vmr, mmw = cache[1]
         ## Copies, so that the cached result cannot be modified by the caller.
@@ -291,7 +366,9 @@ class PRTTableChemistry(_CachedEquilibrium):
     def prepare(self, **kwargs):
         self.table   # load the table once
 
-    def _equilibrium(self, pressures, temperatures, logZ, CtoO):
+    def _equilibrium(self, pressures, temperatures, logZ, CtoO, ratios=None):
+        if ratios:
+            raise ChemistryError(f"Element ratios ({', '.join(ratios)}) need chemistry='fastchem'.")
         n = pressures.size
         ## interpolate_mass_fractions clips its inputs in place, so pass copies.
         mass_fractions, mmw, _ = self.table.interpolate_mass_fractions(
@@ -407,9 +484,9 @@ class _FastChemSolver(object):
             self.fc = pyfastchem.FastChem(files['abundance_file'], files['logK_file'], 0)
         self.condensation = condensation
         self.solar = np.array(self.fc.getElementAbundances(), dtype=float)
-        symbols = [self.fc.getElementSymbol(i) for i in range(self.fc.getElementNumber())]
-        self.metals = np.array([s not in ('H', 'He', 'e-') for s in symbols])
-        self.iC, self.iO = self.fc.getElementIndex('C'), self.fc.getElementIndex('O')
+        self.symbols = [self.fc.getElementSymbol(i) for i in range(self.fc.getElementNumber())]
+        self.metals = np.array([s not in ('H', 'He', 'e-') for s in self.symbols])
+        self._ratio_plans = {}
         self.species = list(species)
         self.index = [self.species_index(sp) for sp in self.species]
         missing = [sp for sp, i in zip(self.species, self.index) if i is None]
@@ -422,12 +499,42 @@ class _FastChemSolver(object):
         index = self.fc.getGasSpeciesIndex(name)
         return None if index == self.pyfastchem.FASTCHEM_UNKNOWN_SPECIES else index
 
-    def solve(self, temperatures, pressures, logZ, CtoO):
-        ## Returns (VMRs [n_points, n_species], mean molecular weight [n_points], number of non-converged calls).
+    def element_index(self, element):
+        index = self.fc.getElementIndex(element)
+        return None if index == self.pyfastchem.FASTCHEM_UNKNOWN_SPECIES else index
+
+    def ratio_plan(self, names):
+        ## Element ratios (CtoO and the given ones) in the order to apply them, as (name, index of the element set,
+        ## index of the reference element, inverse). Raises ValueError if an element is not in the network.
+        key = tuple(sorted(set(names) - {'CtoO'}))
+        if key not in self._ratio_plans:
+            plan = []
+            for name in order_element_ratios(('CtoO',) + key):
+                element, reference = ratio_elements(name)
+                for el in (element, reference):
+                    if self.element_index(el) is None:
+                        raise ValueError(f'The element {el} of the {name} prior is not in the FastChem network.')
+                plan.append((name, self.element_index(element), self.element_index(reference), name == 'CtoO'))
+            self._ratio_plans[key] = plan
+        return self._ratio_plans[key]
+
+    def element_abundances(self, logZ, CtoO, ratios=None):
+        ## Element abundances (number densities relative to the total, FastChem's convention): solar, metals scaled by
+        ## 10**logZ, then CtoO and the element ratios applied in order.
+        values = dict(ratios) if ratios else {}
+        values['CtoO'] = CtoO
         abundances = np.copy(self.solar)
         abundances[self.metals] *= 10**logZ
-        abundances[self.iO] = abundances[self.iC] / CtoO
-        self.fc.setElementAbundances(abundances)
+        for name, i, j, inverse in self.ratio_plan(values.keys()):
+            value = float(values[name])
+            if not ( np.isfinite(value) and value > 0 ):
+                raise ChemistryError(f'The element ratio {name} must be positive (got {value}).')
+            abundances[i] = abundances[j] / value if inverse else abundances[j] * value
+        return abundances
+
+    def solve(self, temperatures, pressures, logZ, CtoO, ratios=None):
+        ## Returns (VMRs [n_points, n_species], mean molecular weight [n_points], number of non-converged calls).
+        self.fc.setElementAbundances(self.element_abundances(logZ, CtoO, ratios))
 
         inp, out = self.pyfastchem.FastChemInput(), self.pyfastchem.FastChemOutput()
         inp.temperature = np.asarray(temperatures, dtype=float)
@@ -507,9 +614,7 @@ class FastChemChemistry(_CachedEquilibrium):
         return _cached_grid(self.grid_path) if self.grid_path is not None else None
 
     def available(self, species):
-        if self._network is None:
-            self._network = _cached_solver(self.files, self.settings['condensation'], [])
-        return self._network.species_index(species) is not None
+        return self.network.species_index(species) is not None
 
     def add_species(self, species):
         for sp in species:
@@ -523,7 +628,7 @@ class FastChemChemistry(_CachedEquilibrium):
         for sp in species:
             if sp not in self._masses:
                 if self.available(sp):
-                    self._masses[sp] = float(self._network.fc.getGasSpeciesWeight(self._network.species_index(sp)))
+                    self._masses[sp] = float(self.network.fc.getGasSpeciesWeight(self.network.species_index(sp)))
                 else:
                     self._masses[sp] = molar_mass(sp)
         return {sp: self._masses[sp] for sp in species}
@@ -546,11 +651,53 @@ class FastChemChemistry(_CachedEquilibrium):
         if self.settings['mode'] == 'grid':
             self._prepare_grid(np.asarray(pressures, dtype=float), ranges or {})
 
-    def _equilibrium(self, pressures, temperatures, logZ, CtoO):
+    @property
+    def network(self):
+        ## FastChem object without output species (element and species look-ups).
+        if self._network is None:
+            self._network = _cached_solver(self.files, self.settings['condensation'], [])
+        return self._network
+
+    def check_element_ratios(self, names):
+        ## Check at setup that element ratio priors can be used: direct mode, consistent ratios, elements in the network.
+        names = [name for name in names if name != 'CtoO']
+        if not names:
+            return
+        if self.settings['mode'] != 'direct':
+            raise ValueError(f"Element ratio priors ({', '.join(names)}) are only supported in FastChem's direct mode "
+                             "(chemistry_settings['mode'] = 'direct'), not in grid mode.")
+        try:
+            self.network.ratio_plan(names)
+        except ValueError as error:
+            if self.settings['elements'] is not None:
+                raise ValueError(f"{error} Add it to chemistry_settings['elements'] (reduced network: "
+                                 f"{self.settings['elements']}).") from None
+            raise
+
+    def element_abundances(self, logZ, CtoO, ratios=None, elements=None):
+        ## Abundances of the given elements (default: C, O, and those of the element ratios) as {element: (X/H number
+        ## ratio, [X/H] in dex relative to solar)}.
+        network = self.network
+        if elements is None:
+            elements = ['C', 'O']
+            for name in ( ratios or {} ):
+                elements += [el for el in element_ratio(name) if el not in elements and el not in FIXED_ELEMENTS]
+        abundances = network.element_abundances(logZ, CtoO, ratios)
+        iH = network.element_index('H')
+        result = {}
+        for el in elements:
+            i = network.element_index(el)
+            ratio = abundances[i] / abundances[iH]
+            result[el] = (ratio, np.log10(ratio / ( network.solar[i] / network.solar[iH] )))
+        return result
+
+    def _equilibrium(self, pressures, temperatures, logZ, CtoO, ratios=None):
         if self.settings['mode'] == 'grid':
+            if ratios:
+                raise ChemistryError(f"Element ratios ({', '.join(ratios)}) are not supported in FastChem's grid mode.")
             vmr, mmw = self._interpolate_grid(pressures, temperatures, logZ, CtoO)
         else:
-            vmr, mmw, not_converged = self.solver.solve(temperatures, pressures, logZ, CtoO)
+            vmr, mmw, not_converged = self.solver.solve(temperatures, pressures, logZ, CtoO, ratios)
             if not_converged:
                 self.not_converged += 1
                 self._warn_once('convergence', 'FastChem did not fully converge for some models (results are used).')
@@ -675,9 +822,14 @@ def make_backend(chemistry, settings, work_dir=None, verbose=False):
     raise ValueError(f'No equilibrium chemistry backend for chemistry={chemistry!r}.')
 
 
-def write_chemistry_profiles(path, profiles):
+def write_chemistry_profiles(path, profiles, elements=None):
     ## Save pressure, temperature, mean molar mass, and VMR profiles (InstrumentChemistry.last) as an ASCII table.
+    ## elements ({element: (X/H, [X/H])}, see FastChemChemistry.element_abundances) are listed in the footer.
     species = list(profiles['vmr'].keys())
     columns = [profiles['pressures'], profiles['temperatures'], profiles['mmw']] + [profiles['vmr'][sp] for sp in species]
     header = 'pressure_bar temperature_K mean_molar_mass ' + ' '.join(f'VMR_{sp}' for sp in species)
-    np.savetxt(path, np.column_stack(columns), header=header, fmt='%.10e')
+    footer = ''
+    if elements:
+        footer = 'Element abundances (number ratio X/H, and [X/H] in dex relative to solar):\n' + \
+                 '\n'.join(f'{el:<3s} X/H = {ratio:.6e}  [X/H] = {dex:+.4f}' for el, (ratio, dex) in elements.items())
+    np.savetxt(path, np.column_stack(columns), header=header, footer=footer, fmt='%.10e')

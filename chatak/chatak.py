@@ -170,6 +170,8 @@ class load(object):
         # chemistry: 'free' (default; abundances from line-* priors), 'easychem' (pRT's pre-calculated equilibrium
         #            chemistry table) or 'fastchem' (FastChem). Equilibrium chemistry needs logZ ([M/H] in dex) and CtoO
         #            priors, and optionally logPquench (log10 of the quench pressure in bar, for CH4, CO and H2O).
+        #            With FastChem (direct mode), optional element ratio priors XtoY (e.g., NtoO, SitoO, MgtoSi) set the
+        #            number ratio X/Y by changing X (CtoO changes O, as in pRT's table); see chemistry.py.
         #            line-* priors on top of equilibrium chemistry impose free (vertically constant) abundances of these
         #            species (hybrid chemistry; VMRs if petit_vmr, otherwise mass fractions).
         # line_species: species with line opacities whose abundances come from the equilibrium chemistry (e.g.,
@@ -367,6 +369,12 @@ class load(object):
         self.chemistry_settings = chem.normalize_settings(self.chemistry, self.chemistry_settings)
         self.line_species = list(self.line_species)
         self._chemistry_ranges = {}
+        ## Element ratio priors (XtoY other than CtoO, e.g., NtoO), by name without instrument suffix.
+        self.element_ratios = sorted({ pri.split('_')[0] for pri in self.priors
+                                       if chem.element_ratio(pri.split('_')[0]) is not None } - {'CtoO'})
+        if self.element_ratios and ( self.chemistry != 'fastchem' or self.chemistry_settings['mode'] != 'direct' ):
+            raise ValueError(f"Element ratio priors ({', '.join(self.element_ratios)}) need chemistry='fastchem' in "
+                             f"direct mode (chemistry_settings['mode'] = 'direct').")
         if self.chemistry == 'free':
             if len(self.line_species) > 0:
                 raise ValueError("line_species is only used with equilibrium chemistry; with chemistry='free', the line "
@@ -394,6 +402,13 @@ class load(object):
             self._chemistry_ranges[name] = (min(s[0] for s in supports), max(s[1] for s in supports))
             if name == 'CtoO' and self._chemistry_ranges[name][0] <= 0:
                 raise ValueError('The CtoO prior must only allow positive values.')
+
+        ## Element ratios: positive priors, and a consistent set (each element set once, no loops; see chemistry.py).
+        for name in self.element_ratios:
+            supports = [self._prior_support(self.priors[pri]) for pri in self.priors if pri.split('_')[0] == name]
+            if min(s[0] for s in supports) <= 0:
+                raise ValueError(f'The {name} prior must only allow positive values.')
+        chem.order_element_ratios(['CtoO'] + self.element_ratios)
 
         if self.chemistry == 'easychem':
             ## pRT clips values outside its pre-calculated table without warning, so check the ranges here.
@@ -1329,6 +1344,8 @@ class load(object):
             work_dir = os.path.join(self.pout, 'fastchem') if self.pout is not None else None
             self.chemistry_backend = chem.make_backend(self.chemistry, self.chemistry_settings, work_dir=work_dir,
                                                        verbose=self.verbose)
+            if self.element_ratios:
+                self.chemistry_backend.check_element_ratios(self.element_ratios)
 
         for i in range( len( self.instruments ) ):
             ins = self.instruments[i]
@@ -1366,6 +1383,18 @@ class load(object):
                 else:
                     raise NotImplementedError(f"Currently only petitRADTRANS is supported for models. Unsupported code: {self.code}")
 
+        ## Element ratios only change the spectrum directly through the modelled species that contain their element.
+        if self.element_ratios:
+            modelled = set()
+            for adapter in self.chemistry_adapters.values():
+                for species in adapter.species_names:
+                    modelled |= chem.species_elements(species)
+            for name in self.element_ratios:
+                element = chem.ratio_elements(name)[0]
+                if element not in modelled:
+                    warnings.warn(f'No modelled species (line, Rayleigh, or CIA) contains {element}: the {name} prior only '
+                                  f'changes the spectrum indirectly (through the other species and the mean molar mass).')
+
         ## With all species known, load the chemistry table or compute/load the FastChem grid.
         if self.chemistry_backend is not None:
             self.chemistry_backend.prepare(pressures=pressures, ranges=self._chemistry_ranges)
@@ -1398,7 +1427,12 @@ class load(object):
             ## With equilibrium chemistry, also save the abundance profiles.
             profiles = mod.chemistry_profiles.get('FORWARD', None)
             if profiles is not None:
-                chem.write_chemistry_profiles(os.path.join(self.pout, 'forward_abundances.txt'), profiles)
+                elements = None
+                if hasattr(self.chemistry_backend, 'element_abundances') and profiles.get('parameters') is not None:
+                    params = profiles['parameters']
+                    elements = self.chemistry_backend.element_abundances(params['logZ'], params['CtoO'], params['ratios'])
+                chem.write_chemistry_profiles(os.path.join(self.pout, 'forward_abundances.txt'), profiles,
+                                              elements=elements)
 
         return forward_wavelength, forward_spectrum
 
@@ -1860,7 +1894,7 @@ class model(object):
         self.ctp_inames = {}
         self.haze_inames = {}
         self.lm_inames = {}
-        self.chem_inames = { name: {} for name in chem.EQUILIBRIUM_PRIORS }
+        self.chem_inames = { name: {} for name in list(chem.EQUILIBRIUM_PRIORS) + list(getattr(self.data, 'element_ratios', [])) }
         ## Prior-name prefixes (lower case) and the dictionary saving their instrument suffixes.
         iname_prefixes = [('line', self.line_inames), ('cloud', self.cloud_inames), ('isotemp', self.tp_inames),
                           ('tint', self.tp_inames), ('log10p1', self.tp_inames), ('alpha', self.tp_inames),
@@ -1906,7 +1940,8 @@ class model(object):
                         if suffix is not None:
                             inames[ins] = suffix
 
-                ## Equilibrium chemistry parameters (logZ, CtoO, logPquench), with exact (case-sensitive) names.
+                ## Equilibrium chemistry parameters (logZ, CtoO, logPquench, element ratios), with exact (case-sensitive)
+                ## names.
                 if pri.split('_')[0] in self.chem_inames:
                     suffix = self._instrument_suffix(pri, ins)
                     if suffix is not None:
@@ -2611,6 +2646,9 @@ class model(object):
             'logZ': parameter_values['logZ' + self.chem_inames['logZ'][ins]],
             'CtoO': parameter_values['CtoO' + self.chem_inames['CtoO'][ins]],
             'logPquench': parameter_values['logPquench' + quench] if quench is not None else None,
+            ## Element ratios that apply to this instrument (the others keep their logZ-scaled solar values).
+            'ratios': { name: parameter_values[name + self.chem_inames[name][ins]]
+                        for name in self.data.element_ratios if ins in self.chem_inames[name] } or None,
             'free': free if len(free) > 0 else None,
             'free_is_vmr': bool(self.data.petit_vmr),
         }
