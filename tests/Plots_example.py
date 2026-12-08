@@ -16,7 +16,7 @@ if __name__ == '__main__':
                 wavelength_range=[0.6, 5.5], resolution='c-k')
 
     fp = ForwardPlots(data)
-    fp.spectrum(R_bin=200, save=True)                                     # transmission (or emission) spectrum
+    fp.spectrum(R_bin=200, save=True)                                     # transmission (or occultation) spectrum
     fp.atmosphere(save=True)                                              # mixing ratios + temperature profile
     fp.opacity_contributions(R_bin=200, save=True)                        # each opacity source alone
     fp.opacity_contributions(species=['CO2'], mode='removed', R_bin=200)  # spectrum without CO2

@@ -3,7 +3,7 @@
 Two classes are provided:
 
 - :class:`ForwardPlots` (forward models, from a ``chatak.load`` object in ``forward-transmission`` or
-  ``forward-emission`` mode): the spectrum, the mixing ratio and temperature profiles, and the opacity
+  ``forward-occultations`` mode): the spectrum, the mixing ratio and temperature profiles, and the opacity
   contributions of the species.
 - :class:`RetrievalPlots` (retrievals, from a ``chatak.fit`` object): the full fitted model, the detrended
   spectrum, the GP model, corner plots of the posterior and of the prior (with derived quantities), the mixing
@@ -207,11 +207,11 @@ def bin_spectrum(wavelength, spectrum, R):
 
 
 def _depth_label(mode):
-    return r'$F_{\rm p}/F_\star$ [ppm]' if 'emission' in mode else 'Transit depth [ppm]'
+    return r'$F_{\rm p}/F_\star$ [ppm]' if 'occultations' in mode else 'Transit depth [ppm]'
 
 
 def _mode_name(mode):
-    return 'emission' if 'emission' in mode else 'transmission'
+    return 'occultations' if 'occultations' in mode else 'transmission'
 
 
 def _wavelength_axis(ax, xscale='linear', label=True):
@@ -703,7 +703,7 @@ class ForwardPlots(object):
     Parameters
     ----------
     data : chatak.load
-        Load object in 'forward-transmission' or 'forward-emission' mode.
+        Load object in 'forward-transmission' or 'forward-occultations' mode.
     parameter_values : dict or None
         Parameter values to use instead of the (fixed) values of the priors.
     figure_format : str
@@ -712,7 +712,7 @@ class ForwardPlots(object):
     Main methods
     ------------
     spectrum(R_bin=None, xscale='linear')
-        Transmission or emission spectrum.
+        Transmission or occultation (secondary eclipse) spectrum.
     atmosphere(species=None)
         Mixing ratios (left) and temperature (right) as a function of pressure.
     opacity_contributions(species=None, mode='only')
@@ -730,7 +730,7 @@ class ForwardPlots(object):
         self.parameters = { name: prior['hyperparameters'] for name, prior in data.priors.items() }
         if parameter_values is not None:
             self.parameters.update(parameter_values)
-        self.mode = 'emission' if data.data_dict[self.instrument]['petitEmiss'] else 'transmission'
+        self.mode = 'occultations' if data.data_dict[self.instrument]['petitEmiss'] else 'transmission'
 
         with _quiet():
             self.model.generate_forward_models(dict(self.parameters), rebin=False)
@@ -1206,7 +1206,7 @@ class RetrievalPlots(object):
         instruments : list of str or None
             Instruments to plot (all instruments with an atmospheric model if None).
         one_plot : bool
-            Plot all instruments in one figure (one figure per instrument if False). Transmission and emission
+            Plot all instruments in one figure (one figure per instrument if False). Transmission and occultation
             instruments are always in separate figures.
         highres : bool
             Draw the atmospheric model at the native (model) resolution; otherwise at the data resolution.

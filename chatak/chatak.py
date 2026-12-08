@@ -126,6 +126,12 @@ def multinest_equal_weighted(equal_weighted_posterior):
     ## pymultinest.Analyzer.get_equal_weighted_posterior() has (samples, n_params+1); the last column is the log-likelihood.
     return equal_weighted_posterior[:, :-1], equal_weighted_posterior[:, -1]
 
+## Spectrum modes: 'transmission' (transit depths) and 'occultations' (secondary eclipse depths, Fp/Fs), for retrievals;
+## 'forward-transmission' and 'forward-occultations' for forward models.
+RETRIEVAL_MODES = ['transmission', 'occultations']
+FORWARD_MODES = ['forward-transmission', 'forward-occultations']
+OCCULTATION_MODES = ['occultations', 'forward-occultations']
+
 class load(object):
     ## Model settings that are saved in (and restored from) setup.txt. A value of None means "use the default".
     _setup_defaults = {
@@ -165,8 +171,11 @@ class load(object):
         #                (energy-counting), either a single string or a {ins: type} dict.
         # stellar_weighting: if True (or a list/dict of transmission instruments), the transit depth is weighted by the
         #                    stellar spectrum (PHOENIX at star_effective_temperature) during the band integration.
-        #                    Off by default. Emission spectra are always integrated as the ratio of the band-integrated
-        #                    planet and stellar fluxes.
+        #                    Off by default. Secondary eclipse (occultation) spectra are always integrated as the ratio of
+        #                    the band-integrated planet and stellar fluxes.
+        # mode: 'transmission' (transit depths) or 'occultations' (secondary eclipse depths, Fp/Fs), either a single
+        #       string or a {ins: mode} dict, for retrievals; 'forward-transmission' or 'forward-occultations' for
+        #       forward models. Occultations need star_effective_temperature.
         # chemistry: 'free' (default; abundances from line-* priors), 'easychem' (pRT's pre-calculated equilibrium
         #            chemistry table) or 'fastchem' (FastChem). Equilibrium chemistry needs logZ ([M/H] in dex) and CtoO
         #            priors, and optionally logPquench (log10 of the quench pressure in bar, for CH4, CO and H2O).
@@ -240,9 +249,14 @@ class load(object):
         self._nlm_func_file = 'nlm_functions.pkl'
         self.verbose = verbose
 
-        ## If mode is emission then the user need to provide the star's effective temperature.
-        if ( self.mode == 'forward-emission' or self.mode == 'emission' ) and self.star_effective_temperature is None:
-            raise ValueError('Forward emission mode requires the star\'s effective temperature.')
+        ## Check a single mode string before it decides between a forward run and a retrieval.
+        if isinstance(self.mode, str):
+            self._normalize_mode(self.mode, [])
+
+        ## Secondary eclipse (occultation) spectra need the star's effective temperature.
+        modes = self.mode.values() if isinstance(self.mode, dict) else [self.mode]
+        if any(m in OCCULTATION_MODES for m in modes) and self.star_effective_temperature is None:
+            raise ValueError('The occultations modes (secondary eclipse spectra) require star_effective_temperature.')
 
         if self.pin is not None:
             # Rerun mode: restore everything from the saved files.
@@ -254,7 +268,7 @@ class load(object):
             self.read(passed_setup)
             if self.pout is None:
                 self.pout = self.pin if self.pin[-1] == '/' else self.pin + '/'
-            if isinstance(self.mode, str):
+            if isinstance(self.mode, (str, dict)):
                 self.mode = self._normalize_mode(self.mode, self.instruments)
             if isinstance(self.resolution, (str, int, np.integer)):
                 self.resolution = self._normalize_resolution(self.resolution, self.instruments)
@@ -265,7 +279,7 @@ class load(object):
             self.init_models()
             return
 
-        if self.mode == 'forward-transmission' or self.mode == 'forward-emission':
+        if self.mode in FORWARD_MODES:
             # Forward-model runs only need priors and an output directory.
             if any(value is not None for value in [wavelength, depth, depth_err, wav_band, res_func]):
                 raise ValueError('Forward mode does not use wavelength, depth, depth_err, wav_band, or res_func.')
@@ -425,21 +439,23 @@ class load(object):
                                  f'equilibrium chemistry table [{bounds["P"][0]:.1e}, {bounds["P"][1]:.1e}] bar.')
 
     def _normalize_mode(self, mode, instrument_keys):
-        # Allow either a single legacy mode string or a per-instrument mode dict.
+        # Allow either a single mode string (for all instruments) or a per-instrument mode dict.
+        valid = RETRIEVAL_MODES + FORWARD_MODES
         if isinstance(mode, str):
-            if mode not in ['transmission', 'emission', 'forward-transmission', 'forward-emission']:
-                raise ValueError("mode must be a dict of transmission/emission values or the string 'forward-transmission', 'forward-emission'.")
+            if mode not in valid:
+                raise ValueError(f"Invalid mode '{mode}': mode must be one of {valid}, or a dict of "
+                                 f"{RETRIEVAL_MODES} values with instrument names as keys.")
             return {ins: mode for ins in instrument_keys}
         if isinstance(mode, dict):
             if set(mode.keys()) != set(instrument_keys):
                 raise ValueError('mode must have the same instrument keys as wavelength, depth, and depth_err.')
             normalized = {}
             for ins, value in mode.items():
-                if value not in ['transmission', 'emission', 'forward-transmission', 'forward-emission']:
-                    raise ValueError(f"Invalid mode for instrument {ins}: {value}")
+                if value not in valid:
+                    raise ValueError(f"Invalid mode for instrument {ins}: {value} (must be one of {valid}).")
                 normalized[ins] = value
             return normalized
-        raise TypeError("mode must be either a dict of instrument modes or the string 'forward'.")
+        raise TypeError(f"mode must be either a dict of instrument modes or one of {valid}.")
 
     def _normalize_resolution(self, resolution, instrument_keys):
         # Allow a single resolution value/string for all instruments or a per-instrument dict.
@@ -495,8 +511,8 @@ class load(object):
                 raise ValueError(f'Spectral arrays for instrument {ins} must be 1D.')
             if not (len(w) == len(d) == len(e)):
                 raise ValueError(f'wavelength/depth/depth_err length mismatch for instrument {ins}.')
-            if self.mode[ins] not in ['transmission', 'emission']:
-                raise ValueError(f"mode for instrument {ins} must be either 'transmission' or 'emission'.")
+            if self.mode[ins] not in RETRIEVAL_MODES:
+                raise ValueError(f"mode for instrument {ins} must be either 'transmission' or 'occultations'.")
             if self.resolution[ins] is not None and not isinstance(self.resolution[ins], (str, int, np.integer)):
                 raise TypeError(f'resolution for instrument {ins} must be a string or integer.')
 
@@ -582,14 +598,14 @@ class load(object):
         self.photometric = self._normalize_instrument_flags(self.photometric, spec_keys, 'photometric')
         self.detector_type = self._normalize_detector_type(self.detector_type, spec_keys)
 
-        # stellar_weighting only applies to transmission instruments (emission is always stellar-weighted).
+        # stellar_weighting only applies to transmission instruments (occultations are always stellar-weighted).
         if self.stellar_weighting is True:
             self.stellar_weighting = [ins for ins in spec_keys if self.mode[ins] == 'transmission']
         self.stellar_weighting = self._normalize_instrument_flags(self.stellar_weighting, spec_keys, 'stellar_weighting')
         for ins, flag in self.stellar_weighting.items():
             if flag and self.mode[ins] != 'transmission':
                 raise ValueError(f'stellar_weighting only applies to transmission instruments; {ins} is in {self.mode[ins]} mode '
-                                 '(emission spectra are always integrated as band-integrated planet flux / stellar flux).')
+                                 '(occultation spectra are always integrated as band-integrated planet flux / stellar flux).')
         if any(self.stellar_weighting.values()) and self.star_effective_temperature is None:
             raise ValueError('stellar_weighting requires star_effective_temperature.')
 
@@ -1135,10 +1151,11 @@ class load(object):
                     self.data_dict[ self.instruments[i] ]['petitTrans'] = True
                     if self.verbose:
                         print(f"Setting petitRADTRANS transmission fitting for instrument {self.instruments[i]}.")
-                elif self.mode[self.instruments[i]] == 'emission' or self.mode[self.instruments[i]] == 'forward-emission':
+                elif self.mode[self.instruments[i]] in OCCULTATION_MODES:
+                    ## Secondary eclipse (occultation) spectra are pRT emission spectra.
                     self.data_dict[ self.instruments[i] ]['petitEmiss'] = True
                     if self.verbose:
-                        print(f"Setting petitRADTRANS emission fitting for instrument {self.instruments[i]}.")
+                        print(f"Setting petitRADTRANS emission (occultation) fitting for instrument {self.instruments[i]}.")
             
             for pri in self.priors.keys():
                 
