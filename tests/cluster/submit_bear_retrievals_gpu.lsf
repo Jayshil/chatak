@@ -21,8 +21,8 @@ set -eo pipefail
 # ---- Environment (edit) ----
 # The same modules as for setup_bear.sh (CUDA 12.x for V100; BeAR was built for the GPU of the setup node,
 # a build for V100 (sm_70) also runs on gpua100):
-module load cuda/12.6         # (edit)
-# module load gcc/13.3.0      # (edit) if BeAR was built with a GCC module
+module load cuda/12.9.1
+module load gcc/13.4.0-binutils-2.44
 source ~/miniforge3/bin/activate
 conda activate /work2/lbuc/japa/env/prtest/
 export BEAR_PATH=$HOME/BeAR

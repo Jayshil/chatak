@@ -7,8 +7,8 @@
 # node of the type the jobs will use, e.g.:
 #     bsub -q gpuv100 -gpu "num=1:mode=exclusive_process" -n 4 -W 1:00 -R "rusage[mem=8GB]" -Is bash
 #     module avail cuda gcc            # pick the modules (names differ between clusters)
-#     module load cuda/12.6            # (edit) CUDA 12.x: CUDA 13 dropped V100 (Volta, sm_70) support
-#     module load gcc/13.3.0           # (edit) a GCC module with gfortran, if the system GCC has none
+#     module load cuda/12.9.1          # CUDA 12 (not 13: CUDA 13 dropped V100 / Volta, sm_70, support)
+#     module load gcc/13.4.0-binutils-2.44   # host compiler supported by CUDA 12.9, with gfortran
 #     source ~/miniforge3/bin/activate && conda activate /work2/lbuc/japa/env/prtest/
 #     bash tests/cluster/setup_bear.sh
 # Options (environment variables):
@@ -33,7 +33,7 @@ fail() { echo "ERROR: $*" >&2; exit 1; }
 
 # ---- Build requirements (checked before anything is built) ----
 command -v nvcc >/dev/null 2>&1 || fail "nvcc not found: load a CUDA toolkit module (e.g. 'module avail cuda', then
-       'module load cuda/12.x'). nvidia-smi only shows the driver; the compiler comes with the toolkit."
+       'module load cuda/12.9.1'; not cuda/13.* for V100). nvidia-smi only shows the driver; the compiler comes with the toolkit."
 command -v gfortran >/dev/null 2>&1 || fail "gfortran not found (upstream BeAR compiles MultiNest): load a GCC module
        with Fortran (e.g. 'module avail gcc'), or install gfortran into the conda environment
        ('conda install -c conda-forge gfortran')."
