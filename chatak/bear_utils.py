@@ -87,7 +87,8 @@ BEAR_SPECIES = {
 }
 
 ## Collision-induced absorption pairs (chatak's 'X--Y' names): BeAR symbol, default data folder (relative to the
-## opacity path), and the species whose abundances are needed.
+## opacity path; the last part is the folder name in bear_settings['cia_path']), and the species whose abundances are
+## needed.
 BEAR_CIA = {
     'H2--H2': ('CIA-H2-H2', 'CIA/H2-H2', ('H2',)),
     'H2--He': ('CIA-H2-He', 'CIA/H2-He', ('H2', 'He')),

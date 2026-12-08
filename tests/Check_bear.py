@@ -9,7 +9,8 @@ stellar contamination), it computes:
     - the mean molecular weight given to BeAR (with the carrier species) vs the full-network value of FastChem.
 The results are written to Analysis/BeARChecks/summary.txt, and the spectra to spectra_<case>.txt.
 
-Environment: BEAR_PATH (BeAR folder), BEAR_OPACITY_PATH, BEAR_STELLAR_GRID, FASTCHEM_INPUT_PATH.
+Environment: BEAR_PATH (BeAR folder), BEAR_OPACITY_PATH (or BEAR_MOLECULE_PATH, BEAR_ATOM_PATH, BEAR_CIA_PATH),
+BEAR_STELLAR_GRID, FASTCHEM_INPUT_PATH.
 """
 import argparse
 import os
@@ -30,6 +31,16 @@ def parse_args():
     parser.add_argument('--repeat', type=int, default=5, help='spectra per timing')
     parser.add_argument('--out', default=os.path.join(HERE, 'Analysis', 'BeARChecks'))
     return parser.parse_args()
+
+
+def opacity_settings():
+    ## BeAR opacity locations from the environment: BEAR_OPACITY_PATH (all data), or BEAR_MOLECULE_PATH, BEAR_ATOM_PATH,
+    ## and BEAR_CIA_PATH (each defaults to BEAR_OPACITY_PATH). Returns (bear_settings entries, whether CIA data exist).
+    keys = {'opacity_path': 'BEAR_OPACITY_PATH', 'molecule_path': 'BEAR_MOLECULE_PATH', 'atom_path': 'BEAR_ATOM_PATH',
+            'cia_path': 'BEAR_CIA_PATH'}
+    settings = { key: os.environ[name] for key, name in keys.items() if os.environ.get(name) }
+    cia_path = settings.get('cia_path', os.path.join(settings['opacity_path'], 'CIA') if 'opacity_path' in settings else None)
+    return settings, cia_path is not None and os.path.isdir(cia_path)
 
 
 def fixed(value):
@@ -69,8 +80,8 @@ def load_model(name, case, code, args, use_gpu, cia):
         settings['filling_species'] = {'H2': 0.85, 'He': 0.15}
     pout = os.path.join(args.out, f'{name}_{code}' + ('_gpu' if use_gpu else ''))
     if code == 'bear':
-        settings['bear_settings'] = {'opacity_path': os.environ['BEAR_OPACITY_PATH'], 'use_gpu': use_gpu,
-                                     'stellar_grid': os.environ.get('BEAR_STELLAR_GRID')}
+        settings['bear_settings'] = dict(opacity_settings()[0], use_gpu=use_gpu,
+                                         stellar_grid=os.environ.get('BEAR_STELLAR_GRID'))
         return load(priors=case['priors'], pout=pout, code='bear', resolution=args.resolution, **settings)
     return load(priors=case['priors'], pout=pout, code='petit', petit_vmr=True, resolution='c-k', **settings)
 
@@ -94,7 +105,7 @@ def main():
     os.makedirs(args.out, exist_ok=True)
     from chatak import bear_utils as bu
     stellar_grid = os.environ.get('BEAR_STELLAR_GRID')
-    cia = ['H2--H2', 'H2--He'] if os.path.isdir(os.path.join(os.environ['BEAR_OPACITY_PATH'], 'CIA')) else []
+    cia = ['H2--H2', 'H2--He'] if opacity_settings()[1] else []
     lines = [f'# BeAR checks: R = {args.resolution}, {args.wavelength_range} micron, CIA = {cia}']
     edges = np.exp(np.arange(np.log(args.wavelength_range[0] * 1.02), np.log(args.wavelength_range[1] * 0.98), 1. / 100.))
 

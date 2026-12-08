@@ -18,7 +18,8 @@ Examples:
     python Retrieval_bear_injection.py --case eq --gpu
     python Retrieval_bear_injection.py --case free --truth-code petit
 
-Environment: BEAR_PATH (BeAR folder), BEAR_OPACITY_PATH, FASTCHEM_INPUT_PATH (eq cases).
+Environment: BEAR_PATH (BeAR folder), BEAR_OPACITY_PATH (or BEAR_MOLECULE_PATH, BEAR_ATOM_PATH, BEAR_CIA_PATH),
+FASTCHEM_INPUT_PATH (eq cases).
 """
 import argparse
 import os
@@ -109,9 +110,19 @@ def build_priors(case, fixed):
     return utils.generate_priors(names, dists, hypers), names, dists
 
 
+def opacity_settings():
+    ## BeAR opacity locations from the environment: BEAR_OPACITY_PATH (all data), or BEAR_MOLECULE_PATH, BEAR_ATOM_PATH,
+    ## and BEAR_CIA_PATH (each defaults to BEAR_OPACITY_PATH). Returns (bear_settings entries, whether CIA data exist).
+    keys = {'opacity_path': 'BEAR_OPACITY_PATH', 'molecule_path': 'BEAR_MOLECULE_PATH', 'atom_path': 'BEAR_ATOM_PATH',
+            'cia_path': 'BEAR_CIA_PATH'}
+    settings = { key: os.environ[name] for key, name in keys.items() if os.environ.get(name) }
+    cia_path = settings.get('cia_path', os.path.join(settings['opacity_path'], 'CIA') if 'opacity_path' in settings else None)
+    return settings, cia_path is not None and os.path.isdir(cia_path)
+
+
 def model_settings(args, code):
-    opacity_path = os.environ['BEAR_OPACITY_PATH']
-    cia = ['H2--H2', 'H2--He'] if ( code == 'petit' or os.path.isdir(os.path.join(opacity_path, 'CIA')) ) else []
+    opacities, has_cia = opacity_settings()
+    cia = ['H2--H2', 'H2--He'] if ( code == 'petit' or has_cia ) else []
     settings = dict(mode='transmission', pressure_range=[-6, 2], rayleigh_species=['H2', 'He'], cia=cia)
     if args.case == 'free':
         settings['filling_species'] = {'H2': 0.85, 'He': 0.15}
@@ -120,7 +131,7 @@ def model_settings(args, code):
                         chemistry_settings={'input_path': os.environ.get('FASTCHEM_INPUT_PATH')})
     if code == 'bear':
         settings.update(code='bear', resolution=args.resolution,
-                        bear_settings={'opacity_path': opacity_path, 'use_gpu': args.gpu})
+                        bear_settings=dict(opacities, use_gpu=args.gpu))
     else:
         settings.update(code='petit', petit_vmr=True, resolution='c-k')
     return settings

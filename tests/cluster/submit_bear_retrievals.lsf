@@ -25,6 +25,8 @@ source ~/miniforge3/bin/activate
 conda activate /work2/lbuc/japa/env/prtest/
 export BEAR_PATH=$HOME/BeAR                              # BeAR folder (python/lib/bear*.so), see setup_bear.sh
 export BEAR_OPACITY_PATH=/work2/lbuc/japa/BeAR_Molecules # BeAR opacity data (edit)
+# Or separate locations (each defaults to BEAR_OPACITY_PATH; CIA to $BEAR_OPACITY_PATH/CIA):
+# export BEAR_MOLECULE_PATH=... BEAR_ATOM_PATH=... BEAR_CIA_PATH=...
 export FASTCHEM_INPUT_PATH=$HOME/FastChem/input
 
 # One sampler process per core: keep numpy (and BeAR's OpenMP) single-threaded inside each process.

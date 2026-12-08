@@ -211,7 +211,8 @@ class load(object):
         #       - resolution must be an integer: BeAR's constant resolving power (opacity sampling) of the model;
         #       - equilibrium chemistry is only with chemistry='fastchem';
         #       - the model is always integrated over the data bins (as BeAR does);
-        #       - bear_settings (see bear_model.BEAR_DEFAULTS) gives the opacity folder ('opacity_path'), BeAR's folder
+        #       - bear_settings (see bear_model.BEAR_DEFAULTS) gives the opacity folder ('opacity_path', or separate
+        #         'molecule_path', 'atom_path', and 'cia_path', each defaulting to 'opacity_path'), BeAR's folder
         #         ('bear_path', or the BEAR_PATH environment variable), 'use_gpu', 'nb_omp_processes', and the stellar
         #         spectrum grid in BeAR's format ('stellar_grid', built with bear_utils.build_phoenix_grid; needed for
         #         occultations, stellar_weighting, and stellar contamination).
