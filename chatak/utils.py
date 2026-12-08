@@ -144,8 +144,15 @@ def TP_guillot(pressures, T_int, T_eq, kappa_IR, surf_grav, g, **kwargs):
     return temperature_profile_function_guillot_global(pressures=pressures, infrared_mean_opacity=kappa_IR, gamma=g, gravities=surf_grav, \
                                                        intrinsic_temperature=T_int, equilibrium_temperature=T_eq)
 
-def TP_madhu_seager09(pressures, a1, a2, log10P1, log10P2, log10P3, Tref, b1, b2, **kwargs):
-    return madhu_seager_2009(pressures=pressures, log_pressure_points=[np.log10(pressures[0]), log10P1, log10P2, log10P3], T_set=Tref, alpha_points=[a1, a2], beta_points=[b1,b2])
+## Default log10 of the pressure (bar) at which the Madhusudhan & Seager (2009) profile has the temperature Tref
+## (10 bar: petitRADTRANS' and POSEIDON's default, in the deep isothermal layer 3).
+MADHU_SEAGER_LOG10PSET = 1.
+
+def TP_madhu_seager09(pressures, a1, a2, log10P1, log10P2, log10P3, Tref, b1, b2, log10Pset=MADHU_SEAGER_LOG10PSET, **kwargs):
+    ## pRT's madhu_seager_2009 needs five pressure points: P_min, P1, P2, P3, and P_set (where T = Tref).
+    return madhu_seager_2009(pressures=pressures,
+                             log_pressure_points=[np.log10(pressures[0]), log10P1, log10P2, log10P3, log10Pset],
+                             T_set=Tref, alpha_points=[a1, a2], beta_points=[b1, b2])
 
 def TP_power_law(pressures, T0, alpha, **kwargs):
     return power_law_temperature_profile(press=pressures, alpha=alpha, T0=T0)

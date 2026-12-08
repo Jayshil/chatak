@@ -1,0 +1,453 @@
+"""BeAR forward models for chatak (code='bear').
+
+BeARSpectralModel computes the atmosphere (temperature profile, abundances, clouds) in chatak and only gives the
+radiative transfer to BeAR's standalone models (bear.TransmissionModel and bear.OccultationModel of BeAR's Python
+module). It only uses BeAR's upstream Python API, so the same code runs with a CPU or a CUDA (use_gpu) build of BeAR,
+and it does not need petitRADTRANS.
+
+Conventions:
+    - Abundances are volume mixing ratios (VMRs). With free chemistry, all species must be BeAR species, and the VMRs
+      sum to 1. With equilibrium chemistry (FastChem), only the needed species (opacity species, CIA partners, H2, He)
+      are given to BeAR; BeAR computes the mean molecular weight from the species it is given, so the missing mass is
+      carried by one heavy BeAR species without opacity (see bear_utils.mmw_carrier_vmr), which makes it exact.
+    - Grey cloud deck (opaque_cloud_top_pressure): opaque at all levels with P > P_cloud, as in petitRADTRANS.
+    - Haze factor: Rayleigh scattering of the Rayleigh species scaled by the haze factor (as in petitRADTRANS). For such
+      models, chatak computes the Rayleigh optical depths (BeAR's cross sections) and gives them to BeAR as cloud
+      optical depths; the Rayleigh species are then not given to BeAR. BeAR's occultation radiative transfer has no
+      scattering, so the haze factor has no effect on occultation spectra.
+
+The model mimics the part of petitRADTRANS' SpectralModel used by chatak: model_parameters (dict),
+update_spectral_calculation_parameters, calculate_spectrum, and the atmosphere of the last model.
+"""
+import os
+import re
+import warnings
+
+import numpy as np
+
+from . import bear_utils as bu
+from .chemistry import ChemistryError
+
+## Optical depth of an opaque cloud layer (finite, so that the GPU's float32 extinction does not overflow).
+OPAQUE_OPTICAL_DEPTH = 1e10
+
+## Default BeAR settings (bear_settings of chatak.load, saved in setup.txt).
+BEAR_DEFAULTS = {
+    'opacity_path': None,           # folder with the opacity data (line lists and CIA)
+    'opacity_folders': {},          # {species or CIA symbol: folder relative to opacity_path}; found automatically otherwise
+    'bear_path': None,              # BeAR folder (with python/lib/bear.*.so); default: $BEAR_PATH or a 'bear' module
+    'use_gpu': False,               # True for a CUDA build of BeAR
+    'nb_omp_processes': 1,          # OpenMP threads of BeAR's CPU code
+    'stellar_grid': None,           # stellar spectrum grid in BeAR's format (bear_utils.build_phoenix_grid)
+    'star_logg': None,              # log g [cgs] of the stellar spectra (default: the grid's only/first value)
+    'star_metallicity': None,       # [M/H] of the stellar spectra (default: the grid's only/first value)
+}
+
+
+class BeARModelError(Exception):
+    ## The BeAR model cannot be computed for these parameters (the model is invalid, e.g., an unbound atmosphere).
+    pass
+
+
+def normalize_settings(settings):
+    """Check bear_settings and fill in the defaults."""
+    settings = {} if settings is None else dict(settings)
+    unknown = set(settings) - set(BEAR_DEFAULTS)
+    if unknown:
+        raise ValueError(f'Unknown bear_settings: {sorted(unknown)}. Allowed: {sorted(BEAR_DEFAULTS)}.')
+    normalized = {key: settings.get(key, value) for key, value in BEAR_DEFAULTS.items()}
+    normalized['opacity_folders'] = dict(normalized['opacity_folders'] or {})
+    if normalized['opacity_path'] is None:
+        raise ValueError("code='bear' needs bear_settings['opacity_path'], the folder with BeAR's opacity data.")
+    for key in ('opacity_path', 'stellar_grid', 'bear_path'):
+        if normalized[key] is not None:
+            normalized[key] = os.path.abspath(os.path.expanduser(str(normalized[key])))
+    if not os.path.isdir(normalized['opacity_path']):
+        raise ValueError(f"bear_settings['opacity_path'] is not a folder: {normalized['opacity_path']}")
+    normalized['use_gpu'] = bool(normalized['use_gpu'])
+    normalized['nb_omp_processes'] = int(normalized['nb_omp_processes'])
+    return normalized
+
+
+def folder_species(folder_name):
+    """Chemical formula of an opacity folder named <isotopologue>__<line list> (e.g., '1H2-16O__POKAZATEL' -> 'H2O',
+    '12C-16O2__UCL-4000' -> 'CO2'); None if the name has no isotopologue part."""
+    iso = folder_name.split('__')[0]
+    parts = iso.split('-')
+    if not all(re.fullmatch(r'\d+[A-Z][a-z]?\d*', part) for part in parts):
+        return None
+    return ''.join(re.sub(r'^\d+', '', part) for part in parts)
+
+
+def find_opacity_folder(species, opacity_path, opacity_folders):
+    """Folder (relative to opacity_path) with the line opacities of a BeAR species."""
+    if species in opacity_folders:
+        return opacity_folders[species]
+    if os.path.isdir(os.path.join(opacity_path, species)):
+        return species
+    matches = []
+    for root, dirs, _ in os.walk(opacity_path):
+        depth = os.path.relpath(root, opacity_path).count(os.sep)
+        if depth > 1:
+            continue
+        for d in dirs:
+            if folder_species(d) == species:
+                matches.append(os.path.relpath(os.path.join(root, d), opacity_path))
+    if len(matches) == 0:
+        raise ValueError(f"No opacity folder for {species} in {opacity_path} (folders are named "
+                         f"<isotopologue>__<line list>, e.g., 1H2-16O__POKAZATEL); set bear_settings['opacity_folders']"
+                         f"['{species}'].")
+    if len(matches) > 1:
+        raise ValueError(f"Several opacity folders for {species} in {opacity_path}: {sorted(matches)}; choose one with "
+                         f"bear_settings['opacity_folders']['{species}'].")
+    return matches[0]
+
+
+def read_filelist(path):
+    """Temperatures and pressures of an opacity folder's filelist.dat, and its wavenumber range (from the file names,
+    e.g., Out_00000_42000_...), or None if it cannot be read."""
+    temperatures, pressures, numin, numax = [], [], [], []
+    with open(path, 'r') as f:
+        lines = f.read().splitlines()
+    for line in lines[1:]:
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        try:
+            pressures.append(float(parts[0]))
+            temperatures.append(float(parts[1]))
+        except ValueError:
+            continue
+        match = re.match(r'Out_(\d+)_(\d+)_', os.path.basename(parts[2]))
+        if match:
+            numin.append(float(match.group(1)))
+            numax.append(float(match.group(2)))
+    if len(temperatures) == 0:
+        return None
+    return {'T': (min(temperatures), max(temperatures)), 'P': (min(pressures), max(pressures)),
+            'wavenumber': (max(numin), min(numax)) if numin else None}
+
+
+class BeARSpectralModel(object):
+    """BeAR forward model of one instrument (transmission or occultation)."""
+
+    def __init__(self, mode, pressures, wavelength_boundaries, resolution, settings, line_species, cia=(),
+                 rayleigh_species=(), temperature_profile=None, chemistry=None, free_species=(), haze=False,
+                 star_effective_temperature=None, verbose=False):
+        if mode not in ('transmission', 'occultation'):
+            raise ValueError(f"mode must be 'transmission' or 'occultation', not {mode!r}.")
+        self.mode = mode
+        self.pressures = np.asarray(pressures, dtype=float)            # bar, ascending
+        if np.any(np.diff(self.pressures) <= 0):
+            raise ValueError('The pressures must be ascending.')
+        self.wavelength_boundaries = [float(wavelength_boundaries[0]), float(wavelength_boundaries[1])]
+        self.resolution = float(resolution)
+        self.settings = settings
+        self.line_species = list(line_species)
+        self.cia = list(cia)
+        self.rayleigh_species = list(rayleigh_species)
+        self.temperature_profile = temperature_profile
+        self.chemistry = chemistry                                  # chemistry.InstrumentChemistry or None
+        self.haze = bool(haze) and mode == 'transmission'
+        self.star_effective_temperature = star_effective_temperature
+        self.verbose = verbose
+        self.model_parameters = {}
+
+        self._check_species(free_species)
+        self.opacity = self._opacity_list(rayleigh=not self.haze)
+        self._check_opacity_data()
+
+        ## Species whose abundances are given to BeAR
+        needed = set(self.line_species) | {'H2', 'He'}
+        needed |= set(self.rayleigh_species)
+        for cia_name in self.cia:
+            needed |= set(( bu.BEAR_CIA.get(cia_name) or bu.BEAR_CONTINUUM.get(cia_name) )[2])
+        self.needed_species = sorted(needed)
+        self.free_species = list(free_species)
+        self.carrier = None
+        if self.chemistry is not None:
+            used = set(self.needed_species) | { sym for sym, _ in self.opacity }
+            self.carrier = bu.choose_carrier(used)
+
+        self.tp_function = bu.temperature_profile_functions()[temperature_profile] if temperature_profile else None
+        self._engine = None
+        self._engine_pid = None
+        self._aux_engines = {}
+        self._warned = set()
+        self.last = None
+
+        ## Stellar spectrum (occultations)
+        self.stellar_spectra = None
+        if mode == 'occultation':
+            if settings['stellar_grid'] is None:
+                raise ValueError("Occultation spectra with code='bear' need a stellar spectrum grid: set "
+                                 "bear_settings['stellar_grid'] (build one with chatak.bear_utils.build_phoenix_grid).")
+            if star_effective_temperature is None:
+                raise ValueError('Occultation spectra need star_effective_temperature.')
+            self.stellar_spectra = bu.StellarSpectra(settings['stellar_grid'], settings['star_logg'],
+                                                     settings['star_metallicity'])
+            lo, hi = self.stellar_spectra.teff_range
+            if not lo <= star_effective_temperature <= hi:
+                raise ValueError(f'star_effective_temperature = {star_effective_temperature} K is outside the stellar '
+                                 f'grid range [{lo:.0f}, {hi:.0f}] K.')
+
+    # ------------------------------------------------------------------------------------------------- setup
+    def _check_species(self, free_species):
+        for sp in self.line_species:
+            if not bu.is_bear_species(sp):
+                raise ValueError(f"Line species {sp!r} is not a BeAR species. With code='bear', use BeAR's species "
+                                 f"symbols (e.g., H2O, CO, CO2, CH4): {sorted(bu.BEAR_SPECIES)}.")
+        for name in self.cia:
+            if name not in bu.BEAR_CIA and name not in bu.BEAR_CONTINUUM:
+                raise ValueError(f"BeAR has no collision-induced absorption {name!r}; available: "
+                                 f"{sorted(bu.BEAR_CIA) + sorted(bu.BEAR_CONTINUUM)}.")
+        for sp in self.rayleigh_species:
+            if sp not in bu.BEAR_RAYLEIGH:
+                raise ValueError(f'BeAR has no Rayleigh scattering for {sp!r}; available: {list(bu.BEAR_RAYLEIGH)}.')
+        for sp in free_species:
+            if not bu.is_bear_species(sp):
+                raise ValueError(f"Species {sp!r} is not a BeAR species; with code='bear', all species must be BeAR "
+                                 f"species: {sorted(bu.BEAR_SPECIES)}.")
+
+    def _opacity_list(self, lines=True, cia=True, rayleigh=True):
+        ## (BeAR symbol, folder) of the opacity sources
+        out = []
+        if lines:
+            for sp in self.line_species:
+                out.append((sp, find_opacity_folder(sp, self.settings['opacity_path'], self.settings['opacity_folders'])))
+        if cia:
+            for name in self.cia:
+                if name in bu.BEAR_CIA:
+                    symbol, folder, _ = bu.BEAR_CIA[name]
+                    out.append((symbol, self.settings['opacity_folders'].get(symbol, folder)))
+                else:
+                    symbol, folder, _ = bu.BEAR_CONTINUUM[name]
+                    out.append((symbol, folder))
+        if rayleigh:
+            for sp in self.rayleigh_species:
+                out.append((sp, 'Rayleigh'))
+        return out
+
+    def _check_opacity_data(self):
+        ## BeAR skips (with a message only) opacity species whose data are missing, so check them here.
+        self.opacity_ranges = {}
+        nu_lo, nu_hi = 1e4 / self.wavelength_boundaries[1], 1e4 / self.wavelength_boundaries[0]
+        for symbol, folder in self.opacity:
+            if folder in ('Rayleigh', 'Continuum'):
+                continue
+            path = os.path.join(self.settings['opacity_path'], folder, 'filelist.dat')
+            if not os.path.exists(path):
+                raise FileNotFoundError(f'No opacity data for {symbol}: {path} does not exist.')
+            info = read_filelist(path)
+            if info is None:
+                continue
+            self.opacity_ranges[symbol] = info
+            if info['wavenumber'] is not None and ( nu_lo < info['wavenumber'][0] or nu_hi > info['wavenumber'][1] ):
+                warnings.warn(f'The opacity data of {symbol} ({info["wavenumber"][0]:.0f}-{info["wavenumber"][1]:.0f} '
+                              f'cm^-1) do not cover the model range {nu_lo:.0f}-{nu_hi:.0f} cm^-1 '
+                              f'({self.wavelength_boundaries[0]}-{self.wavelength_boundaries[1]} micron).')
+
+    def _build_engine(self, opacity):
+        bear = bu.import_bear(self.settings['bear_path'])
+        config = bear.Config()
+        config.use_gpu = bool(self.settings['use_gpu'])
+        config.forward_model_type = 'transmission' if self.mode == 'transmission' else 'secondary_eclipse'
+        path = self.settings['opacity_path']
+        config.cross_section_file_path = path if path.endswith('/') else path + '/'
+        config.wavenumber_file_path = ''
+        config.spectral_disecretisation = 2          # constant resolution
+        config.spectral_resolution = self.resolution
+        config.nb_omp_processes = int(self.settings['nb_omp_processes'])
+        grid = bear.SpectralGrid(config, self.wavelength_boundaries[0], self.wavelength_boundaries[1])
+        wavelengths = np.flip(np.array(grid.wavelength_list, dtype=float))
+        symbols, folders = [s for s, _ in opacity], [f for _, f in opacity]
+        engine = {'config': config, 'grid': grid, 'wavelengths': wavelengths}
+        if self.mode == 'transmission':
+            engine['model'] = bear.TransmissionModel(config, grid, self.pressures.size, symbols, folders)
+        else:
+            star_flux = self.stellar_flux(wavelengths)
+            engine['star_flux'] = star_flux
+            engine['model'] = bear.OccultationModel(config, grid, self.pressures.size, list(wavelengths),
+                                                    list(star_flux), symbols, folders)
+        return engine
+
+    @property
+    def engine(self):
+        ## BeAR objects (C++), built at the first use in each process (they cannot be pickled or shared after a fork).
+        if self._engine is None or self._engine_pid != os.getpid():
+            self._engine = self._build_engine(self.opacity)
+            self._engine_pid = os.getpid()
+            self._aux_engines = {}
+            if self.haze:
+                self._rayleigh_sigma = { sp: bu.rayleigh_cross_section(sp, self._engine['wavelengths'])
+                                         for sp in self.rayleigh_species }
+        return self._engine
+
+    def aux_engine(self, cia=True, rayleigh=True):
+        ## Model without the CIA and/or Rayleigh opacities (for opacity contribution plots).
+        key = (cia, rayleigh)
+        if key == (True, True):
+            return self.engine
+        self.engine
+        if key not in self._aux_engines:
+            self._aux_engines[key] = self._build_engine(self._opacity_list(cia=cia, rayleigh=rayleigh and not self.haze))
+        return self._aux_engines[key]
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state['_engine'] = None
+        state['_engine_pid'] = None
+        state['_aux_engines'] = {}
+        state.pop('_rayleigh_sigma', None)
+        return state
+
+    @property
+    def wavelengths(self):
+        """Model wavelengths (micron, ascending)."""
+        return self.engine['wavelengths']
+
+    def stellar_flux(self, wavelengths=None):
+        """Stellar surface flux (W m^-2 micron^-1) averaged over the bins of the model grid (occultations)."""
+        wavelengths = self.wavelengths if wavelengths is None else wavelengths
+        flux = self.stellar_spectra.binned(self.star_effective_temperature, bu.bin_edges(wavelengths))
+        if np.any(~np.isfinite(flux)):
+            raise ValueError('The stellar grid does not cover the model wavelength range '
+                             f'{self.wavelength_boundaries[0]}-{self.wavelength_boundaries[1]} micron.')
+        return flux
+
+    @property
+    def star_flux(self):
+        return self.engine.get('star_flux', None)
+
+    def _warn_once(self, key, message):
+        if key not in self._warned:
+            self._warned.add(key)
+            warnings.warn(message)
+
+    # ------------------------------------------------------------------------------------------------- atmosphere
+    def update_spectral_calculation_parameters(self, **parameters):
+        """Temperature profile and abundances for the parameters (see the atmosphere method)."""
+        pressures = self.pressures
+        temperatures = np.asarray(self.tp_function(np.copy(pressures), **parameters), dtype=float) * np.ones(pressures.size)
+        if np.any(~np.isfinite(temperatures)) or np.any(temperatures <= 0):
+            raise ChemistryError('Non-physical temperature profile.')
+
+        if self.chemistry is not None:
+            vmr, mmw = self.chemistry.vmr(pressures, temperatures, **parameters['chatak_chemistry_parameters'])
+        else:
+            imposed = parameters.get('imposed_vmr', None)
+            if not imposed:
+                raise ChemistryError('No abundances were given.')
+            vmr = { sp: np.ones(pressures.size) * float(x) for sp, x in imposed.items() }
+            mmw = sum(vmr[sp] * bu.species_molar_mass(sp) for sp in vmr) / sum(vmr.values())
+        self.last = {'pressures': pressures, 'temperatures': temperatures, 'vmr': vmr, 'mmw': np.asarray(mmw, dtype=float)}
+        return self.last
+
+    def atmosphere(self):
+        """Atmosphere of the last model: pressures [bar] (ascending), temperatures [K], VMRs, mean molar mass."""
+        if self.last is None:
+            return None
+        n = self.pressures.size
+        return {'pressures': np.copy(self.pressures), 'temperatures': np.copy(self.last['temperatures']),
+                'vmr': { sp: np.copy(x) * np.ones(n) for sp, x in self.last['vmr'].items() },
+                'mmw': np.copy(self.last['mmw']) * np.ones(n)}
+
+    def _bear_mixing_ratios(self, vmr, mmw):
+        ## Species and mixing ratios (levels from the bottom to the top) given to BeAR, with the mean-molecular-weight
+        ## carrier if needed.
+        n = self.pressures.size
+        vmr = { sp: np.asarray(x, dtype=float) * np.ones(n) for sp, x in vmr.items() if sp in bu.BEAR_SPECIES }
+        carrier = self.carrier
+        if carrier is None:
+            mass = sum(x * bu.species_molar_mass(sp) for sp, x in vmr.items())
+            if np.any(np.abs(mass - mmw) > 1e-6 * mmw):
+                ## e.g., abundances set to zero for opacity contributions: keep the mean molecular weight
+                carrier = bu.choose_carrier(set(vmr) | { sym for sym, _ in self.opacity })
+        if carrier is not None:
+            x_carrier, total = bu.mmw_carrier_vmr(vmr, mmw, carrier)
+            if np.any(total > 1. + 1e-6):
+                raise ChemistryError(f'The mean molecular weight cannot be represented with the carrier species {carrier} '
+                                     f'(the mixing ratios would sum to {np.max(total):.4f} > 1).')
+            vmr[carrier] = x_carrier
+        species = sorted(vmr)
+        mixing = np.column_stack([vmr[sp] for sp in species])[::-1]
+        return species, np.ascontiguousarray(mixing)
+
+    def _cloud_optical_depths(self, parameters, temperatures, mmw, vmr, altitude, wavelengths, deck=True, haze=True):
+        ## Layer optical depths [(n_levels - 1) x n_wavelengths, wavenumber order] for BeAR, or [] without clouds:
+        ## the gray cloud deck (if deck) and the haze (scaled Rayleigh scattering, if haze).
+        ## BeAR assigns the optical depth of the layer between levels j-1 and j (bottom to top) to level j.
+        ctp = parameters.get('opaque_cloud_top_pressure', None) if deck else None
+        haze = parameters.get('haze_factor', None) if ( self.haze and haze ) else None
+        if ctp is None and haze is None:
+            return []
+        p_desc = self.pressures[::-1]
+        n = p_desc.size
+        tau = np.zeros((n - 1, wavelengths.size))
+        if haze is not None:
+            t_desc, mmw_desc = temperatures[::-1], mmw[::-1]
+            number_density = p_desc * 1e6 / ( bu.BOLTZMANN_K * t_desc )
+            extinction = np.zeros((n, wavelengths.size))
+            for sp in self.rayleigh_species:
+                x = np.asarray(vmr.get(sp, 0.), dtype=float) * np.ones(n)
+                extinction += ( x[::-1] * number_density )[:, None] * self._rayleigh_sigma[sp][None, :]
+            dz = np.diff(altitude)
+            tau += float(haze) * extinction[1:] * dz[:, None]
+        if ctp is not None:
+            tau[p_desc[1:] > float(ctp)] += OPAQUE_OPTICAL_DEPTH
+        return np.ascontiguousarray(tau[:, ::-1])
+
+    def calculate_spectrum(self, convolve=False, vmr=None, cia=True, rayleigh=True, cloud=True, **kwargs):
+        """Spectrum (wavelengths [micron], transit depth or occultation depth [ppm]) for model_parameters.
+
+        For opacity contributions, vmr replaces the VMRs of the last atmosphere (same temperatures and mean molecular
+        weight), and cia/rayleigh/cloud switch these opacities off (rayleigh: Rayleigh scattering and haze; cloud: the
+        gray cloud deck)."""
+        parameters = self.model_parameters
+        if vmr is None:
+            atmosphere = self.update_spectral_calculation_parameters(**parameters)
+            vmr = atmosphere['vmr']
+        else:
+            atmosphere = self.last
+        temperatures, mmw = atmosphere['temperatures'], atmosphere['mmw']
+        engine = self.aux_engine(cia=cia, rayleigh=rayleigh)
+        wavelengths = engine['wavelengths']
+
+        gravity = float(parameters['reference_gravity'])
+        planet_radius = float(parameters['planet_radius'])
+        star_radius = float(parameters['star_radius'])
+        reference_pressure = float(parameters['reference_pressure'])
+        if not self.pressures[0] * ( 1 - 1e-10 ) <= reference_pressure <= self.pressures[-1] * ( 1 + 1e-10 ):
+            raise BeARModelError(f'the reference pressure {reference_pressure} bar is outside the pressure grid '
+                                 f'({self.pressures[0]:.1e}-{self.pressures[-1]:.1e} bar)')
+        for symbol, info in self.opacity_ranges.items():
+            if np.min(temperatures) < info['T'][0] or np.max(temperatures) > info['T'][1]:
+                self._warn_once('T_' + symbol, f'Temperatures outside the range of the {symbol} opacity data '
+                                f'({info["T"][0]:.0f}-{info["T"][1]:.0f} K) use the opacities at the edge of the table.')
+
+        variable_gravity = self.mode == 'transmission'
+        altitude, unbound = bu.altitudes(self.pressures[::-1], temperatures[::-1], mmw[::-1], gravity, planet_radius,
+                                         reference_pressure, variable_gravity=variable_gravity)
+        if unbound:
+            raise BeARModelError('the atmosphere is not gravitationally bound')
+
+        species, mixing = self._bear_mixing_ratios(vmr, mmw)
+        clouds = self._cloud_optical_depths(parameters, temperatures, mmw, vmr, altitude, wavelengths, deck=cloud,
+                                            haze=rayleigh)
+        p_desc, t_desc = np.ascontiguousarray(self.pressures[::-1]), np.ascontiguousarray(temperatures[::-1])
+        try:
+            if self.mode == 'transmission':
+                spectrum = engine['model'].calcSpectrum(gravity, planet_radius, planet_radius / star_radius, p_desc,
+                                                        t_desc, species, mixing, clouds, True, reference_pressure)
+            else:
+                spectrum = engine['model'].calcSpectrum(gravity, planet_radius / star_radius, p_desc, t_desc, species,
+                                                        mixing, clouds)
+        except RuntimeError as error:
+            raise BeARModelError(f'BeAR: {error}')
+        spectrum = np.flip(np.asarray(spectrum, dtype=float))
+        if np.any(~np.isfinite(spectrum)):
+            raise BeARModelError('BeAR returned a non-finite spectrum (a CPU build of BeAR needs the fix for NaN '
+                                 'transmission spectra, see the cpu-only branch)')
+        if convolve and parameters.get('convolve_resolving_power', None) is not None:
+            spectrum = bu.convolve_constant_resolution(wavelengths, spectrum, parameters['convolve_resolving_power'])
+        return np.copy(wavelengths), spectrum

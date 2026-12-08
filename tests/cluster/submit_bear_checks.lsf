@@ -1,0 +1,31 @@
+#!/bin/bash
+# Forward-model checks of code='bear' on a GPU node (tests/Check_bear.py): GPU vs CPU spectra and timings, BeAR vs
+# petitRADTRANS, and the mean molecular weight with the carrier species. Short job, no retrieval.
+# Results: tests/Analysis/BeARChecks/summary.txt.
+#
+# Submit from the repository's tests/ folder (edit the queue, CUDA module, and environment lines first):
+#     bsub < cluster/submit_bear_checks.lsf
+#
+#BSUB -J chatak-bear-checks
+#BSUB -q gpua100
+#BSUB -gpu "num=1:mode=exclusive_process"
+#BSUB -n 4
+#BSUB -R "span[hosts=1]"
+#BSUB -R "rusage[mem=8GB]"
+#BSUB -W 1:00
+#BSUB -o chatak-bear-checks_%J.out
+#BSUB -e chatak-bear-checks_%J.err
+
+set -eo pipefail
+
+module load cuda/12.4
+source ~/miniforge3/bin/activate
+conda activate /work2/lbuc/japa/env/prtest/
+export BEAR_PATH=$HOME/BeAR
+export BEAR_OPACITY_PATH=/work2/lbuc/japa/BeAR_Molecules
+export BEAR_STELLAR_GRID=$HOME/BeAR_stellar_grid
+export FASTCHEM_INPUT_PATH=$HOME/FastChem/input
+export OMP_NUM_THREADS=1
+
+echo "Host: $(hostname); GPU: $(nvidia-smi --query-gpu=name --format=csv,noheader)"
+python -u /work2/lbuc/japa/Codes/chatak/tests/Check_bear.py --resolution 3000

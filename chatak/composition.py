@@ -366,22 +366,30 @@ def acceptance_fraction(cfg, nsamples=200000, seed=0):
 #                 Mass fractions and derived quantities
 # ------------------------------------------------------------------
 
-def background_molar_mass(background):
-    """Molar mass of the background mixture, sum_b q_b m_b (q_b normalised here)."""
+def background_molar_mass(background, molar_mass=None):
+    """Molar mass of the background mixture, sum_b q_b m_b (q_b normalised here). molar_mass: function giving the molar
+    mass of a species (default: petitRADTRANS'; code='bear' uses BeAR's species table)."""
+    molar_mass = get_species_molar_mass if molar_mass is None else molar_mass
     total = np.sum(list(background.values()))
-    return float(np.sum([q * get_species_molar_mass(b) for b, q in background.items()]) / total)
+    return float(np.sum([q * molar_mass(b) for b, q in background.items()]) / total)
 
-def vmr_to_mass_fractions(X, X_min):
-    """Clip VMRs at X_min and convert them to mass fractions. Returns (X_clipped, mean molar mass, mass fractions)."""
+def vmr_to_mass_fractions(X, X_min, molar_mass=None):
+    """Clip VMRs at X_min and convert them to mass fractions. Returns (X_clipped, mean molar mass, mass fractions).
+    molar_mass: function giving the molar mass of a species (default: petitRADTRANS' conversion functions)."""
     X_clip = {sp: np.maximum(np.asarray(x, dtype=float), X_min) for sp, x in X.items()}
-    mu = compute_mean_molar_masses_from_volume_mixing_ratios(X_clip)
-    w = volume_mixing_ratios2mass_fractions(X_clip, mu)
+    if molar_mass is None:
+        mu = compute_mean_molar_masses_from_volume_mixing_ratios(X_clip)
+        w = volume_mixing_ratios2mass_fractions(X_clip, mu)
+        return X_clip, mu, w
+    masses = { sp: molar_mass(sp) for sp in X_clip }
+    mu = np.sum([ x * masses[sp] for sp, x in X_clip.items() ], axis=0) / np.sum(list(X_clip.values()), axis=0)
+    w = { sp: x * masses[sp] / mu for sp, x in X_clip.items() }
     return X_clip, mu, w
 
-def derived_quantities(X, X_min, background=()):
+def derived_quantities(X, X_min, background=(), molar_mass=None):
     """Derived quantities for (arrays of) VMRs: X, log10 X, mass fractions w, mean molar mass mu,
     metal fraction fmetal (VMR of everything except the background) and Z (mass fraction of everything except H2 and He)."""
-    X_clip, mu, w = vmr_to_mass_fractions(X, X_min)
+    X_clip, mu, w = vmr_to_mass_fractions(X, X_min, molar_mass=molar_mass)
     derived = {}
     for sp in X.keys():
         derived['X-' + sp] = np.asarray(X[sp], dtype=float)

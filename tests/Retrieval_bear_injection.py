@@ -1,0 +1,222 @@
+"""Injection-recovery tests of retrievals with code='bear' (meant to run on a cluster; see
+cluster/submit_bear_retrievals.lsf and cluster/submit_bear_retrievals_gpu.lsf).
+
+A synthetic transmission spectrum is generated on the wavelengths, uncertainties, and NIRCam response functions of the
+M1 data set (noise added), and retrieved with BeAR. The posteriors are compared with the injected values
+(recovery_summary.txt, corner.png).
+
+Cases (--case):
+    free      free chemistry (H2O, CO2, CH4, CO), isothermal, gray cloud deck
+    eq        FastChem equilibrium chemistry at 100x solar (logZ = 2): tests the mean molecular weight (carrier species)
+    eq-high   FastChem at 1000x solar (logZ = 3)
+The synthetic data are computed with BeAR (self-consistent test), or with petitRADTRANS (--truth-code petit; a
+cross-check of the two codes, needs petitRADTRANS and its opacities; differences of line lists bias the result).
+--gpu runs BeAR on the GPU (one sampler process).
+
+Examples:
+    python Retrieval_bear_injection.py --case free
+    python Retrieval_bear_injection.py --case eq --gpu
+    python Retrieval_bear_injection.py --case free --truth-code petit
+
+Environment: BEAR_PATH (BeAR folder), BEAR_OPACITY_PATH, FASTCHEM_INPUT_PATH (eq cases).
+"""
+import argparse
+import os
+import sys
+import time
+from glob import glob
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, '..'))
+
+## Injected values: a warm sub-Saturn around a K dwarf.
+TRUTHS = {
+    'free': {'line-logH2O': -3.0, 'line-logCO2': -4.5, 'line-logCH4': -5.0, 'line-logCO': -3.5, 'isotemp': 900.,
+             'refP': 1e-2, 'ctp': 1e-3},
+    'eq': {'logZ': 2.0, 'CtoO': 0.45, 'isotemp': 900., 'refP': 1e-2},
+    'eq-high': {'logZ': 3.0, 'CtoO': 0.45, 'isotemp': 900., 'refP': 1e-2},
+}
+RPRS, RST, MP = 0.10, 0.75, 60.0
+INSTRUMENTS = ['F322W2', 'F444W', 'F150W2-F322', 'F150W2-F444']
+ERROR_SCALE = 0.5            # the M1 uncertainties (~15-50 ppm per bin) are scaled by this factor
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--case', choices=sorted(TRUTHS), default='free')
+    parser.add_argument('--truth-code', choices=['bear', 'petit'], default='bear')
+    parser.add_argument('--gpu', action='store_true', help='BeAR on the GPU (nthreads = 1)')
+    parser.add_argument('--resolution', type=int, default=2000, help='BeAR resolving power (data bins: R ~ 250)')
+    parser.add_argument('--sampler', default='dynamic_dynesty')
+    parser.add_argument('--nlive', type=int, default=500)
+    parser.add_argument('--nthreads', type=int, default=int(os.environ.get('SLURM_CPUS_PER_TASK', os.environ.get('LSB_DJOB_NUMPROC', 1))),
+                        help='sampler processes (default: the cores of the SLURM/LSF job)')
+    parser.add_argument('--seed', type=int, default=42)
+    parser.add_argument('--out', default=None, help='output folder (default: Analysis/BeARInjection_<configuration>)')
+    parser.add_argument('--restart', action='store_true',
+                        help='start the sampling from scratch even if a checkpoint exists (the checkpoint is overwritten)')
+    args = parser.parse_args()
+    if args.gpu:
+        args.nthreads = 1
+    return args
+
+
+def configuration_tag(args):
+    return f'{args.case}_truth-{args.truth_code}' + ( '_gpu' if args.gpu else '' )
+
+
+def checkpoint_file(args, out):
+    prefix = {'dynamic_dynesty': '_dynesty_DNS_', 'dynesty': '_dynesty_NS_'}.get(args.sampler, args.sampler + '_')
+    return os.path.join(out, 'retrieval', prefix + '_checkpoint.pkl')
+
+
+def load_observations():
+    wav, err, wav_band, res_func = {}, {}, {}, {}
+    for ins in INSTRUMENTS:
+        fname = glob(os.path.join(HERE, 'Data', 'M1', f'*{ins.lower()}_R250.txt'))[0]
+        wav[ins], err[ins] = np.loadtxt(fname, usecols=(0, 3), unpack=True)
+        err[ins] = err[ins] * ERROR_SCALE
+        filt = ins.split('-')[0]
+        wb, rf = np.loadtxt(os.path.join(HERE, 'Data', 'M1', f'JWST_NIRCam.{filt}.dat'), usecols=(0, 1), unpack=True)
+        wav_band[ins], res_func[ins] = wb * 1e-4, rf      # Angstrom -> micron
+    return wav, err, wav_band, res_func
+
+
+def build_priors(case, fixed):
+    from chatak import utils
+    truths = TRUTHS[case]
+    names, dists, hypers = [], [], []
+    def add(name, dist, hyper):
+        names.append(name)
+        dists.append('fixed' if fixed and name in truths else dist)
+        hypers.append(truths[name] if fixed and name in truths else hyper)
+
+    if case == 'free':
+        for species in ('H2O', 'CO2', 'CH4', 'CO'):
+            add('line-log' + species, 'uniform', [-10., -0.5])
+        add('ctp', 'loguniform', [1e-6, 1e2])
+    else:
+        add('logZ', 'uniform', [-1., 3.])
+        add('CtoO', 'uniform', [0.1, 1.5])
+    add('isotemp', 'uniform', [400., 1600.])
+    add('refP', 'loguniform', [1e-5, 1e1])
+    for name, value in [('rprs', RPRS), ('mp', MP), ('rst', RST)]:
+        add(name, 'fixed', value)
+    for ins in INSTRUMENTS:
+        add('offset_' + ins, 'fixed', 0.)
+        add('sigma_w_' + ins, 'fixed', 0.)
+    return utils.generate_priors(names, dists, hypers), names, dists
+
+
+def model_settings(args, code):
+    opacity_path = os.environ['BEAR_OPACITY_PATH']
+    cia = ['H2--H2', 'H2--He'] if ( code == 'petit' or os.path.isdir(os.path.join(opacity_path, 'CIA')) ) else []
+    settings = dict(mode='transmission', pressure_range=[-6, 2], rayleigh_species=['H2', 'He'], cia=cia)
+    if args.case == 'free':
+        settings['filling_species'] = {'H2': 0.85, 'He': 0.15}
+    else:
+        settings.update(chemistry='fastchem', line_species=['H2O', 'CO2', 'CH4', 'CO'],
+                        chemistry_settings={'input_path': os.environ.get('FASTCHEM_INPUT_PATH')})
+    if code == 'bear':
+        settings.update(code='bear', resolution=args.resolution,
+                        bear_settings={'opacity_path': opacity_path, 'use_gpu': args.gpu})
+    else:
+        settings.update(code='petit', petit_vmr=True, resolution='c-k')
+    return settings
+
+
+def synthetic_data(args, out):
+    from chatak import load, model
+    wav, err, wav_band, res_func = load_observations()
+    files = {ins: os.path.join(out, f'synthetic_{ins}.txt') for ins in INSTRUMENTS}
+    if all(os.path.exists(f) for f in files.values()):
+        dep = {ins: np.loadtxt(files[ins], usecols=1) for ins in INSTRUMENTS}
+        return wav, dep, err, wav_band, res_func
+
+    priors, _, _ = build_priors(args.case, fixed=True)
+    data = load(wavelength=wav, depth={ins: np.zeros_like(wav[ins]) for ins in INSTRUMENTS}, depth_err=err,
+                wav_band=wav_band, res_func=res_func, priors=priors, pout=os.path.join(out, 'truth_model'),
+                **model_settings(args, args.truth_code))
+    truth_model = model(data)
+    truth_model.generate_forward_models({p: v['hyperparameters'] for p, v in priors.items()}, rebin=True)
+    if not truth_model.modelOK:
+        raise RuntimeError(f'The injected model is invalid: {truth_model.invalid_reason}')
+
+    rng = np.random.default_rng(args.seed)
+    dep = {}
+    for ins in INSTRUMENTS:
+        clean = truth_model.model_spec[ins]['deterministic']
+        dep[ins] = clean + rng.normal(0., err[ins])
+        np.savetxt(files[ins], np.column_stack([wav[ins], dep[ins], err[ins], clean]),
+                   header='wavelength_micron depth_ppm depth_err_ppm noiseless_model_ppm')
+    return wav, dep, err, wav_band, res_func
+
+
+def summarize(res, names, dists, args, out):
+    truths = TRUTHS[args.case]
+    lines = [f'# {"parameter":<14s} {"injected":>12s} {"median":>12s} {"+1sigma":>10s} {"-1sigma":>10s} {"(med-inj)/sigma":>16s}']
+    samples = res.posteriors['posterior_samples']
+    for name, dist in zip(names, dists):
+        if dist == 'fixed' or name not in samples:
+            continue
+        q16, q50, q84 = np.percentile(samples[name], [16, 50, 84])
+        truth = truths.get(name, np.nan)
+        if dist == 'loguniform':
+            q16, q50, q84, truth, name = np.log10(q16), np.log10(q50), np.log10(q84), np.log10(truth), f'log10({name})'
+        sigma = 0.5 * ( q84 - q16 )
+        lines.append(f'{name:<16s} {truth:12.5g} {q50:12.5g} {q84 - q50:10.4g} {q50 - q16:10.4g} {( q50 - truth ) / sigma:16.2f}')
+    lines.append(f'# lnZ = {res.posteriors.get("lnZ", np.nan):.3f}')
+    text = '\n'.join(lines)
+    print(text)
+    with open(os.path.join(out, 'recovery_summary.txt'), 'w') as f:
+        f.write(text + '\n')
+    try:
+        import corner
+        import matplotlib
+        matplotlib.use('Agg')
+        import matplotlib.pyplot as plt
+    except ImportError:
+        return
+    columns, labels, values = [], [], []
+    for name, dist in zip(names, dists):
+        if dist == 'fixed' or name not in samples:
+            continue
+        log = dist == 'loguniform'
+        columns.append(np.log10(samples[name]) if log else samples[name])
+        labels.append(f'log10({name})' if log else name)
+        truth = truths.get(name, None)
+        values.append(None if truth is None else ( np.log10(truth) if log else truth ))
+    fig = corner.corner(np.vstack(columns).T, labels=labels, truths=values, show_titles=True, title_fmt='.4g')
+    fig.savefig(os.path.join(out, 'corner.png'), dpi=120)
+    plt.close(fig)
+
+
+def main():
+    args = parse_args()
+    out = args.out or os.path.join(HERE, 'Analysis', 'BeARInjection_' + configuration_tag(args))
+    os.makedirs(out, exist_ok=True)
+    print(f'Configuration: {configuration_tag(args)}; output: {out}; nthreads: {args.nthreads}', flush=True)
+
+    checkpoint = checkpoint_file(args, out)
+    resume = os.path.exists(checkpoint) and not args.restart
+    print(f'Resuming from {checkpoint}' if resume else
+          'Starting a new run' + (' (overwriting the existing checkpoint)' if os.path.exists(checkpoint) else ''))
+
+    from chatak import load
+    wav, dep, err, wav_band, res_func = synthetic_data(args, out)
+
+    priors, names, dists = build_priors(args.case, fixed=False)
+    data = load(wavelength=wav, depth=dep, depth_err=err, wav_band=wav_band, res_func=res_func, priors=priors,
+                pout=os.path.join(out, 'retrieval'), **model_settings(args, 'bear'))
+
+    t0 = time.time()
+    res = data.fit(sampler=args.sampler, n_live_points=args.nlive, nthreads=args.nthreads if args.nthreads > 1 else None,
+                   dynesty_save_states=True, checkpoint_every=10 * 60, dynesty_resume=resume, resume=resume)
+    print(f'Retrieval finished ({( time.time() - t0 ) / 3600.:.2f} h).')
+    summarize(res, names, dists, args, out)
+
+
+## The guard is required: multiprocessing workers re-import this script.
+if __name__ == '__main__':
+    main()

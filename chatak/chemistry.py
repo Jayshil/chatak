@@ -12,6 +12,8 @@ try:
 except ImportError:
     pass  # chatak.py already warns if petitRADTRANS is missing.
 
+from .bear_utils import BEAR_SPECIES
+
 ## Equilibrium chemistry for chatak.
 ##
 ## Backends:
@@ -32,9 +34,10 @@ except ImportError:
 ##                 mass fractions) on top of the equilibrium chemistry; all other species are rescaled by a common
 ##                 factor so that the abundances sum to 1.
 ##
-## The chemistry is computed inside petitRADTRANS' SpectralModel through its model_functions_map: chatak replaces the
-## 'mass_fractions' and 'mean_molar_masses' functions with prt_mass_fractions and prt_mean_molar_masses below, which
-## receive the temperature profile computed by the TP function.
+## For code='petit', the chemistry is computed inside petitRADTRANS' SpectralModel through its model_functions_map: chatak
+## replaces the 'mass_fractions' and 'mean_molar_masses' functions with prt_mass_fractions and prt_mean_molar_masses
+## below, which receive the temperature profile computed by the TP function. For code='bear', BeARSpectralModel calls
+## InstrumentChemistry.vmr directly (VMRs of the needed species and the mean molar mass of the full network).
 
 CHEMISTRY_MODELS = ('free', 'easychem', 'fastchem')
 EQUILIBRIUM_PRIORS = ('logZ', 'CtoO', 'logPquench')
@@ -51,6 +54,8 @@ FIXED_ELEMENTS = ('H', 'He')     # elements that element ratios cannot set
 
 ## Species names whose FastChem names cannot be obtained with convertToHillNotation.
 FASTCHEM_SPECIAL_NAMES = {'H-': 'H1-', 'e-': 'e-'}
+## FastChem names of BeAR's species (tried when the Hill notation is not a FastChem species, e.g., HCN -> C1H1N1_hcn).
+BEAR_FASTCHEM_NAMES = { sp: fc for sp, (fc, _) in BEAR_SPECIES.items() if sp != '13C16O' }
 
 FASTCHEM_DEFAULTS = {
     'mode': 'direct',
@@ -78,7 +83,8 @@ class ChemistryError(Exception):
 
 def species_basename(name):
     ## Chemical formula of a pRT species name, e.g., 'CO2.R250' -> 'CO2', '1H2-16O__POKAZATEL' -> 'H2O'.
-    if name in ('H-', 'e-'):
+    ## BeAR species symbols (code='bear') are already chemical formulas (petitRADTRANS is then not needed).
+    if name in ('H-', 'e-') or name in BEAR_SPECIES:
         return name
     return simplify_species_list([name])[0]
 
@@ -276,6 +282,19 @@ class InstrumentChemistry(object):
 
     def mass_fractions(self, pressures, temperatures, logZ, CtoO, logPquench=None, free=None, free_is_vmr=False,
                        ratios=None):
+        ## Mass fractions of the needed species, stored under their pRT names (for pRT's SpectralModel).
+        vmr, mmw = self.vmr(pressures, temperatures, logZ, CtoO, logPquench=logPquench, free=free,
+                            free_is_vmr=free_is_vmr, ratios=ratios)
+        masses = self.backend.molar_masses(list(vmr.keys()))
+        mass_fractions = {}
+        for sp, names in self.species_names.items():
+            w = vmr[sp] * masses[sp] / mmw
+            for name in names:
+                mass_fractions[name] = np.copy(w)
+        return mass_fractions
+
+    def vmr(self, pressures, temperatures, logZ, CtoO, logPquench=None, free=None, free_is_vmr=False, ratios=None):
+        ## VMRs of the needed species and the mean molar mass of the full network (for BeAR, and for mass_fractions).
         pressures = np.asarray(pressures, dtype=float).ravel()
         temperatures = np.asarray(temperatures, dtype=float).ravel()
         if np.any(~np.isfinite(temperatures)) or np.any(temperatures <= 0):
@@ -292,14 +311,9 @@ class InstrumentChemistry(object):
         if np.any(~np.isfinite(mmw)) or any(np.any(~np.isfinite(x)) for x in vmr.values()):
             raise ChemistryError('Non-finite abundances.')
 
-        mass_fractions = {}
-        for sp, names in self.species_names.items():
-            w = vmr[sp] * masses[sp] / mmw
-            for name in names:
-                mass_fractions[name] = np.copy(w)
         self._shared['last'] = {'pressures': pressures, 'temperatures': temperatures, 'vmr': vmr, 'mmw': mmw,
                                 'parameters': {'logZ': logZ, 'CtoO': CtoO, 'ratios': dict(ratios) if ratios else None}}
-        return mass_fractions
+        return vmr, mmw
 
 
 ## Model functions for pRT's SpectralModel (module-level so that the SpectralModel stays picklable).
@@ -505,6 +519,9 @@ class _FastChemSolver(object):
     def species_index(self, species):
         name = FASTCHEM_SPECIAL_NAMES.get(species, None) or self.fc.convertToHillNotation(species)
         index = self.fc.getGasSpeciesIndex(name)
+        if index == self.pyfastchem.FASTCHEM_UNKNOWN_SPECIES and species in BEAR_FASTCHEM_NAMES:
+            ## e.g., HCN is C1H1N1_hcn in FastChem (BeAR's species table)
+            index = self.fc.getGasSpeciesIndex(BEAR_FASTCHEM_NAMES[species])
         return None if index == self.pyfastchem.FASTCHEM_UNKNOWN_SPECIES else index
 
     def element_index(self, element):
@@ -606,7 +623,10 @@ def _grid_worker_task(args):
 class FastChemChemistry(_CachedEquilibrium):
     name = 'fastchem'
 
-    def __init__(self, settings, work_dir=None, verbose=False):
+    def __init__(self, settings, work_dir=None, verbose=False, molar_mass=None):
+        ## molar_mass: molar masses of species outside the FastChem network (default: petitRADTRANS' table; code='bear'
+        ## uses BeAR's species table).
+        self.molar_mass_function = molar_mass
         self.settings = settings
         self.work_dir = work_dir
         self.verbose = verbose
@@ -649,7 +669,7 @@ class FastChemChemistry(_CachedEquilibrium):
                 if self.available(sp):
                     self._masses[sp] = float(self.network.fc.getGasSpeciesWeight(self.network.species_index(sp)))
                 else:
-                    self._masses[sp] = molar_mass(sp)
+                    self._masses[sp] = ( self.molar_mass_function or molar_mass )(sp)
         return {sp: self._masses[sp] for sp in species}
 
     @property
@@ -833,11 +853,11 @@ class FastChemChemistry(_CachedEquilibrium):
         return 10**values[:, :-1], values[:, -1]
 
 
-def make_backend(chemistry, settings, work_dir=None, verbose=False):
+def make_backend(chemistry, settings, work_dir=None, verbose=False, molar_mass=None):
     if chemistry == 'easychem':
         return PRTTableChemistry()
     if chemistry == 'fastchem':
-        return FastChemChemistry(settings, work_dir=work_dir, verbose=verbose)
+        return FastChemChemistry(settings, work_dir=work_dir, verbose=verbose, molar_mass=molar_mass)
     raise ValueError(f'No equilibrium chemistry backend for chemistry={chemistry!r}.')
 
 

@@ -1,0 +1,49 @@
+#!/bin/bash
+# Injection-recovery retrievals with code='bear' on CPUs (tests/Retrieval_bear_injection.py) as an LSF job array.
+# GPU runs: submit_bear_retrievals_gpu.lsf. One-time setup first: setup_bear.sh (and setup_fastchem.sh).
+#
+# Submit from the repository's tests/ folder (edit the queue and environment lines first). Note the "<":
+#     bsub < cluster/submit_bear_retrievals.lsf
+# Run only some configurations of the array, e.g. the first one, or the 2nd and 4th:
+#     bsub -J "chatak-bear[1]" < cluster/submit_bear_retrievals.lsf
+#     bsub -J "chatak-bear[2,4]" < cluster/submit_bear_retrievals.lsf
+# Resuming is automatic (checkpoint every 10 minutes); set RESTART=1 (export inside this script) to start from scratch.
+#
+#BSUB -J "chatak-bear[1-4]"
+#BSUB -n 32
+#BSUB -R "span[hosts=1]"
+#BSUB -R "rusage[mem=2GB]"
+#BSUB -W 24:00
+#BSUB -o chatak-bear_%J_%I.out
+#BSUB -e chatak-bear_%J_%I.err
+#BSUB -q hpc
+
+set -eo pipefail
+
+# ---- Environment (edit) ----
+source ~/miniforge3/bin/activate
+conda activate /work2/lbuc/japa/env/prtest/
+export BEAR_PATH=$HOME/BeAR                              # BeAR folder (python/lib/bear*.so), see setup_bear.sh
+export BEAR_OPACITY_PATH=/work2/lbuc/japa/BeAR_Molecules # BeAR opacity data (edit)
+export FASTCHEM_INPUT_PATH=$HOME/FastChem/input
+
+# One sampler process per core: keep numpy (and BeAR's OpenMP) single-threaded inside each process.
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+
+# ---- Configurations (LSB_JOBINDEX = 1, 2, ...) ----
+CONFIGS=(
+    "--case free"
+    "--case eq"
+    "--case eq-high"
+    "--case free --truth-code petit"
+)
+INDEX="${LSB_JOBINDEX:-1}"
+CONFIG="${CONFIGS[$((INDEX - 1))]}"
+EXTRA=""
+if [ "${RESTART:-0}" = "1" ]; then EXTRA="--restart"; fi
+NCORES="${LSB_DJOB_NUMPROC:-1}"
+
+echo "Host: $(hostname); configuration $INDEX: $CONFIG; cores: $NCORES"
+CMD="python -u /work2/lbuc/japa/Codes/chatak/tests/Retrieval_bear_injection.py $CONFIG --nthreads $NCORES $EXTRA"
+echo "Running: $CMD"
+$CMD

@@ -8,8 +8,10 @@ where D is the transit depth of the planet, f_spot and f_fac are the fractions o
 faculae (outside of the transit chord), and F_phot, F_spot, and F_fac are the (bin-averaged) PHOENIX spectra of the
 photosphere, the spots, and the faculae.
 
-The spot and faculae terms are each computed with petitRADTRANS's rackham_stellar_spot_correction, which returns
-1 - f (1 - F_het / F_phot) for one kind of heterogeneity, so that the denominator is the sum of the two minus 1.
+For code='petit', the spot and faculae terms are each computed with petitRADTRANS's rackham_stellar_spot_correction,
+which returns 1 - f (1 - F_het / F_phot) for one kind of heterogeneity, so that the denominator is the sum of the two
+minus 1. For code='bear', the same factor is computed from a stellar grid in BeAR's format (bear_utils.StellarSpectra),
+without petitRADTRANS.
 """
 import numpy as np
 
@@ -46,10 +48,17 @@ def bin_edges(wavelength):
 
 class StellarContamination(object):
     """Computes the contamination factor epsilon (D_obs / D) on a wavelength grid. PHOENIX spectra are cached by
-    temperature (e.g., the photosphere spectrum is computed only once if T_phot is fixed)."""
+    temperature (e.g., the photosphere spectrum is computed only once if T_phot is fixed).
 
-    def __init__(self, max_cache=8):
-        self.t_min, self.t_max = phoenix_temperature_range()
+    stellar_spectra: None for petitRADTRANS' PHOENIX table (code='petit'), or a bear_utils.StellarSpectra (code='bear');
+    the valid temperatures are then those of its grid, [T_min, T_max]."""
+
+    def __init__(self, max_cache=8, stellar_spectra=None):
+        self.stellar_spectra = stellar_spectra
+        if stellar_spectra is None:
+            self.t_min, self.t_max = phoenix_temperature_range()
+        else:
+            self.t_min, self.t_max = stellar_spectra.teff_range
         self.max_cache = max_cache
         self._spectra = {}
 
@@ -79,14 +88,22 @@ class StellarContamination(object):
         if sum(fractions.values()) > 1:
             return f'fspot + ffac = {sum(fractions.values())} must not exceed 1'
         for name, value in (('Tphot', T_phot), ('Tspot', T_spot), ('Tfac', T_fac)):
-            if value is not None and not ( np.isfinite(value) and self.t_min < value <= self.t_max ):
+            if value is None:
+                continue
+            if self.stellar_spectra is None and not ( np.isfinite(value) and self.t_min < value <= self.t_max ):
                 return f'{name} = {value} K is outside the PHOENIX temperature range ({self.t_min:.0f}, {self.t_max:.0f}] K'
+            if self.stellar_spectra is not None and not ( np.isfinite(value) and self.t_min <= value <= self.t_max ):
+                return f'{name} = {value} K is outside the stellar grid range [{self.t_min:.0f}, {self.t_max:.0f}] K'
         return None
 
     def factor(self, wavelength, T_phot, f_spot=None, T_spot=None, f_fac=None, T_fac=None):
         """Contamination factor epsilon = D_obs / D at the given wavelengths [micron], which are the centres of
         contiguous bins (the edges are the midpoints between neighbouring wavelengths). The stellar spectra are
         averaged over each bin. Spots (f_spot, T_spot) and/or faculae (f_fac, T_fac) are included when given."""
+        if self.stellar_spectra is not None:
+            from .bear_utils import contamination_factor
+            return contamination_factor(self.stellar_spectra, wavelength, T_phot, f_spot=f_spot, T_spot=T_spot,
+                                        f_fac=f_fac, T_fac=T_fac)
         from petitRADTRANS.stellar_spectra.stellar_spot_correction import rackham_stellar_spot_correction
 
         wavelength = np.asarray(wavelength, dtype=float)

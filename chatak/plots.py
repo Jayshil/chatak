@@ -34,6 +34,7 @@ from tqdm import tqdm
 
 from . import chemistry as chem
 from . import composition
+from . import bear_utils as bu
 
 __all__ = ['ForwardPlots', 'RetrievalPlots', 'STYLE', 'PALETTE', 'use_style', 'styled', 'bin_spectrum',
            'contribution_spectra']
@@ -322,7 +323,7 @@ _PLAIN_LABELS = {
     'isotemp': r'$T_{\rm iso}$ [K]', 'Tatm': r'$T_{\rm atm}$ [K]', 'Tsurf': r'$T_{\rm surf}$ [K]', 'Tint': r'$T_{\rm int}$ [K]', 'Teq': r'$T_{\rm eq}$ [K]',
     'kappaIR': r'$\kappa_{\rm IR}$', 'gamma': r'$\gamma$', 'T0': r'$T_0$ [K]', 'alpha': r'$\alpha$',
     'a1': r'$a_1$', 'a2': r'$a_2$', 'b1': r'$b_1$', 'b2': r'$b_2$', 'log10P1': r'$\log_{10} P_1$',
-    'log10P2': r'$\log_{10} P_2$', 'log10P3': r'$\log_{10} P_3$', 'Tref': r'$T_{\rm ref}$ [K]',
+    'log10P2': r'$\log_{10} P_2$', 'log10P3': r'$\log_{10} P_3$', 'log10Pset': r'$\log_{10} P_{\rm set}$', 'Tref': r'$T_{\rm ref}$ [K]',
     'Tbottom': r'$T_{\rm bottom}$ [K]', 'Ptop': r'$P_{\rm top}$ [bar]',
     'refP': r'$P_{\rm ref}$ [bar]', 'ctp': r'$P_{\rm cloud}$ [bar]', 'hazefac': r'$f_{\rm haze}$',
     'rprs': r'$R_{\rm p}/R_\star$', 'rst': r'$R_\star$ [$R_\odot$]', 'mp': r'$M_{\rm p}$ [$M_\oplus$]',
@@ -446,6 +447,9 @@ def contribution_spectra(mod, instrument, parameter_values, species=None, mode='
     emission = bool(dd['petitEmiss'])
     wavelength = np.copy(mod.model_spec[instrument]['wavelength'])
     total = np.copy(mod.model_spec[instrument]['spectrum'])
+    if mod.data.code == 'bear':
+        return _bear_contribution_spectra(mod, instrument, prt, dd, wavelength, total, species, mode, include_continuum,
+                                          return_baseline)
     rst_cm = ( parameter_values['rst'] * u.R_sun ).to(u.cm).value
 
     full = prt.mass_fractions
@@ -515,6 +519,65 @@ def contribution_spectra(mod, instrument, parameter_values, species=None, mode='
     finally:
         for key, value in saved.items():
             setattr(prt, key, value)
+    if return_baseline:
+        return wavelength, spectra, baseline
+    return wavelength, spectra
+
+
+def _bear_contribution_spectra(mod, instrument, bear, dd, wavelength, total, species, mode, include_continuum,
+                               return_baseline):
+    ## contribution_spectra for BeAR models: the spectrum is re-computed with the last atmosphere and the VMRs of the
+    ## removed line species set to zero (the mean molecular weight is kept, see BeARSpectralModel).
+    full = bear.last['vmr']
+    params = dict(bear.model_parameters)
+    line_species = list(dict.fromkeys(bear.line_species))
+    if species is None:
+        selected = list(line_species)
+    else:
+        selected = list(species)
+        missing = [sp for sp in selected if sp not in line_species]
+        if missing:
+            raise ValueError(f'Species {missing} are not line species of instrument {instrument} ({line_species}).')
+    last = bear.last
+
+    def run(keep, cia=True, rayleigh=True, cloud=True):
+        vmr = { sp: ( np.zeros_like(x) if ( sp in line_species and sp not in keep ) else x ) for sp, x in full.items() }
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            _, spectrum = bear.calculate_spectrum(vmr=vmr, cia=cia, rayleigh=rayleigh, cloud=cloud)
+        return spectrum
+
+    has_cia = len(bear.cia) > 0
+    has_rayleigh = len(bear.rayleigh_species) > 0
+    has_cloud = params.get('opaque_cloud_top_pressure', None) is not None
+    rayleigh_name = 'Rayleigh + haze' if dd['haze'] else 'Rayleigh'
+    everything = set(line_species)
+
+    spectra = {'Total': total}
+    try:
+        if mode == 'only':
+            for sp in selected:
+                spectra[sp] = run({sp}, cia=include_continuum, rayleigh=include_continuum, cloud=False)
+            if has_cia:
+                spectra['CIA'] = run(set(), rayleigh=False, cloud=False)
+            if has_rayleigh:
+                spectra[rayleigh_name] = run(set(), cia=False, cloud=False)
+            if has_cloud:
+                spectra['Gray cloud'] = run(set(), cia=False, rayleigh=False, cloud=True)
+            if return_baseline:
+                baseline = run(set(), cia=include_continuum, rayleigh=include_continuum, cloud=False)
+        else:
+            for sp in selected:
+                spectra[sp] = run(everything - {sp})
+            if has_cia:
+                spectra['CIA'] = run(everything, cia=False)
+            if has_rayleigh:
+                spectra[rayleigh_name] = run(everything, rayleigh=False)
+            if has_cloud:
+                spectra['Gray cloud'] = run(everything, cloud=False)
+            baseline = np.copy(total)
+    finally:
+        bear.last = last
     if return_baseline:
         return wavelength, spectra, baseline
     return wavelength, spectra
@@ -1482,7 +1545,8 @@ class RetrievalPlots(object):
             X, valid = composition.params_to_vmr(composition.theta_from_parameters(values, cfg), cfg)
             valid = np.asarray(valid, dtype=bool)
             if derived:
-                dq = composition.derived_quantities(X, cfg['X_min'], background=cfg['background'])
+                dq = composition.derived_quantities(X, cfg['X_min'], background=cfg['background'],
+                                                    molar_mass=bu.species_molar_mass if self.data.code == 'bear' else None)
                 derived_values = { 'log10X-' + sp: np.asarray(dq['log10X-' + sp]) for sp in cfg['species'] }
                 derived_values['MMW'] = np.asarray(dq['mu'])
         if derived and cfg is None:

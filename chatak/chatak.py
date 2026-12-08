@@ -41,6 +41,8 @@ from .utils import *
 from . import composition
 from . import chemistry as chem
 from . import stellar_contamination as tlse
+from . import bear_utils as bu
+from . import bear_model
 
 log2pi = np.log(2. * np.pi)  # ln(2*pi)
 
@@ -132,6 +134,8 @@ def multinest_equal_weighted(equal_weighted_posterior):
 RETRIEVAL_MODES = ['transmission', 'occultations']
 FORWARD_MODES = ['forward-transmission', 'forward-occultations']
 OCCULTATION_MODES = ['occultations', 'forward-occultations']
+## Forward-model codes: 'petit' (petitRADTRANS) and 'bear' (BeAR, see bear_model.py).
+SUPPORTED_CODES = ('petit', 'bear')
 
 class load(object):
     ## Model settings that are saved in (and restored from) setup.txt. A value of None means "use the default".
@@ -154,6 +158,7 @@ class load(object):
         'chemistry': 'free',
         'line_species': [],
         'chemistry_settings': {},
+        'bear_settings': {},
     }
 
     def __init__(self, wavelength=None, depth=None, depth_err=None, wav_band=None, res_func=None, priors=None, mode=None,\
@@ -161,7 +166,7 @@ class load(object):
                  cia=None, rayleigh_species=None, resolution='c-k', lbl_line_sampling=None, code=None, petit_vmr=None,\
                  LM_regressors=None, GP_regressors=None, NLM=None, pout=None, pin=None, matern_eps=None, star_effective_temperature=None,\
                  photometric=None, detector_type=None, stellar_weighting=None, chemistry=None, line_species=None,\
-                 chemistry_settings=None, verbose=False):
+                 chemistry_settings=None, bear_settings=None, verbose=False):
         # Instrument response functions (wav_band [micron], res_func) are optional dicts with instrument names as keys.
         # When provided for an instrument, the forward model is integrated over the response function within each data
         # bin (bin edges are the midpoints between neighbouring wavelengths), following BeAR.
@@ -197,7 +202,19 @@ class load(object):
         # with PHOENIX spectra (pRT's rackham_stellar_spot_correction) averaged over the model (or data) bins. These
         # priors can have instrument suffixes (e.g., fspot_NIRSpec, for visits with different spot coverage); priors
         # without a suffix apply to all transmission instruments (and not to occultation instruments). Only with
-        # code='petit'. The temperatures must be in the range of pRT's PHOENIX table (2002 to 34080 K).
+        # code='petit' (pRT's PHOENIX table, 2002 to 34080 K), or of the stellar grid with code='bear'
+        # (bear_settings['stellar_grid']). The temperatures must be in the range of these spectra.
+        # code: 'petit' (petitRADTRANS, default) or 'bear' (BeAR; see bear_model.py). With code='bear':
+        #       - petitRADTRANS is not needed; species are BeAR symbols (e.g., H2O, CO, CO2, CH4), CIA are 'H2--H2',
+        #         'H2--He', 'H--He', and 'H-' (continuum), and Rayleigh species are H, H2, He, CO, CO2, CH4, H2O;
+        #       - all abundances are VMRs (petit_vmr is always True);
+        #       - resolution must be an integer: BeAR's constant resolving power (opacity sampling) of the model;
+        #       - equilibrium chemistry is only with chemistry='fastchem';
+        #       - the model is always integrated over the data bins (as BeAR does);
+        #       - bear_settings (see bear_model.BEAR_DEFAULTS) gives the opacity folder ('opacity_path'), BeAR's folder
+        #         ('bear_path', or the BEAR_PATH environment variable), 'use_gpu', 'nb_omp_processes', and the stellar
+        #         spectrum grid in BeAR's format ('stellar_grid', built with bear_utils.build_phoenix_grid; needed for
+        #         occultations, stellar_weighting, and stellar contamination).
         # Normal runs save wavelength-space inputs and per-instrument modes.
         # Forward runs only need priors and output location.
         # Model settings (pressure grid, filling/CIA/Rayleigh species, etc.) are saved in setup.txt for every run;
@@ -221,7 +238,12 @@ class load(object):
             'chemistry': chemistry,
             'line_species': line_species,
             'chemistry_settings': chemistry_settings,
+            'bear_settings': bear_settings,
         }
+        ## BeAR uses volume mixing ratios only (petit_vmr is always True with code='bear').
+        if code == 'bear' and petit_vmr is False:
+            raise ValueError("code='bear' uses volume mixing ratios only; do not pass petit_vmr=False (all abundances "
+                             "are VMRs with code='bear').")
 
         self.wavelength = wavelength
         self.depth = depth
@@ -282,6 +304,7 @@ class load(object):
                 self.mode = self._normalize_mode(self.mode, self.instruments)
             if isinstance(self.resolution, (str, int, np.integer)):
                 self.resolution = self._normalize_resolution(self.resolution, self.instruments)
+            self._init_code()
             self._init_composition()
             self._init_chemistry()
             self.datadict_preparation()
@@ -298,6 +321,7 @@ class load(object):
             if self.priors is None or self.pout is None:
                 raise ValueError('Forward mode requires priors and pout.')
             self._validate_priors()
+            self._init_code()
             self._init_composition()
             if self.composition is not None:
                 raise ValueError('clr/dirichlet priors are only for retrievals; for forward models, provide fixed abundances (VMRs with petit_vmr=True).')
@@ -338,6 +362,7 @@ class load(object):
         if any(value is None for value in self.resolution.values()):
             raise ValueError('resolution must be provided for all instruments in normal runs.')
         self._validate_inputs()
+        self._init_code()
         self._init_composition()
         self._init_chemistry()
         self.instruments = sorted(self.wavelength.keys())
@@ -365,6 +390,30 @@ class load(object):
                 ## Spectroscopic data: cover the outer bin edges (half of the spacing) with some margin.
                 self.data_dict[ins]['wav_min'] = np.min(self.wavelength[ins]) - ( 1.2 * np.median( np.abs( np.diff( self.wavelength[ins] ) ) ) )
                 self.data_dict[ins]['wav_max'] = np.max(self.wavelength[ins]) + ( 1.2 * np.median( np.abs( np.diff( self.wavelength[ins] ) ) ) )
+
+    def _init_code(self):
+        ## Validate the forward-model code and its settings.
+        if self.code not in SUPPORTED_CODES:
+            raise ValueError(f"Unknown code {self.code!r}; must be one of {SUPPORTED_CODES}.")
+        if self.code != 'bear':
+            return
+        self.bear_settings = bear_model.normalize_settings(self.bear_settings)
+        self.petit_vmr = True
+        if self.chemistry == 'easychem':
+            raise ValueError("chemistry='easychem' (pRT's equilibrium chemistry table) is not available with code='bear'; "
+                             "use chemistry='fastchem'.")
+
+    def bear_stellar_spectra(self):
+        ## Stellar spectra of bear_settings['stellar_grid'] (code='bear'), at the grid's log g and [M/H].
+        if getattr(self, '_bear_stellar_spectra', None) is None:
+            folder = self.bear_settings.get('stellar_grid', None)
+            if folder is None:
+                raise ValueError("With code='bear', occultations, stellar_weighting, and stellar contamination need a "
+                                 "stellar spectrum grid: set bear_settings['stellar_grid'] (build one with "
+                                 "chatak.bear_utils.build_phoenix_grid).")
+            self._bear_stellar_spectra = bu.StellarSpectra(folder, self.bear_settings['star_logg'],
+                                                           self.bear_settings['star_metallicity'])
+        return self._bear_stellar_spectra
 
     def _init_composition(self):
         ## Detect composition (clr/dirichlet, with optional metal fraction) priors on the line species and validate them.
@@ -651,12 +700,25 @@ class load(object):
 
     def band_integrated(self, ins):
         # True if the forward model of this instrument is integrated with our own band integration (instead of pRT rebinning).
+        # BeAR models are always integrated over the data bins (as in BeAR), with a top-hat without response function.
+        if self.code == 'bear' and isinstance(self.mode, dict) and self.mode.get(ins, None) in RETRIEVAL_MODES:
+            return True
         has_response = isinstance(self.wav_band, dict) and ( ins in self.wav_band )
         return has_response or self._instrument_flag('photometric', ins) or self._instrument_flag('stellar_weighting', ins)
 
     def get_stellar_spectrum(self):
         # PHOENIX stellar spectrum (wavelength [micron], F_lambda [erg/s/cm^2/cm]) at star_effective_temperature.
-        # It is computed only once and cached (the PHOENIX table is read/downloaded only at the first call).
+        # It is computed only once and cached (the PHOENIX table is read/downloaded only at the first call). With
+        # code='bear', the spectrum comes from the stellar grid of bear_settings.
+        if getattr(self, '_stellar_spectrum', None) is None and self.code == 'bear':
+            spectra = self.bear_stellar_spectra()
+            lo, hi = spectra.teff_range
+            if not lo <= self.star_effective_temperature <= hi:
+                raise ValueError(f'star_effective_temperature = {self.star_effective_temperature} K is outside the '
+                                 f'stellar grid range [{lo:.0f}, {hi:.0f}] K.')
+            wavelength, flux = spectra.flux(self.star_effective_temperature)
+            ## W m^-2 micron^-1 -> erg s^-1 cm^-2 cm^-1
+            self._stellar_spectrum = ( np.asarray(wavelength, dtype=float), np.asarray(flux, dtype=float) * 1e7 )
         if getattr(self, '_stellar_spectrum', None) is None:
             from petitRADTRANS.stellar_spectra.phoenix import phoenix_star_table
             star_data, _ = phoenix_star_table.compute_spectrum(self.star_effective_temperature)
@@ -1141,7 +1203,16 @@ class load(object):
         # Going through the instruments and checking the priors to set the fitting type, line and cloud species.
         for i in range( len(self.instruments) ):
 
-            if type( self.resolution[self.instruments[i]] ) == int:
+            if self.code == 'bear':
+                ## BeAR: constant resolving power of the model (opacity sampling), and BeAR species names (no suffix).
+                value = self.resolution[self.instruments[i]]
+                if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)) or value <= 0:
+                    raise ValueError(f"With code='bear', resolution must be a positive integer (the constant resolving "
+                                     f"power of the BeAR model), not {value!r} for instrument {self.instruments[i]}.")
+                resolution = ''
+                self.data_dict[ self.instruments[i] ]['opacity_mode'] = None
+
+            elif type( self.resolution[self.instruments[i]] ) == int:
                 
                 resolution = '.R' + str( self.resolution[self.instruments[i]] )
                 self.data_dict[ self.instruments[i] ]['opacity_mode'] = 'c-k'
@@ -1161,8 +1232,9 @@ class load(object):
                     self.data_dict[ self.instruments[i] ]['filling_species'].append(fs + resolution)
                     self.data_dict[ self.instruments[i] ]['filling_species_weights'][fs + resolution] = self.filling_species[fs]
 
-            ## Setting flags for transmission and emission fitting
-            if self.code == 'petit':
+            ## Setting flags for transmission and emission fitting (petitTrans/petitEmiss: transmission/occultation
+            ## spectra, for both codes)
+            if self.code in SUPPORTED_CODES:
                 if self.mode[self.instruments[i]] == 'transmission' or self.mode[self.instruments[i]] == 'forward-transmission':
                     self.data_dict[ self.instruments[i] ]['petitTrans'] = True
                     if self.verbose:
@@ -1177,7 +1249,7 @@ class load(object):
                 
                 if pri[0:7].lower() == 'isotemp':
                     if ( self.instruments[i] in pri.split('_') ) or ( len(pri.split('_')) == 1 ):
-                        if self.code == 'petit':
+                        if self.code in SUPPORTED_CODES:
                             self.data_dict[ self.instruments[i] ]['temperature_profile'] = 'isothermal'
                             self.data_dict[ self.instruments[i] ]['temperature_profile_func'] = TP_isothermal
                             if self.verbose:
@@ -1187,7 +1259,7 @@ class load(object):
 
                 if pri[0:4].lower() == 'tatm' or pri[0:5].lower() == 'tsurf':
                     if ( self.instruments[i] in pri.split('_') ) or ( len(pri.split('_')) == 1 ):
-                        if self.code == 'petit':
+                        if self.code in SUPPORTED_CODES:
                             self.data_dict[ self.instruments[i] ]['temperature_profile'] = 'isosurf'
                             self.data_dict[ self.instruments[i] ]['temperature_profile_func'] = TP_isothermal_surface
                             if self.verbose and pri[0:4].lower() == 'tatm':
@@ -1197,7 +1269,7 @@ class load(object):
 
                 if pri[0:4].lower() == 'tint':
                     if ( self.instruments[i] in pri.split('_') ) or ( len(pri.split('_')) == 1 ):
-                        if self.code == 'petit':
+                        if self.code in SUPPORTED_CODES:
                             self.data_dict[ self.instruments[i] ]['temperature_profile'] = 'guillot'
                             self.data_dict[ self.instruments[i] ]['temperature_profile_func'] = TP_guillot
                             if self.verbose:
@@ -1207,7 +1279,7 @@ class load(object):
 
                 if pri[0:7].lower() == 'log10p1':
                     if ( self.instruments[i] in pri.split('_') ) or ( len(pri.split('_')) == 1 ):
-                        if self.code == 'petit':
+                        if self.code in SUPPORTED_CODES:
                             self.data_dict[ self.instruments[i] ]['temperature_profile'] = 'madhu'
                             self.data_dict[ self.instruments[i] ]['temperature_profile_func'] = TP_madhu_seager09
                             if self.verbose:
@@ -1217,7 +1289,7 @@ class load(object):
 
                 if pri[0:5].lower() == 'alpha':
                     if ( self.instruments[i] in pri.split('_') ) or ( len(pri.split('_')) == 1 ):
-                        if self.code == 'petit':
+                        if self.code in SUPPORTED_CODES:
                             self.data_dict[ self.instruments[i] ]['temperature_profile'] = 'powerlaw'
                             self.data_dict[ self.instruments[i] ]['temperature_profile_func'] = TP_power_law
                             if self.verbose:
@@ -1227,7 +1299,7 @@ class load(object):
 
                 if pri[0:5].lower() == 'tgrad':
                     if ( self.instruments[i] in pri.split('_') ) or ( len(pri.split('_')) == 1 ):
-                        if self.code == 'petit':
+                        if self.code in SUPPORTED_CODES:
                             self.data_dict[ self.instruments[i] ]['temperature_profile'] = 'tgrad'
                             self.data_dict[ self.instruments[i] ]['temperature_profile_func'] = TP_gradient
                             if self.verbose:
@@ -1237,7 +1309,7 @@ class load(object):
 
                 if pri[0:3].lower() == 'tcs':
                     if ( self.instruments[i] in pri.split('_') ) or ( len(pri.split('_')) == 1 ):
-                        if self.code == 'petit':
+                        if self.code in SUPPORTED_CODES:
                             self.data_dict[ self.instruments[i] ]['temperature_profile'] = 'tcs'
                             self.data_dict[ self.instruments[i] ]['temperature_profile_func'] = TP_cubic_spline
                             if self.verbose:
@@ -1247,7 +1319,7 @@ class load(object):
 
                 if pri[0:3].lower() == 'tls':
                     if ( self.instruments[i] in pri.split('_') ) or ( len(pri.split('_')) == 1 ):
-                        if self.code == 'petit':
+                        if self.code in SUPPORTED_CODES:
                             self.data_dict[ self.instruments[i] ]['temperature_profile'] = 'tls'
                             self.data_dict[ self.instruments[i] ]['temperature_profile_func'] = TP_linear_interpolation
                             if self.verbose:
@@ -1376,9 +1448,6 @@ class load(object):
                     raise ValueError(f'Stellar contamination priors ({", ".join(specific)}) only apply to transmission '
                                      f'spectra, but instrument {ins} is in {self.mode[ins]} mode.')
                 continue
-            if self.code != 'petit':
-                raise NotImplementedError(f"Stellar contamination is currently only implemented for petitRADTRANS. "
-                                          f"Unsupported code: {self.code}")
 
             heterogeneities = {}
             for label, (fraction, temperature) in (('spots', tlse.SPOT_PRIORS), ('faculae', tlse.FACULAE_PRIORS)):
@@ -1407,24 +1476,33 @@ class load(object):
                              'transmission instruments.')
 
         ## Covering fractions must stay in [0, 1]; the temperatures must be in the range of the PHOENIX table (pRT clamps
-        ## them otherwise). Priors without bounds (e.g., normal) are checked for each model instead.
-        t_min, t_max = tlse.phoenix_temperature_range()
+        ## them otherwise), (T_min, T_max], or of the stellar grid with code='bear', [T_min, T_max]. Priors without bounds
+        ## (e.g., normal) are checked for each model instead.
+        if self.code == 'bear':
+            t_min, t_max = self.bear_stellar_spectra().teff_range
+            label = f"the stellar grid [{t_min:.0f}, {t_max:.0f}] K"
+            outside = lambda lo, hi: lo < t_min or hi > t_max
+        else:
+            t_min, t_max = tlse.phoenix_temperature_range()
+            label = f"pRT's PHOENIX table ({t_min:.0f}, {t_max:.0f}] K"
+            outside = lambda lo, hi: lo <= t_min or hi > t_max
         for pri in tls_priors:
             name = pri.split('_')[0]
             lo, hi = self._prior_support(self.priors[pri])
             if name in tlse.FRACTION_PRIORS and ( lo < 0 or hi > 1 ):
                 raise ValueError(f'The {pri} prior allows [{lo}, {hi}], but covering fractions must be between 0 and 1 '
                                  '(use a bounded prior, e.g., uniform or truncatednormal).')
-            if name in tlse.TEMPERATURE_PRIORS and np.isfinite(lo) and np.isfinite(hi) and ( lo <= t_min or hi > t_max ):
-                raise ValueError(f'The {pri} prior allows [{lo}, {hi}] K, outside the temperature range of pRT\'s PHOENIX '
-                                 f'table ({t_min:.0f}, {t_max:.0f}] K.')
-        if uses_star_temperature and not ( t_min < self.star_effective_temperature <= t_max ):
+            if name in tlse.TEMPERATURE_PRIORS and np.isfinite(lo) and np.isfinite(hi) and outside(lo, hi):
+                raise ValueError(f'The {pri} prior allows [{lo}, {hi}] K, outside the temperature range of {label}.')
+        if uses_star_temperature and outside(self.star_effective_temperature, self.star_effective_temperature):
             raise ValueError(f'star_effective_temperature = {self.star_effective_temperature} K is outside the '
-                             f'temperature range of pRT\'s PHOENIX table ({t_min:.0f}, {t_max:.0f}] K.')
+                             f'temperature range of {label}.')
 
     def _chemistry_species_names(self, ins):
         ## Species needed by the pRT model of instrument ins with equilibrium chemistry, as {formula: [pRT names]}:
         ## line species (under their opacity names), Rayleigh species, CIA components, H2, and He.
+        if self.code == 'bear':
+            return self._bear_chemistry_species_names(ins)
         names = {}
         def add(base, key):
             names.setdefault(base, [])
@@ -1457,6 +1535,22 @@ class load(object):
                              "equilibrium chemistry network; remove them, or give them free abundances with line-* priors.")
         return names
 
+    def _bear_chemistry_species_names(self, ins):
+        ## As _chemistry_species_names, for BeAR (species are BeAR symbols: {symbol: [symbol]}).
+        needed = set(self.data_dict[ins]['line_species']) | set(self.rayleigh_species) | {'H2', 'He'}
+        for name in self.cia:
+            entry = bu.BEAR_CIA.get(name) or bu.BEAR_CONTINUUM.get(name)
+            if entry is None:
+                raise ValueError(f"BeAR has no collision-induced absorption {name!r}; available: "
+                                 f"{sorted(bu.BEAR_CIA) + sorted(bu.BEAR_CONTINUUM)}.")
+            needed |= set(entry[2])
+        free = set(self.data_dict[ins]['free_line_species'])
+        missing = sorted(sp for sp in needed if sp not in free and not self.chemistry_backend.available(sp))
+        if missing:
+            raise ValueError(f"Species {missing} (needed for instrument {ins}) are not in the '{self.chemistry}' "
+                             "equilibrium chemistry network; remove them, or give them free abundances with line-* priors.")
+        return { sp: [sp] for sp in sorted(needed) }
+
     def init_models(self):
         self.models = {}
         self.chemistry_backend = None
@@ -1465,7 +1559,8 @@ class load(object):
         if self.chemistry != 'free':
             work_dir = os.path.join(self.pout, 'fastchem') if self.pout is not None else None
             self.chemistry_backend = chem.make_backend(self.chemistry, self.chemistry_settings, work_dir=work_dir,
-                                                       verbose=self.verbose)
+                                                       verbose=self.verbose,
+                                                       molar_mass=bu.species_molar_mass if self.code == 'bear' else None)
             if self.element_ratios:
                 self.chemistry_backend.check_element_ratios(self.element_ratios)
 
@@ -1502,8 +1597,10 @@ class load(object):
                                                         star_effective_temperature=self.star_effective_temperature,
                                                         **chemistry_parameters
                                                         )
+                elif self.code == 'bear':
+                    self.models[ins] = self._bear_model(ins, pressures)
                 else:
-                    raise NotImplementedError(f"Currently only petitRADTRANS is supported for models. Unsupported code: {self.code}")
+                    raise NotImplementedError(f"Unsupported code: {self.code}")
 
         ## Element ratios only change the spectrum directly through the modelled species that contain their element.
         if self.element_ratios:
@@ -1520,6 +1617,38 @@ class load(object):
         ## With all species known, load the chemistry table or compute/load the FastChem grid.
         if self.chemistry_backend is not None:
             self.chemistry_backend.prepare(pressures=pressures, ranges=self._chemistry_ranges)
+
+    def _bear_model(self, ins, pressures):
+        ## BeAR model of instrument ins (see bear_model.BeARSpectralModel).
+        adapter = None
+        free_species = []
+        if self.chemistry != 'free':
+            ## Equilibrium chemistry: chatak computes the VMRs and the mean molar mass of the full network.
+            self.chemistry_adapters[ins] = chem.InstrumentChemistry(self.chemistry_backend,
+                                                                    self._chemistry_species_names(ins))
+            adapter = self.chemistry_adapters[ins]
+            free_species = list(self.data_dict[ins]['free_line_species'])
+        elif self.composition is not None:
+            free_species = list(self.composition['species']) + list(self.composition['background'])
+        else:
+            free_species = list(self.data_dict[ins]['line_species']) + list(self.data_dict[ins]['filling_species'])
+        if self.data_dict[ins]['haze'] and self.data_dict[ins]['petitEmiss']:
+            warnings.warn(f'BeAR\'s occultation spectra have no scattering: the haze factor has no effect on instrument {ins}.')
+        return bear_model.BeARSpectralModel(
+            mode='transmission' if self.data_dict[ins]['petitTrans'] else 'occultation',
+            pressures=pressures,
+            wavelength_boundaries=[self.data_dict[ins]['wav_min'], self.data_dict[ins]['wav_max']],
+            resolution=self.resolution[ins],
+            settings=self.bear_settings,
+            line_species=self.data_dict[ins]['line_species'],
+            cia=self.cia,
+            rayleigh_species=self.rayleigh_species,
+            temperature_profile=self.data_dict[ins]['temperature_profile'],
+            chemistry=adapter,
+            free_species=sorted(set(free_species)),
+            haze=self.data_dict[ins]['haze'],
+            star_effective_temperature=self.star_effective_temperature,
+            verbose=self.verbose)
 
     def generate_forward_models(self, save=True, **kwargs):
         # This function will generate forward models using model class.
@@ -1583,6 +1712,9 @@ class fit(object):
         self.results = None
         self.sampler = sampler
         self.nthreads = nthreads
+        if data.code == 'bear' and data.bear_settings.get('use_gpu', False) and nthreads is not None and nthreads > 1:
+            raise ValueError('With a GPU build of BeAR (use_gpu), run the sampler in a single process (nthreads = 1 or '
+                             'None): the worker processes would share the GPU.')
 
         ## Set this to true if the user wants to convolve the model with the instrumental response function.
         self.convolve = convolve
@@ -1992,7 +2124,8 @@ class fit(object):
         parameter_values.update(posterior_samples)
         theta = composition.theta_from_parameters(parameter_values, self.composition)
         X, _ = composition.params_to_vmr(theta, self.composition)
-        return composition.derived_quantities(X, self.composition['X_min'], background=self.composition['background'])
+        return composition.derived_quantities(X, self.composition['X_min'], background=self.composition['background'],
+                                              molar_mass=bu.species_molar_mass if self.data.code == 'bear' else None)
 
 class model(object):
     def __init__(self, data, convolve=False, resolving_power=None):
@@ -2034,7 +2167,8 @@ class model(object):
         ## Stellar contamination (transit light source effect) factors, computed from PHOENIX spectra.
         self.stellar_contamination = None
         if any(self.data_dict[ins].get('stellar_contamination', False) for ins in self.instruments):
-            self.stellar_contamination = tlse.StellarContamination()
+            self.stellar_contamination = tlse.StellarContamination(
+                stellar_spectra=self.data.bear_stellar_spectra() if self.data.code == 'bear' else None)
         ## Prior-name prefixes (lower case) and the dictionary saving their instrument suffixes.
         iname_prefixes = [('line', self.line_inames), ('cloud', self.cloud_inames), ('isotemp', self.tp_inames),
                           ('tint', self.tp_inames), ('log10p1', self.tp_inames), ('alpha', self.tp_inames),
@@ -2540,8 +2674,11 @@ class model(object):
                         else:
                             self._invalid_model_spectrum(ins)
 
+                elif self.data.code == 'bear':
+                    self._bear_forward_model(ins, parameter_values, rebin)
+
                 else:
-                    raise NotImplementedError(f"Currently only petitRADTRANS is supported for models. Unsupported code: {self.data.code}")
+                    raise NotImplementedError(f"Unsupported code: {self.data.code}")
 
             else:
                 ## Okay so temperature profile is None, i.e., no planetary model, but we are still fitting a line or a non-linear func, or a GP func
@@ -2586,6 +2723,41 @@ class model(object):
             if 'FORWARD' not in self.data.mode.keys():
                 self.model_spec[ins]['variances'] = self.data.depth_err[ins] ** 2 + parameter_values['sigma_w_' + ins ] ** 2
 
+
+    def _bear_forward_model(self, ins, parameter_values, rebin):
+        ## BeAR spectrum of instrument ins (transit depth or occultation depth, ppm). With rebin, the spectrum is always
+        ## integrated over the data bins (top-hat without response function; see load.band_integrated).
+        self._set_model_parameters(ins, parameter_values)
+        convolve = self.convolve and not self.data_dict[ins]['photometric']
+        transmission = self.data_dict[ins]['petitTrans']
+
+        tls_parameters = None
+        if self.modelOK and transmission and self.data_dict[ins]['stellar_contamination']:
+            tls_parameters = self._stellar_contamination_parameters(ins, parameter_values)
+
+        forward = self._prt_spectrum(ins, convolve=convolve) if self.modelOK else None
+        if not self.modelOK:
+            self._invalid_model_spectrum(ins)
+            return
+
+        wavelength, spectrum = forward
+        self.model_spec[ins]['wavelength'] = wavelength
+        self.model_spec[ins]['spectrum'] = spectrum
+        if tls_parameters is not None:
+            ## Transit light source effect on the native grid, before the band integration.
+            epsilon = self.stellar_contamination.factor(wavelength, **tls_parameters)
+            self.model_spec[ins]['stellar_contamination'] = {'wavelength': np.copy(wavelength), 'epsilon': epsilon}
+            self.model_spec[ins]['spectrum'] = spectrum * epsilon
+
+        if rebin:
+            kernel = self.get_band_kernel(ins, wavelength)
+            if transmission:
+                self.model_spec[ins]['spectrum'] = kernel['normalised'] @ self.model_spec[ins]['spectrum']
+            else:
+                ## Band-integrated planet flux / band-integrated stellar flux (as in BeAR).
+                star_flux = self.models[ins].star_flux
+                self.model_spec[ins]['spectrum'] = ( kernel['kernel'] @ ( self.model_spec[ins]['spectrum'] * star_flux ) ) / ( kernel['kernel'] @ star_flux )
+            self.model_spec[ins]['wavelength'] = np.copy(self.data.wavelength[ins])
 
     def _set_invalid(self, reason):
         ## Mark the current model as invalid (the likelihood rejects it); the reason is reported by forward runs.
@@ -2666,6 +2838,8 @@ class model(object):
     def current_atmosphere(self, ins):
         ## Atmospheric structure (see get_atmosphere) of the last model computed for instrument ins.
         m = self.models[ins]
+        if self.data.code == 'bear':
+            return m.atmosphere()
         pressures = np.asarray(m.pressures, dtype=float) * 1e-6       # cgs -> bar
         ones = np.ones(pressures.size)
         mmw = ones * np.ravel(m.mean_molar_masses)
@@ -2730,18 +2904,23 @@ class model(object):
         ## So in that case, we need to check that the sum of the non-filling species' abundances is less than or equal to 1
         ## With composition priors, the abundances sum to 1 by construction, so no check is needed.
         ## Free chemistry only: equilibrium chemistry gives abundances summing to 1 by construction.
+        ## (BeAR: the line species' VMRs, without the filling species.)
+        abundance_key = 'imposed_vmr' if self.data.code == 'bear' else 'imposed_mass_fractions'
         if self.data.chemistry != 'free':
             pass
         elif self.composition is None and len(self.data_dict[ins]['filling_species']) == 0:
             ## That means there no filling species, so the sum of all species' abundances should ideally be 1
-            total_abundance = np.sum([ self.models[ins].model_parameters['imposed_mass_fractions'][key] for key in self.models[ins].model_parameters['imposed_mass_fractions'].keys() ])
+            total_abundance = np.sum([ self.models[ins].model_parameters[abundance_key][key] for key in self.models[ins].model_parameters[abundance_key].keys() ])
             if not np.isclose(total_abundance, 1.0):
                 print(f"Total abundance of all species should ideally be 1, but got {total_abundance}")
                 self._set_invalid(f'without filling species, the abundances of all species must sum to 1, but they sum '
                                   f'to {total_abundance}')
         elif self.composition is None:
             ## There are filling species, so the sum of the non-filling species' abundances should be less than or equal to 1
-            total_abundance = np.sum([ self.models[ins].model_parameters['imposed_mass_fractions'][key] for key in self.models[ins].model_parameters['imposed_mass_fractions'].keys() ])
+            if self.data.code == 'bear':
+                total_abundance = self._bear_line_vmr_total
+            else:
+                total_abundance = np.sum([ self.models[ins].model_parameters[abundance_key][key] for key in self.models[ins].model_parameters[abundance_key].keys() ])
             if total_abundance > 1.0:
                 print(f"Total abundance of non-filling species should be less than or equal to 1, but got {total_abundance}")
                 self._set_invalid(f'the abundances of the non-filling species must sum to <= 1, but they sum to '
@@ -2784,6 +2963,10 @@ class model(object):
             except:
                 self.models[ins].model_parameters['b2'] = 0.5
 
+            ## Pressure (log10 bar) at which T = Tref: optional log10Pset prior, 10 bar by default.
+            self.models[ins].model_parameters['log10Pset'] = parameter_values.get('log10Pset' + self.tp_inames[ins],
+                                                                                  MADHU_SEAGER_LOG10PSET)
+
         elif self.data_dict[ins]['temperature_profile'] == 'powerlaw':
             self.models[ins].model_parameters['T0'] = parameter_values['T0' + self.tp_inames[ins] ]
             self.models[ins].model_parameters['alpha'] = parameter_values['alpha' + self.tp_inames[ins] ]
@@ -2812,7 +2995,11 @@ class model(object):
                     tls_values.append(parameter_values[param])
             self.models[ins].model_parameters['T_points'] = np.array(tls_values)
 
-        if self.data_dict[ins]['petitEmiss']:
+        if self.data.code == 'bear':
+            ## BeAR needs the stellar radius for both transmission and occultation spectra.
+            self.models[ins].model_parameters['star_radius'] = rst_cm
+
+        elif self.data_dict[ins]['petitEmiss']:
             ## We need some more parameters to calculate the emission spectrum
             self.models[ins].model_parameters['star_radius'] = rst_cm
             self.models[ins].model_parameters['system_distance'] = ( 1 * u.pc ).to(u.cm).value
@@ -2823,7 +3010,7 @@ class model(object):
         return rst_cm
 
     def _prt_spectrum(self, ins, **kwargs):
-        ## pRT spectrum of instrument ins; returns None (and sets modelOK to False) if the chemistry cannot be computed.
+        ## pRT (or BeAR) spectrum of instrument ins; returns None (and sets modelOK to False) if the chemistry cannot be computed.
         try:
             with warnings.catch_warnings():
                 if self.composition is not None:
@@ -2834,6 +3021,11 @@ class model(object):
             if self.data.verbose:
                 print(f'Invalid chemistry for instrument {ins}: {error}')
             self._set_invalid(f'invalid chemistry ({error})')
+            return None
+        except bear_model.BeARModelError as error:
+            if self.data.verbose:
+                print(f'Invalid BeAR model for instrument {ins}: {error}')
+            self._set_invalid(f'invalid model ({error})')
             return None
         if self.data.chemistry != 'free':
             self.chemistry_profiles[ins] = self.data.chemistry_adapters[ins].last
@@ -2880,6 +3072,12 @@ class model(object):
 
     def set_composition_abundances(self, ins):
         ## With composition priors, all species (listed + background) have VMRs; clip them at X_min and impose mass fractions for all of them.
+        if self.data.code == 'bear':
+            ## BeAR: VMRs clipped at X_min (and normalised again).
+            X_clip = { sp: max(float(x), self.composition['X_min']) for sp, x in self.composition_vmr.items() }
+            total = sum(X_clip.values())
+            self.models[ins].model_parameters['imposed_vmr'] = { sp: x / total for sp, x in X_clip.items() }
+            return
         _, _, mass_fractions = composition.vmr_to_mass_fractions(self.composition_vmr, self.composition['X_min'])
 
         ## Names of species with line opacities (e.g., CO2.R250 for CO2)
@@ -2898,6 +3096,9 @@ class model(object):
     def set_abundances(self, ins, parameter_values):
         if self.composition is not None:
             self.set_composition_abundances(ins)
+            return
+        if self.data.code == 'bear':
+            self.set_bear_abundances(ins, parameter_values)
             return
 
         ## List of line species for this instrument.
@@ -2977,6 +3178,23 @@ class model(object):
             ## This is not enough; we also need to impose mass fractions for the filling line species.
             for lfs in self.data_dict[ins]['filling_line_species']:
                 self.models[ins].model_parameters['imposed_mass_fractions'][lfs] = mass_fractions[lfs][0]
+
+    def set_bear_abundances(self, ins, parameter_values):
+        ## Free chemistry with BeAR: VMRs of the line species (line-* priors) and of the filling species, which fill the
+        ## rest (1 - sum of the line species' VMRs) with the ratios of their weights (filling_species).
+        vmr = {}
+        total_lines = 0.
+        for ls in self.data_dict[ins]['line_species']:
+            if ls in self.data_dict[ins]['filling_line_species']:
+                continue
+            vmr[ls] = float(self.line_abundance(ins, ls, parameter_values))
+            total_lines += vmr[ls]
+        weights = self.data_dict[ins]['filling_species_weights']
+        total_weights = sum(weights[fs] for fs in self.data_dict[ins]['filling_species'])
+        for fs in self.data_dict[ins]['filling_species']:
+            vmr[fs] = weights[fs] * ( 1. - total_lines ) / total_weights
+        self._bear_line_vmr_total = total_lines
+        self.models[ins].model_parameters['imposed_vmr'] = vmr
 
     def gaussian_log_likelihood(self, residuals, variances):
         taus = 1. / variances
