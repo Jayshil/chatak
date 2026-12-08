@@ -2,21 +2,26 @@
 # One-time setup of BeAR (code='bear') on the cluster: build the ORIGINAL upstream BeAR (NewStrangeWorlds/BeAR) with
 # CUDA, and build chatak's PHOENIX stellar grid in BeAR's format (for occultations and stellar contamination).
 #
-# Run it on a GPU node (the CUDA compiler and the GPU architecture are detected there), with the conda environment used
-# for chatak activated, e.g.:
-#     bsub -q gpua100 -gpu "num=1:mode=exclusive_process" -n 4 -W 1:00 -R "rusage[mem=8GB]" -Is bash
-#     module load cuda/12.4            # (edit: a CUDA module of the cluster)
+# Upstream BeAR needs, at build time: nvcc (a CUDA toolkit module, not only the driver), a C++17 compiler, gfortran
+# (for MultiNest), CMake >= 3.15, and the Python of the environment chatak runs in. Run it with bash (not sh) on a GPU
+# node of the type the jobs will use, e.g.:
+#     bsub -q gpuv100 -gpu "num=1:mode=exclusive_process" -n 4 -W 1:00 -R "rusage[mem=8GB]" -Is bash
+#     module avail cuda gcc            # pick the modules (names differ between clusters)
+#     module load cuda/12.6            # (edit) CUDA 12.x: CUDA 13 dropped V100 (Volta, sm_70) support
+#     module load gcc/13.3.0           # (edit) a GCC module with gfortran, if the system GCC has none
 #     source ~/miniforge3/bin/activate && conda activate /work2/lbuc/japa/env/prtest/
-#     bash setup_bear.sh
+#     bash tests/cluster/setup_bear.sh
 # Options (environment variables):
 #     BEAR_DIR          where BeAR is cloned and built (default: $HOME/BeAR)
 #     BEAR_REF          git branch/tag/commit to build (default: master, i.e. upstream BeAR without modifications)
-#     BEAR_SM           CUDA compute capability without the dot, e.g. 80 (A100) or 70 (V100); default: BeAR's choice
+#     BEAR_SM           CUDA compute capability without the dot: 70 (V100), 80 (A100), 90 (H100). Default: detected
+#                       from the GPU of the node (upstream BeAR would otherwise build for sm_75, which cannot run on a
+#                       V100). A build for 70 also runs on newer GPUs (the PTX is compiled for them at the first run).
 #     BEAR_STELLAR_GRID where the PHOENIX grid is written (default: $HOME/BeAR_stellar_grid)
 #
 # The opacity data (DACE / HELIOS-K format, folders <isotopologue>__<line list> with filelist.dat; CIA in CIA/H2-H2,
 # CIA/H2-He) are not downloaded here: copy them to the cluster (e.g. with download_dace_opacities.py) and set
-# BEAR_OPACITY_PATH in the job scripts.
+# BEAR_OPACITY_PATH (or BEAR_MOLECULE_PATH, BEAR_ATOM_PATH, BEAR_CIA_PATH) in the job scripts.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -24,6 +29,31 @@ BEAR_DIR="${BEAR_DIR:-$HOME/BeAR}"
 BEAR_REF="${BEAR_REF:-master}"
 BEAR_STELLAR_GRID="${BEAR_STELLAR_GRID:-$HOME/BeAR_stellar_grid}"
 
+fail() { echo "ERROR: $*" >&2; exit 1; }
+
+# ---- Build requirements (checked before anything is built) ----
+command -v nvcc >/dev/null 2>&1 || fail "nvcc not found: load a CUDA toolkit module (e.g. 'module avail cuda', then
+       'module load cuda/12.x'). nvidia-smi only shows the driver; the compiler comes with the toolkit."
+command -v gfortran >/dev/null 2>&1 || fail "gfortran not found (upstream BeAR compiles MultiNest): load a GCC module
+       with Fortran (e.g. 'module avail gcc'), or install gfortran into the conda environment
+       ('conda install -c conda-forge gfortran')."
+command -v python >/dev/null 2>&1 || fail "python not found: activate the conda environment used for chatak."
+NVCC_VERSION="$(nvcc --version | sed -n 's/.*release \([0-9]*\.[0-9]*\).*/\1/p')"
+NVCC_MAJOR="${NVCC_VERSION%%.*}"
+
+if [ -z "${BEAR_SM:-}" ]; then
+    command -v nvidia-smi >/dev/null 2>&1 || fail "nvidia-smi not found: run this on a GPU node, or set BEAR_SM (e.g. 70 for V100)."
+    BEAR_SM="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -n 1 | tr -d ' .')"
+    [ -n "$BEAR_SM" ] || fail "Could not detect the GPU's compute capability: set BEAR_SM (70 for V100, 80 for A100)."
+fi
+if [ "$NVCC_MAJOR" -ge 13 ] && [ "$BEAR_SM" -lt 75 ]; then
+    fail "nvcc $NVCC_VERSION cannot compile for sm_$BEAR_SM (CUDA 13 dropped Volta/V100 and older GPUs): load a CUDA 12.x
+       module instead."
+fi
+echo "nvcc $NVCC_VERSION ($(command -v nvcc)); gfortran $(gfortran -dumpversion); GPU architecture sm_$BEAR_SM;"\
+     "python $(command -v python)"
+
+# ---- Clone and build upstream BeAR ----
 if [ ! -d "$BEAR_DIR" ]; then
     git clone https://github.com/NewStrangeWorlds/BeAR.git "$BEAR_DIR"
 fi
@@ -32,10 +62,14 @@ git fetch origin
 git checkout "$BEAR_REF"
 git pull --ff-only origin "$BEAR_REF" || true
 
+# A failed configuration leaves its results (e.g. compilers not found) in the CMake cache: start from a clean folder.
+rm -rf build
 mkdir -p build && cd build
-SM_FLAG=""
-if [ -n "${BEAR_SM:-}" ]; then SM_FLAG="-DSM=$BEAR_SM"; fi
-cmake .. -DCMAKE_BUILD_TYPE=Release -DPython3_EXECUTABLE="$(which python)" $SM_FLAG
+cmake .. -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_CUDA_COMPILER="$(command -v nvcc)" \
+    -DCMAKE_Fortran_COMPILER="$(command -v gfortran)" \
+    -DSM="$BEAR_SM" \
+    -DPython3_EXECUTABLE="$(command -v python)"
 make -j "${LSB_DJOB_NUMPROC:-4}"
 ls "$BEAR_DIR"/python/lib/bear*.so
 
@@ -49,4 +83,5 @@ import sys; sys.path.insert(0, '$SCRIPT_DIR/../..')
 from chatak import bear_utils as bu
 bu.build_phoenix_grid('$BEAR_STELLAR_GRID', teff_range=(2300., 7000.), keep_raw=False)
 "
-echo "Done. In the job scripts, set BEAR_PATH=$BEAR_DIR and BEAR_STELLAR_GRID=$BEAR_STELLAR_GRID (and BEAR_OPACITY_PATH)."
+echo "Done. In the job scripts, load the same modules, and set BEAR_PATH=$BEAR_DIR and BEAR_STELLAR_GRID=$BEAR_STELLAR_GRID"
+echo "(and BEAR_OPACITY_PATH). The GPU code is built for sm_$BEAR_SM."
