@@ -133,6 +133,13 @@ def transform_modifiedjeffreys(x, hyperparameters):
 def TP_isothermal(pressures, T_iso, **kwargs):
     return np.ones_like(pressures) * T_iso
 
+def TP_isothermal_surface(pressures, T_atm, T_surf, **kwargs):
+    # Isothermal atmosphere (T_atm) above a surface (T_surf) at the bottom of the pressure grid. pRT uses the
+    # temperature of the highest-pressure layer for the surface (bottom boundary) emission, so only that layer is at T_surf.
+    temperatures = np.ones_like(pressures) * T_atm
+    temperatures[np.argmax(pressures)] = T_surf
+    return temperatures
+
 def TP_guillot(pressures, T_int, T_eq, kappa_IR, surf_grav, g, **kwargs):
     return temperature_profile_function_guillot_global(pressures=pressures, infrared_mean_opacity=kappa_IR, gamma=g, gravities=surf_grav, \
                                                        intrinsic_temperature=T_int, equilibrium_temperature=T_eq)

@@ -1152,6 +1152,16 @@ class load(object):
                         else:
                             raise NotImplementedError(f"Isothermal temperature profile is currently only implemented for petitRADTRANS. Unsupported code: {self.code}")
 
+                if pri[0:4].lower() == 'tatm' or pri[0:5].lower() == 'tsurf':
+                    if ( self.instruments[i] in pri.split('_') ) or ( len(pri.split('_')) == 1 ):
+                        if self.code == 'petit':
+                            self.data_dict[ self.instruments[i] ]['temperature_profile'] = 'isosurf'
+                            self.data_dict[ self.instruments[i] ]['temperature_profile_func'] = TP_isothermal_surface
+                            if self.verbose and pri[0:4].lower() == 'tatm':
+                                print(f"Setting petitRADTRANS isothermal temperature profile with a surface for instrument {self.instruments[i]}.")
+                        else:
+                            raise NotImplementedError(f"Isothermal temperature profile with a surface is currently only implemented for petitRADTRANS. Unsupported code: {self.code}")
+
                 if pri[0:4].lower() == 'tint':
                     if ( self.instruments[i] in pri.split('_') ) or ( len(pri.split('_')) == 1 ):
                         if self.code == 'petit':
@@ -1281,6 +1291,15 @@ class load(object):
                     if ( self.instruments[i] in species.split('_') ) or ( len(species.split('_')) == 1 ):
                         self.data_dict[ self.instruments[i] ]['line_species'].append(species + resolution)
                         self.data_dict[ self.instruments[i] ]['filling_line_species'].append(species + resolution)
+
+        # The isothermal profile with a surface needs both Tatm and Tsurf priors.
+        for ins in self.instruments:
+            if self.data_dict[ins]['temperature_profile'] == 'isosurf':
+                for name in ('Tatm', 'Tsurf'):
+                    if not any( pri.split('_')[0] == name and ( ins in pri.split('_') or len(pri.split('_')) == 1 )
+                                for pri in self.priors.keys() ):
+                        raise ValueError(f'The isothermal temperature profile with a surface needs both Tatm and Tsurf '
+                                         f'priors, but no {name} prior applies to instrument {ins}.')
 
         # Warn (without breaking execution) if setups differ across instruments.
         if len(self.instruments) > 1:
@@ -1903,6 +1922,7 @@ class model(object):
         iname_prefixes = [('line', self.line_inames), ('cloud', self.cloud_inames), ('isotemp', self.tp_inames),
                           ('tint', self.tp_inames), ('log10p1', self.tp_inames), ('alpha', self.tp_inames),
                           ('tgrad', self.tp_inames), ('tcs', self.tp_inames), ('tls', self.tp_inames),
+                          ('tatm', self.tp_inames), ('tsurf', self.tp_inames),
                           ('hazefac', self.haze_inames), ('ctp', self.ctp_inames)]
 
         ## Abundance profiles of the last model of each instrument (equilibrium chemistry only).
@@ -2573,6 +2593,10 @@ class model(object):
         ## ------ Setting the temperature profile parameters
         if self.data_dict[ins]['temperature_profile'] == 'isothermal':
             self.models[ins].model_parameters['T_iso'] = parameter_values['isotemp' + self.tp_inames[ins] ]
+
+        elif self.data_dict[ins]['temperature_profile'] == 'isosurf':
+            self.models[ins].model_parameters['T_atm'] = parameter_values['Tatm' + self.tp_inames[ins] ]
+            self.models[ins].model_parameters['T_surf'] = parameter_values['Tsurf' + self.tp_inames[ins] ]
 
         elif self.data_dict[ins]['temperature_profile'] == 'guillot':
             self.models[ins].model_parameters['T_int'] = parameter_values['Tint' + self.tp_inames[ins] ]

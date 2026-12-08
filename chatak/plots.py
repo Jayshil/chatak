@@ -319,7 +319,7 @@ def _savefig(fig, pout, name, fmt):
 # --------------------------------------------------------------------------------------------------------------------
 
 _PLAIN_LABELS = {
-    'isotemp': r'$T_{\rm iso}$ [K]', 'Tint': r'$T_{\rm int}$ [K]', 'Teq': r'$T_{\rm eq}$ [K]',
+    'isotemp': r'$T_{\rm iso}$ [K]', 'Tatm': r'$T_{\rm atm}$ [K]', 'Tsurf': r'$T_{\rm surf}$ [K]', 'Tint': r'$T_{\rm int}$ [K]', 'Teq': r'$T_{\rm eq}$ [K]',
     'kappaIR': r'$\kappa_{\rm IR}$', 'gamma': r'$\gamma$', 'T0': r'$T_0$ [K]', 'alpha': r'$\alpha$',
     'a1': r'$a_1$', 'a2': r'$a_2$', 'b1': r'$b_1$', 'b2': r'$b_2$', 'log10P1': r'$\log_{10} P_1$',
     'log10P2': r'$\log_{10} P_2$', 'log10P3': r'$\log_{10} P_3$', 'Tref': r'$T_{\rm ref}$ [K]',
