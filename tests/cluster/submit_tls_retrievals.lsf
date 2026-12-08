@@ -1,0 +1,51 @@
+#!/bin/bash
+# Stellar contamination (transit light source effect) injection-recovery retrievals (tests/Retrieval_tls_injection.py)
+# as an LSF job array.
+#
+# Submit from the repository's tests/ folder (edit the queue and environment lines first). Note the "<":
+#     mkdir -p logs && bsub < cluster/submit_tls_retrievals.lsf
+# Run only some configurations of the array, e.g. the first one, or the 3rd and 5th:
+#     bsub -J "chatak-tls[1]" < cluster/submit_tls_retrievals.lsf
+#     bsub -J "chatak-tls[3,5]" < cluster/submit_tls_retrievals.lsf
+# Resuming is automatic: a configuration with a checkpoint (written every 10 minutes) continues from it, and a finished
+# one (posteriors.pkl present) only reloads its results. To start a configuration from scratch, set RESTART=1 (as an
+# export inside this script) or delete its Analysis/TLSInjection_<name>/retrieval/ folder.
+#
+#BSUB -J "chatak-tls[1-5]"
+#BSUB -n 32
+#BSUB -R "span[hosts=1]"
+#BSUB -R "rusage[mem=2GB]"
+#BSUB -W 16:00
+#BSUB -o chatak-tls_%J_%I.out
+#BSUB -e chatak-tls_%J_%I.err
+#BSUB -q hpc
+#
+# -n 32 with span[hosts=1]: 32 cores on a single node (the sampler uses multiprocessing, not MPI).
+
+set -eo pipefail
+
+# ---- Environment (edit) ----
+source ~/miniforge3/bin/activate
+conda activate /work2/lbuc/japa/env/prtest/
+
+# One sampler process per core: keep numpy single-threaded inside each process.
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+
+# ---- Configurations (LSB_JOBINDEX = 1, 2, ...) ----
+CONFIGS=(
+    "--truth spots --model spots"
+    "--truth spots --model spots --free-tphot"
+    "--truth spots+faculae --model spots+faculae"
+    "--truth none --model spots"
+    "--truth spots --model none"
+)
+INDEX="${LSB_JOBINDEX:-1}"
+CONFIG="${CONFIGS[$((INDEX - 1))]}"
+EXTRA=""
+if [ "${RESTART:-0}" = "1" ]; then EXTRA="--restart"; fi
+NCORES="${LSB_DJOB_NUMPROC:-1}"
+
+echo "Host: $(hostname); configuration $INDEX: $CONFIG; cores: $NCORES"
+CMD="python -u /work2/lbuc/japa/Codes/chatak/tests/Retrieval_tls_injection.py $CONFIG --nthreads $NCORES $EXTRA"
+echo "Running: $CMD"
+$CMD

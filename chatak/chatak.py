@@ -40,6 +40,7 @@ import multiprocessing
 from .utils import *
 from . import composition
 from . import chemistry as chem
+from . import stellar_contamination as tlse
 
 log2pi = np.log(2. * np.pi)  # ln(2*pi)
 
@@ -188,6 +189,15 @@ class load(object):
         # chemistry_settings: FastChem settings (see chemistry.FASTCHEM_DEFAULTS), e.g., {'mode': 'direct' or 'grid',
         #                     'input_path': FastChem's input/ folder, 'elements': ['H', 'He', 'C', 'N', 'O'] for a
         #                     reduced network, 'condensation': None, 'equilibrium' or 'rainout'}.
+        # Stellar contamination (transit light source effect; Rackham et al. 2018) of transmission spectra by unocculted
+        # spots and/or faculae is included with the priors fspot (spot covering fraction) and Tspot (spot temperature,
+        # K), and/or ffac and Tfac (faculae); the optional Tphot prior is the photosphere temperature (K), which is
+        # star_effective_temperature otherwise. The transit depth is multiplied by
+        #     epsilon = 1 / [ 1 - fspot (1 - F_spot/F_phot) - ffac (1 - F_fac/F_phot) ],
+        # with PHOENIX spectra (pRT's rackham_stellar_spot_correction) averaged over the model (or data) bins. These
+        # priors can have instrument suffixes (e.g., fspot_NIRSpec, for visits with different spot coverage); priors
+        # without a suffix apply to all transmission instruments (and not to occultation instruments). Only with
+        # code='petit'. The temperatures must be in the range of pRT's PHOENIX table (2002 to 34080 K).
         # Normal runs save wavelength-space inputs and per-instrument modes.
         # Forward runs only need priors and output location.
         # Model settings (pressure grid, filling/CIA/Rayleigh species, etc.) are saved in setup.txt for every run;
@@ -1073,6 +1083,12 @@ class load(object):
             self.data_dict[ self.instruments[i] ]['gray_cloud'] = False
             self.data_dict[ self.instruments[i] ]['haze'] = False
 
+            ### Stellar contamination (transit light source effect) by unocculted spots and/or faculae
+            ### (set by _init_stellar_contamination from the fspot/Tspot/ffac/Tfac/Tphot priors).
+            self.data_dict[ self.instruments[i] ]['stellar_contamination'] = False
+            self.data_dict[ self.instruments[i] ]['spots'] = False
+            self.data_dict[ self.instruments[i] ]['faculae'] = False
+
             ### Array to save the rayleigh scattering species which will be used in the modelling.
             ### No longer needed: rayleigh scattering species will be provided directly in chatak.load, and we don't need to set priors for them.
             ### So, I am commenting out the rayleigh_species section.
@@ -1318,6 +1334,8 @@ class load(object):
                         raise ValueError(f'The isothermal temperature profile with a surface needs both Tatm and Tsurf '
                                          f'priors, but no {name} prior applies to instrument {ins}.')
 
+        self._init_stellar_contamination()
+
         # Warn (without breaking execution) if setups differ across instruments.
         if len(self.instruments) > 1:
             fit_values = [self.data_dict[ins]['temperature_profile'] for ins in self.instruments]
@@ -1335,6 +1353,74 @@ class load(object):
             filling_sets = [tuple(sorted(set(self.data_dict[ins]['filling_species']))) for ins in self.instruments]
             if len(set(filling_sets)) > 1:
                 print('Warning: Filling species are different across instruments.')
+
+    def _init_stellar_contamination(self):
+        ## Stellar contamination (transit light source effect) from the fspot/Tspot (spots), ffac/Tfac (faculae), and
+        ## Tphot (photosphere) priors: set the flags of each instrument and validate the priors.
+        tls_priors = [pri for pri in self.priors.keys() if pri.split('_')[0] in tlse.STELLAR_CONTAMINATION_PRIORS]
+        if len(tls_priors) == 0:
+            return
+
+        uses_star_temperature = False       # True if an instrument has no Tphot prior (uses star_effective_temperature)
+        for ins in self.instruments:
+            ## Priors (by name) that apply to this instrument: global priors or priors with ins in their suffix.
+            applies = { name: [pri for pri in tls_priors if pri.split('_')[0] == name and
+                               ( ins in pri.split('_') or len(pri.split('_')) == 1 )]
+                        for name in tlse.STELLAR_CONTAMINATION_PRIORS }
+            if not any(applies.values()):
+                continue
+            if self.mode[ins] in OCCULTATION_MODES:
+                ## Global priors only apply to the transmission instruments.
+                specific = [pri for names in applies.values() for pri in names if len(pri.split('_')) > 1]
+                if len(specific) > 0:
+                    raise ValueError(f'Stellar contamination priors ({", ".join(specific)}) only apply to transmission '
+                                     f'spectra, but instrument {ins} is in {self.mode[ins]} mode.')
+                continue
+            if self.code != 'petit':
+                raise NotImplementedError(f"Stellar contamination is currently only implemented for petitRADTRANS. "
+                                          f"Unsupported code: {self.code}")
+
+            heterogeneities = {}
+            for label, (fraction, temperature) in (('spots', tlse.SPOT_PRIORS), ('faculae', tlse.FACULAE_PRIORS)):
+                heterogeneities[label] = bool(applies[fraction]) or bool(applies[temperature])
+                if heterogeneities[label] and not ( applies[fraction] and applies[temperature] ):
+                    missing = fraction if not applies[fraction] else temperature
+                    raise ValueError(f'Stellar contamination by {label} needs both {fraction} and {temperature} priors, '
+                                     f'but no {missing} prior applies to instrument {ins}.')
+            if not any(heterogeneities.values()):
+                raise ValueError(f'The Tphot prior of instrument {ins} is only used with spots (fspot and Tspot priors) '
+                                 f'or faculae (ffac and Tfac priors).')
+            if not applies['Tphot'] and self.star_effective_temperature is None:
+                raise ValueError(f'Stellar contamination of instrument {ins} needs the photosphere temperature: provide '
+                                 f'star_effective_temperature or a Tphot prior.')
+
+            self.data_dict[ins]['stellar_contamination'] = True
+            self.data_dict[ins]['spots'] = heterogeneities['spots']
+            self.data_dict[ins]['faculae'] = heterogeneities['faculae']
+            uses_star_temperature = uses_star_temperature or not applies['Tphot']
+            if self.verbose:
+                print(f"Adding stellar contamination by {' and '.join(k for k, v in heterogeneities.items() if v)} "
+                      f"for instrument {ins}.")
+
+        if not any(self.data_dict[ins]['stellar_contamination'] for ins in self.instruments):
+            raise ValueError(f'Stellar contamination priors ({", ".join(tls_priors)}) are given, but there are no '
+                             'transmission instruments.')
+
+        ## Covering fractions must stay in [0, 1]; the temperatures must be in the range of the PHOENIX table (pRT clamps
+        ## them otherwise). Priors without bounds (e.g., normal) are checked for each model instead.
+        t_min, t_max = tlse.phoenix_temperature_range()
+        for pri in tls_priors:
+            name = pri.split('_')[0]
+            lo, hi = self._prior_support(self.priors[pri])
+            if name in tlse.FRACTION_PRIORS and ( lo < 0 or hi > 1 ):
+                raise ValueError(f'The {pri} prior allows [{lo}, {hi}], but covering fractions must be between 0 and 1 '
+                                 '(use a bounded prior, e.g., uniform or truncatednormal).')
+            if name in tlse.TEMPERATURE_PRIORS and np.isfinite(lo) and np.isfinite(hi) and ( lo <= t_min or hi > t_max ):
+                raise ValueError(f'The {pri} prior allows [{lo}, {hi}] K, outside the temperature range of pRT\'s PHOENIX '
+                                 f'table ({t_min:.0f}, {t_max:.0f}] K.')
+        if uses_star_temperature and not ( t_min < self.star_effective_temperature <= t_max ):
+            raise ValueError(f'star_effective_temperature = {self.star_effective_temperature} K is outside the '
+                             f'temperature range of pRT\'s PHOENIX table ({t_min:.0f}, {t_max:.0f}] K.')
 
     def _chemistry_species_names(self, ins):
         ## Species needed by the pRT model of instrument ins with equilibrium chemistry, as {formula: [pRT names]}:
@@ -1472,6 +1558,14 @@ class load(object):
                     elements = self.chemistry_backend.element_abundances(params['logZ'], params['CtoO'], params['ratios'])
                 chem.write_chemistry_profiles(os.path.join(self.pout, 'forward_abundances.txt'), profiles,
                                               elements=elements)
+
+            ## With stellar contamination, also save the contamination factor epsilon (D_obs / D).
+            contamination = mod.model_spec['FORWARD'].get('stellar_contamination', None)
+            if contamination is not None:
+                with open(os.path.join(self.pout, 'forward_stellar_contamination.txt'), 'w') as f:
+                    f.write('# wavelength_micron epsilon (observed transit depth / transit depth of the planet)\n')
+                    for w, e in zip(contamination['wavelength'], contamination['epsilon']):
+                        f.write(f'{w:.16e} {e:.16e}\n')
 
         return forward_wavelength, forward_spectrum
 
@@ -1935,6 +2029,12 @@ class model(object):
         self.haze_inames = {}
         self.lm_inames = {}
         self.chem_inames = { name: {} for name in list(chem.EQUILIBRIUM_PRIORS) + list(getattr(self.data, 'element_ratios', [])) }
+        self.tls_inames = { name: {} for name in tlse.STELLAR_CONTAMINATION_PRIORS }
+
+        ## Stellar contamination (transit light source effect) factors, computed from PHOENIX spectra.
+        self.stellar_contamination = None
+        if any(self.data_dict[ins].get('stellar_contamination', False) for ins in self.instruments):
+            self.stellar_contamination = tlse.StellarContamination()
         ## Prior-name prefixes (lower case) and the dictionary saving their instrument suffixes.
         iname_prefixes = [('line', self.line_inames), ('cloud', self.cloud_inames), ('isotemp', self.tp_inames),
                           ('tint', self.tp_inames), ('log10p1', self.tp_inames), ('alpha', self.tp_inames),
@@ -1987,6 +2087,13 @@ class model(object):
                     suffix = self._instrument_suffix(pri, ins)
                     if suffix is not None:
                         self.chem_inames[pri.split('_')[0]][ins] = suffix
+
+                ## Stellar contamination parameters (fspot, Tspot, ffac, Tfac, Tphot), with exact names; only for the
+                ## transmission instruments (global priors do not apply to occultation instruments).
+                if pri.split('_')[0] in self.tls_inames and self.data_dict[ins].get('stellar_contamination', False):
+                    suffix = self._instrument_suffix(pri, ins)
+                    if suffix is not None:
+                        self.tls_inames[pri.split('_')[0]][ins] = suffix
 
                 if pri[0:5].lower() == 'theta':
                     vec = pri.split('_')
@@ -2384,6 +2491,11 @@ class model(object):
                     # ------ Calculating the spectrum
                     if self.data_dict[ins]['petitTrans']:
 
+                        ## Stellar contamination parameters (checked before the radiative transfer).
+                        tls_parameters = None
+                        if self.modelOK and self.data_dict[ins]['stellar_contamination']:
+                            tls_parameters = self._stellar_contamination_parameters(ins, parameter_values)
+
                         if self.modelOK:
                             forward = self._prt_spectrum(ins, mode='transmission', rebin=prt_rebin, convolve=prt_convolve)
                         if self.modelOK:
@@ -2391,6 +2503,14 @@ class model(object):
                             self.model_spec[ins]['wavelength'] = np.ravel( ( forward_wav_model[0] * u.cm ).to(u.micron).value )
                             ## pRT returns (1, 1, N) when rebinning and (1, N) otherwise; flatten to (N,).
                             self.model_spec[ins]['spectrum'] = ( ( np.ravel(forward_spec_model[0]) / rst_cm )**2 ) * 1e6
+
+                            if tls_parameters is not None:
+                                ## Transit light source effect: D_obs = epsilon * D, on the grid of the pRT spectrum
+                                ## (the data bins if pRT rebins, otherwise the native grid, before band integration).
+                                epsilon = self.stellar_contamination.factor(self.model_spec[ins]['wavelength'], **tls_parameters)
+                                self.model_spec[ins]['stellar_contamination'] = {
+                                    'wavelength': np.copy(self.model_spec[ins]['wavelength']), 'epsilon': epsilon }
+                                self.model_spec[ins]['spectrum'] = self.model_spec[ins]['spectrum'] * epsilon
 
                             if band_integrate:
                                 ## Transit depth averaged over each bin, weighted by the response function (and the stellar spectrum if requested)
@@ -2494,6 +2614,26 @@ class model(object):
             return False
         self.composition_vmr = { sp: float(x) for sp, x in X.items() }
         return True
+
+    def _stellar_contamination_parameters(self, ins, parameter_values):
+        ## Stellar contamination parameters of instrument ins (arguments of StellarContamination.factor). Returns None
+        ## (and sets modelOK to False) if they are invalid (e.g., temperatures outside the PHOENIX table).
+        def value(name):
+            suffix = self.tls_inames[name].get(ins, None)
+            return None if suffix is None else float(parameter_values[name + suffix])
+
+        T_phot = value('Tphot')
+        parameters = {'T_phot': float(self.data.star_effective_temperature) if T_phot is None else T_phot}
+        if self.data_dict[ins]['spots']:
+            parameters['f_spot'], parameters['T_spot'] = value('fspot'), value('Tspot')
+        if self.data_dict[ins]['faculae']:
+            parameters['f_fac'], parameters['T_fac'] = value('ffac'), value('Tfac')
+
+        reason = self.stellar_contamination.check(**parameters)
+        if reason is not None:
+            self._set_invalid(f'invalid stellar contamination parameters for instrument {ins} ({reason})')
+            return None
+        return parameters
 
     def get_atmosphere(self, parameter_values, instrument=None):
         ## Atmospheric structure of the model for the given parameter values, computed without radiative transfer (only the
