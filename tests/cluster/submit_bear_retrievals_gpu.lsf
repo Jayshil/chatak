@@ -2,7 +2,7 @@
 # Injection-recovery retrievals with code='bear' on a GPU (tests/Retrieval_bear_injection.py --gpu): one sampler
 # process, BeAR's forward model on the GPU (upstream BeAR built with CUDA, see setup_bear.sh).
 #
-# Submit from the repository's tests/ folder (edit the queue, CUDA module, and environment lines first):
+# Submit from the repository's tests/ folder (edit the queue here, and the environment in cluster/bear_env.sh):
 #     bsub < cluster/submit_bear_retrievals_gpu.lsf
 #     bsub -J "chatak-bear-gpu[1]" < cluster/submit_bear_retrievals_gpu.lsf
 #
@@ -18,20 +18,8 @@
 
 set -eo pipefail
 
-# ---- Environment (edit) ----
-# The same modules as for setup_bear.sh (CUDA 12.x for V100; BeAR was built for the GPU of the setup node,
-# a build for V100 (sm_70) also runs on gpua100):
-module load cuda/12.9.1
-module load gcc/13.4.0-binutils-2.44
-source ~/miniforge3/bin/activate
-conda activate /work2/lbuc/japa/env/prtest/
-export BEAR_PATH=$HOME/BeAR                              # BeAR (python/lib/bear*.so), see setup_bear.sh
-export BEAR_MOLECULE_PATH=/work3/lukfe/Molecules         # molecular opacities (<isotopologue>_<line list> folders)
-export BEAR_CIA_PATH=/work3/lukfe/CIA                    # CIA opacities (folders H2-H2, H2-He)
-export BEAR_OPACITY_FOLDERS="CH4=12C-1H4_HITEMP2020"     # choice where several folders hold the same species
-export BEAR_STELLAR_GRID=$HOME/BeAR_stellar_grid
-export FASTCHEM_INPUT_PATH=$HOME/FastChem/input
-export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+# Environment (modules, conda, BeAR/opacity/stellar grid/FastChem locations): edit cluster/bear_env.sh
+source /work2/lbuc/japa/Codes/chatak/tests/cluster/bear_env.sh
 
 CONFIGS=(
     "--case free --gpu"

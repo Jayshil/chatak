@@ -1,7 +1,8 @@
 """Quick test of the BeAR installation for chatak (code='bear'); about a minute on a GPU node.
 
-Run it interactively on a GPU node (with the modules and the conda environment of setup_bear.sh), or submit
-submit_bear_install_test.lsf:
+Run it interactively on a GPU node after loading the environment (modules, conda, and the BeAR/opacity locations), or
+submit submit_bear_install_test.lsf:
+    source tests/cluster/bear_env.sh
     python tests/cluster/bear_install.py            # GPU and CPU
     python tests/cluster/bear_install.py --no-gpu   # CPU only
 
@@ -72,15 +73,16 @@ def main():
         bear = bu.import_bear()
     except Exception as error:
         fail(f'{type(error).__name__}: {error}',
-             'export BEAR_PATH=<BeAR folder> (with python/lib/bear*.so); run in the conda environment BeAR was built '
-             'with, after loading the same CUDA/GCC modules (module load cuda/12.9.1 gcc/13.4.0-binutils-2.44).')
+             'source tests/cluster/bear_env.sh first (modules, conda environment, BEAR_PATH); BeAR must have been '
+             'built (setup_bear.sh) with the same modules and conda environment.')
     print(f'    OK: {bear.__file__}')
 
     step(2, 'Finding the opacity data')
     from Check_bear import opacity_settings
     opacities, has_cia = opacity_settings()
     if not opacities:
-        fail('no opacity location', 'set BEAR_MOLECULE_PATH and BEAR_CIA_PATH (or BEAR_OPACITY_PATH).')
+        fail('no opacity location', 'source tests/cluster/bear_env.sh first (it sets BEAR_MOLECULE_PATH, '
+             'BEAR_CIA_PATH, and the other locations), or export them yourself.')
     try:
         settings = bm.normalize_settings(dict(opacities, use_gpu=False, stellar_grid=os.environ.get('BEAR_STELLAR_GRID')))
     except Exception as error:
