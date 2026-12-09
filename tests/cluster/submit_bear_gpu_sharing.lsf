@@ -1,0 +1,25 @@
+#!/bin/bash
+# Can several processes share one GPU with BeAR (tests/cluster/bear_gpu_sharing.py)? Short job, no retrieval.
+# Submit it three times from the repository's tests/ folder, once per GPU mode (a -gpu option given to bsub replaces
+# the one below):
+#     bsub < cluster/submit_bear_gpu_sharing.lsf                                                       # exclusive_process
+#     bsub -gpu "num=1:mode=exclusive_process:mps=yes" < cluster/submit_bear_gpu_sharing.lsf           # with MPS
+#     bsub -gpu "num=1:mode=shared" < cluster/submit_bear_gpu_sharing.lsf                              # shared
+# The output starts with the GPU's compute mode and whether MPS is running, so the three outputs can be told apart.
+#
+#BSUB -J chatak-bear-gpu-sharing
+#BSUB -q gpudtuspace
+#BSUB -gpu "num=1:mode=exclusive_process"
+#BSUB -n 8
+#BSUB -R "span[hosts=1]"
+#BSUB -R "rusage[mem=4GB]"
+#BSUB -W 0:45
+#BSUB -o chatak-bear-gpu-sharing_%J.out
+#BSUB -e chatak-bear-gpu-sharing_%J.err
+
+set -eo pipefail
+
+# Environment (modules, conda, BeAR/opacity locations): edit cluster/bear_env.sh
+source /work2/lbuc/japa/Codes/chatak/tests/cluster/bear_env.sh
+
+python -u /work2/lbuc/japa/Codes/chatak/tests/cluster/bear_gpu_sharing.py --nprocs 1 2 4 8
