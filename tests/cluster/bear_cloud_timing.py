@@ -11,6 +11,9 @@ last argument so that BeAR rejects the call after converting the others.
 Run on a GPU node:
     source tests/cluster/bear_env.sh
     python tests/cluster/bear_cloud_timing.py
+High resolution, clear sky only (a cloud array at R ~ 1e6 would need ~ 1 GB per call), e.g.:
+    python tests/cluster/bear_cloud_timing.py --resolutions 100000 300000 1000000 --clear-only --repeat 10
+--wmin/--wmax set the wavelength range in micron (default 1-5).
 """
 import argparse
 import os
@@ -31,6 +34,9 @@ def main():
     parser.add_argument('--no-gpu', action='store_true')
     parser.add_argument('--repeat', type=int, default=50)
     parser.add_argument('--resolutions', type=int, nargs='+', default=[2000, 20000])
+    parser.add_argument('--clear-only', action='store_true', help='time only the clear spectrum')
+    parser.add_argument('--wmin', type=float, default=1.)
+    parser.add_argument('--wmax', type=float, default=5.)
     args = parser.parse_args()
 
     from chatak import bear_utils as bu, bear_model as bm
@@ -64,14 +70,17 @@ def main():
         config.spectral_disecretisation = 2
         config.spectral_resolution = resolution
         config.nb_omp_processes = 1
-        grid = bear.SpectralGrid(config, 1., 5.)
+        grid = bear.SpectralGrid(config, args.wmin, args.wmax)
         nw = len(grid.wavelength_list)
         model = bear.TransmissionModel(config, grid, NLEV, symbols, folders)
-        one_layer = np.zeros((NLEV - 1, nw))
-        one_layer[30, :] = 100.
-        below = np.zeros((NLEV - 1, nw))
-        below[:40, :] = 100.                     # layers 0-39 (bottom up): below a cloud top at ~1e-1 bar
-        for label, clouds in (('clear', []), ('deck (1 layer)', one_layer), ('deck (chatak)', below)):
+        cases = [('clear', [])]
+        if not args.clear_only:
+            one_layer = np.zeros((NLEV - 1, nw))
+            one_layer[30, :] = 100.
+            below = np.zeros((NLEV - 1, nw))
+            below[:40, :] = 100.                 # layers 0-39 (bottom up): below a cloud top at ~1e-1 bar
+            cases += [('deck (1 layer)', one_layer), ('deck (chatak)', below)]
+        for label, clouds in cases:
             call = lambda last: model.calcSpectrum(1000., 7e9, 0.1, p, T, species, mix, clouds, last, 0.01)
             call(True)
             call(True)
