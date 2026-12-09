@@ -5,6 +5,18 @@ radiative transfer to BeAR's standalone models (bear.TransmissionModel and bear.
 module). It only uses BeAR's upstream Python API, so the same code runs with a CPU or a CUDA (use_gpu) build of BeAR,
 and it does not need petitRADTRANS.
 
+Backends of transmission spectra (bear_settings['backend']):
+    - 'python': BeAR's Python module (bear.TransmissionModel.calcSpectrum). Clouds and haze are passed as an array of
+      layer optical depths, which pybind11 converts element by element and BeAR copies several times on the CPU: about
+      18 ms per spectrum on a GPU node at 3000 wavelengths, against 0.4 ms for the clear spectrum.
+    - 'extension': chatak's compiled extension (chatak._bear_ext, sources in bear_ext/, built with bear_ext/build.sh
+      against an unmodified BeAR). It runs BeAR's own transmission model (a subclass of BeAR's TransmissionModel), but
+      takes numpy arrays and sets the cloud optical depths in place, on the GPU with a CUDA build, from the gray cloud
+      deck (one value per layer) and the haze (haze factor x number densities x layer thickness, per Rayleigh species).
+      The spectra are the same as with 'python'.
+    - 'auto' (default): 'extension' if it is built (and has CUDA when use_gpu), otherwise 'python'.
+Occultation spectra always use 'python'.
+
 Occultation spectra use bear.EmissionModel (short-characteristics radiative transfer, as bear.OccultationModel), and
 chatak divides the planet flux by the stellar flux: depth = F_planet / F_star * (Rp/Rs)^2 * 1e6 ppm, which is what
 bear.OccultationModel computes. bear.OccultationModel itself is not used: on the GPU, its calcSpectrum fails ("cannot
@@ -54,7 +66,11 @@ BEAR_DEFAULTS = {
     'stellar_grid': None,           # stellar spectrum grid in BeAR's format (bear_utils.build_phoenix_grid)
     'star_logg': None,              # log g [cgs] of the stellar spectra (default: the grid's only/first value)
     'star_metallicity': None,       # [M/H] of the stellar spectra (default: the grid's only/first value)
+    'backend': 'auto',              # transmission spectra: 'auto', 'extension' (chatak._bear_ext), or 'python' (BeAR's
+                                    # Python module); see the module docstring
 }
+
+BACKENDS = ('auto', 'extension', 'python')
 
 
 class BeARModelError(Exception):
@@ -104,7 +120,39 @@ def normalize_settings(settings):
             normalized['cia_path'] = os.path.join(base, 'CIA')
     normalized['use_gpu'] = bool(normalized['use_gpu'])
     normalized['nb_omp_processes'] = int(normalized['nb_omp_processes'])
+    if normalized['backend'] not in BACKENDS:
+        raise ValueError(f"bear_settings['backend'] must be one of {BACKENDS}, not {normalized['backend']!r}.")
     return normalized
+
+
+_EXT_COMMIT_WARNED = False
+
+
+def select_backend(settings, mode):
+    """Backend of a BeAR model ('extension' or 'python') for bear_settings and the mode ('transmission' or
+    'occultation'); see the module docstring."""
+    global _EXT_COMMIT_WARNED
+    requested = settings.get('backend', 'auto')
+    if requested == 'python':
+        return 'python'
+    if mode != 'transmission':
+        if requested == 'extension':
+            raise ValueError("bear_settings['backend'] = 'extension' is only available for transmission spectra; use "
+                             "'auto' (occultations then use BeAR's Python module).")
+        return 'python'
+    ext, reason = bu.import_bear_ext()
+    if ext is None or ( settings['use_gpu'] and not ext.cuda ):
+        if ext is not None:
+            reason = "chatak's BeAR extension was built without CUDA (against a CPU-only BeAR), but use_gpu is True"
+        if requested == 'extension':
+            raise ImportError(f"bear_settings['backend'] = 'extension': {reason}.")
+        return 'python'
+    commit = bu.bear_checkout_commit(settings.get('bear_path', None))
+    if not _EXT_COMMIT_WARNED and commit is not None and ext.bear_commit not in ('unknown', commit):
+        _EXT_COMMIT_WARNED = True
+        warnings.warn(f"chatak's BeAR extension was built against BeAR {ext.bear_commit[:10]}, but BeAR's checkout is "
+                      f"at {commit[:10]}: rebuild it (bear_ext/build.sh) after rebuilding BeAR.")
+    return 'extension'
 
 
 ## Most abundant isotope (mass number) of the elements of BeAR's species (and a few more). An opacity folder matches a
@@ -274,6 +322,7 @@ class BeARSpectralModel(object):
         self.model_parameters = {}
 
         self._check_species(free_species)
+        self.backend = select_backend(settings, mode)
         self.opacity = self._opacity_list(rayleigh=not self.haze)
         self._check_opacity_data()
 
@@ -371,6 +420,19 @@ class BeARSpectralModel(object):
                               f'({self.wavelength_boundaries[0]}-{self.wavelength_boundaries[1]} micron).')
 
     def _build_engine(self, opacity):
+        symbols, folders = [s for s, _ in opacity], [f for _, f in opacity]
+        if self.backend == 'extension':
+            ext, _ = bu.import_bear_ext()
+            model = ext.TransmissionEngine(bool(self.settings['use_gpu']), self.resolution, self.wavelength_boundaries[0],
+                                           self.wavelength_boundaries[1], self.pressures.size, symbols, folders,
+                                           int(self.settings['nb_omp_processes']))
+            wavelengths = np.flip(model.wavelengths())
+            if self.haze and self.rayleigh_species:
+                ## cross sections of the haze (Rayleigh) species, in BeAR's (wavenumber) order
+                model.set_haze_cross_sections(np.array([ bu.rayleigh_cross_section(sp, wavelengths)[::-1]
+                                                         for sp in self.rayleigh_species ]))
+            return {'backend': 'extension', 'model': model, 'wavelengths': wavelengths}
+
         bear = bu.import_bear(self.settings['bear_path'])
         config = bear.Config()
         config.use_gpu = bool(self.settings['use_gpu'])
@@ -383,8 +445,7 @@ class BeARSpectralModel(object):
         config.nb_omp_processes = int(self.settings['nb_omp_processes'])
         grid = bear.SpectralGrid(config, self.wavelength_boundaries[0], self.wavelength_boundaries[1])
         wavelengths = np.flip(np.array(grid.wavelength_list, dtype=float))
-        symbols, folders = [s for s, _ in opacity], [f for _, f in opacity]
-        engine = {'config': config, 'grid': grid, 'wavelengths': wavelengths}
+        engine = {'backend': 'python', 'config': config, 'grid': grid, 'wavelengths': wavelengths}
         if self.mode == 'transmission':
             engine['model'] = bear.TransmissionModel(config, grid, self.pressures.size, symbols, folders)
         else:
@@ -496,28 +557,40 @@ class BeARSpectralModel(object):
         mixing = np.column_stack([vmr[sp] for sp in species])[::-1]
         return species, np.ascontiguousarray(mixing)
 
-    def _cloud_optical_depths(self, parameters, temperatures, mmw, vmr, altitude, wavelengths, deck=True, haze=True):
-        ## Layer optical depths [(n_levels - 1) x n_wavelengths, wavenumber order] for BeAR, or [] without clouds:
-        ## the gray cloud deck (if deck) and the haze (scaled Rayleigh scattering, if haze).
-        ## BeAR assigns the optical depth of the layer between levels j-1 and j (bottom to top) to level j.
+    def _cloud_terms(self, parameters, temperatures, vmr, altitude, deck=True, haze=True):
+        ## Cloud optical depths of the layers (levels from the bottom up; BeAR assigns the optical depth of the layer
+        ## between levels j-1 and j to level j), as two terms, each None if absent:
+        ##     grey[l]           gray cloud deck (if deck): opaque if the pressure of the layer's upper level > P_cloud
+        ##     haze_coeff[l, s]  haze (if haze): haze factor x number density of Rayleigh species s at the layer's upper
+        ##                       level [cm^-3] x layer thickness [cm]
+        ## The optical depth of layer l is grey[l] + sum_s haze_coeff[l, s] * sigma_s(wavelength) [sigma in cm^2].
         ctp = parameters.get('opaque_cloud_top_pressure', None) if deck else None
-        haze = parameters.get('haze_factor', None) if ( self.haze and haze ) else None
-        if ctp is None and haze is None:
-            return []
+        factor = parameters.get('haze_factor', None) if ( self.haze and haze ) else None
         p_desc = self.pressures[::-1]
         n = p_desc.size
-        tau = np.zeros((n - 1, wavelengths.size))
-        if haze is not None:
-            t_desc, mmw_desc = temperatures[::-1], mmw[::-1]
-            number_density = p_desc * 1e6 / ( bu.BOLTZMANN_K * t_desc )
-            extinction = np.zeros((n, wavelengths.size))
-            for sp in self.rayleigh_species:
-                x = np.asarray(vmr.get(sp, 0.), dtype=float) * np.ones(n)
-                extinction += ( x[::-1] * number_density )[:, None] * self._rayleigh_sigma[sp][None, :]
+        grey, haze_coeff = None, None
+        if factor is not None and self.rayleigh_species:
+            number_density = p_desc * 1e6 / ( bu.BOLTZMANN_K * temperatures[::-1] )
             dz = np.diff(altitude)
-            tau += float(haze) * extinction[1:] * dz[:, None]
+            haze_coeff = np.empty((n - 1, len(self.rayleigh_species)))
+            for k, sp in enumerate(self.rayleigh_species):
+                x = ( np.asarray(vmr.get(sp, 0.), dtype=float) * np.ones(n) )[::-1]
+                haze_coeff[:, k] = float(factor) * ( x * number_density )[1:] * dz
         if ctp is not None:
-            tau[p_desc[1:] > float(ctp)] += OPAQUE_OPTICAL_DEPTH
+            grey = np.where(p_desc[1:] > float(ctp), OPAQUE_OPTICAL_DEPTH, 0.)
+        return grey, haze_coeff
+
+    def _cloud_optical_depths(self, grey, haze_coeff, wavelengths):
+        ## Layer optical depths [(n_levels - 1) x n_wavelengths, wavenumber order] for BeAR's Python module, from the
+        ## terms of _cloud_terms, or [] without clouds.
+        if grey is None and haze_coeff is None:
+            return []
+        tau = np.zeros((self.pressures.size - 1, wavelengths.size))
+        if haze_coeff is not None:
+            for k, sp in enumerate(self.rayleigh_species):
+                tau += haze_coeff[:, k, None] * self._rayleigh_sigma[sp][None, :]
+        if grey is not None:
+            tau += grey[:, None]
         return np.ascontiguousarray(tau[:, ::-1])
 
     def calculate_spectrum(self, convolve=False, vmr=None, cia=True, rayleigh=True, cloud=True, **kwargs):
@@ -555,11 +628,15 @@ class BeARSpectralModel(object):
             raise BeARModelError('the atmosphere is not gravitationally bound')
 
         species, mixing = self._bear_mixing_ratios(vmr, mmw)
-        clouds = self._cloud_optical_depths(parameters, temperatures, mmw, vmr, altitude, wavelengths, deck=cloud,
-                                            haze=rayleigh)
+        grey, haze_coeff = self._cloud_terms(parameters, temperatures, vmr, altitude, deck=cloud, haze=rayleigh)
         p_desc, t_desc = np.ascontiguousarray(self.pressures[::-1]), np.ascontiguousarray(temperatures[::-1])
+        if engine['backend'] == 'python':
+            clouds = self._cloud_optical_depths(grey, haze_coeff, wavelengths)
         try:
-            if self.mode == 'transmission':
+            if engine['backend'] == 'extension':
+                spectrum = engine['model'].spectrum(gravity, planet_radius, planet_radius / star_radius, p_desc, t_desc,
+                                                    species, mixing, grey, haze_coeff, True, reference_pressure)
+            elif self.mode == 'transmission':
                 spectrum = engine['model'].calcSpectrum(gravity, planet_radius, planet_radius / star_radius, p_desc,
                                                         t_desc, species, mixing, clouds, True, reference_pressure)
             else:

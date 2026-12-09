@@ -230,6 +230,59 @@ def import_bear(bear_path=None):
                       "Python module first (setup_bear.sh).")
 
 
+_BEAR_EXT = None
+
+
+def import_bear_ext():
+    """chatak's compiled BeAR extension (chatak._bear_ext, built with bear_ext/build.sh). Returns (module, None), or
+    (None, reason) if it is not built or cannot be loaded."""
+    global _BEAR_EXT
+    if _BEAR_EXT is not None:
+        return _BEAR_EXT, None
+    try:
+        from . import _bear_ext
+    except ImportError as error:
+        reason = str(error)
+        if "No module named" in reason or "cannot import name '_bear_ext'" in reason:
+            reason = "chatak's BeAR extension is not built (build it with bear_ext/build.sh)"
+        else:
+            reason = (f"chatak's BeAR extension could not be loaded: {reason}. If a library is missing, load the same "
+                      "modules (CUDA, GCC) as for building it, or rebuild it (bear_ext/build.sh).")
+        return None, reason
+    _BEAR_EXT = _bear_ext
+    return _bear_ext, None
+
+
+def bear_checkout_commit(bear_path=None):
+    """Commit of BeAR's git checkout (bear_path, $BEAR_PATH, or ~/BeAR; also a folder or file inside it), or None."""
+    path = os.path.abspath(os.path.expanduser(bear_path or os.environ.get('BEAR_PATH', None) or DEFAULT_BEAR_PATH))
+    for _ in range(4):
+        head = os.path.join(path, '.git', 'HEAD')
+        if os.path.isfile(head):
+            try:
+                with open(head, 'r') as f:
+                    ref = f.read().strip()
+                if not ref.startswith('ref:'):
+                    return ref
+                ref = ref.split(None, 1)[1]
+                ref_file = os.path.join(path, '.git', ref)
+                if os.path.isfile(ref_file):
+                    with open(ref_file, 'r') as f:
+                        return f.read().strip()
+                packed = os.path.join(path, '.git', 'packed-refs')
+                if os.path.isfile(packed):
+                    with open(packed, 'r') as f:
+                        for line in f:
+                            parts = line.split()
+                            if len(parts) == 2 and parts[1] == ref:
+                                return parts[0]
+            except OSError:
+                return None
+            return None
+        path = os.path.dirname(path)
+    return None
+
+
 # ----------------------------------------------------------------------------------------------------------------------
 #                       Temperature profiles (same formulas as the petitRADTRANS functions used by code='petit')
 # ----------------------------------------------------------------------------------------------------------------------

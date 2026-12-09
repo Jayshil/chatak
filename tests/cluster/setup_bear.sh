@@ -1,6 +1,7 @@
 #!/bin/bash
 # One-time setup of BeAR (code='bear') on the cluster: build the ORIGINAL upstream BeAR (NewStrangeWorlds/BeAR) with
-# CUDA, and build chatak's PHOENIX stellar grid in BeAR's format (for occultations and stellar contamination).
+# CUDA, build chatak's BeAR extension against it (bear_ext/build.sh), and build chatak's PHOENIX stellar grid in BeAR's
+# format (for occultations and stellar contamination).
 #
 # Upstream BeAR needs, at build time: nvcc (a CUDA toolkit module, not only the driver), a C++17 compiler, gfortran
 # (for MultiNest), CMake >= 3.15, and the Python of the environment chatak runs in. Run it with bash (not sh) on a GPU
@@ -76,6 +77,10 @@ ls "$BEAR_DIR"/python/lib/bear*.so
 # Import test (chatak finds the module through BEAR_PATH).
 export BEAR_PATH="$BEAR_DIR"
 python -c "import sys; sys.path.insert(0, '$SCRIPT_DIR/../..'); from chatak import bear_utils as bu; bear = bu.import_bear(); print('bear module:', bear.__file__)"
+
+# chatak's BeAR extension (chatak/_bear_ext*.so; bear_settings['backend']): compiled against this BeAR build.
+# Rebuild it after every rebuild of BeAR: BEAR_PATH=$BEAR_DIR bash bear_ext/build.sh
+BEAR_PATH="$BEAR_DIR" bash "$SCRIPT_DIR/../../bear_ext/build.sh"
 
 # PHOENIX grid (Husser et al. 2013) at log g = 4.5, [M/H] = 0, 2300-7000 K, R = 10000 (about 300 MB of downloads).
 python -c "

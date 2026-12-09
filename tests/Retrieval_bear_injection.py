@@ -48,6 +48,9 @@ def parse_args():
     parser.add_argument('--case', choices=sorted(TRUTHS), default='free')
     parser.add_argument('--truth-code', choices=['bear', 'petit'], default='bear')
     parser.add_argument('--gpu', action='store_true', help='BeAR on the GPU (nthreads = 1)')
+    parser.add_argument('--backend', choices=['auto', 'extension', 'python'], default='auto',
+                        help="bear_settings['backend']: chatak's BeAR extension or BeAR's Python module (auto: the "
+                             "extension if it is built)")
     parser.add_argument('--resolution', type=int, default=2000, help='BeAR resolving power (data bins: R ~ 250)')
     parser.add_argument('--sampler', default='dynamic_dynesty')
     parser.add_argument('--nlive', type=int, default=500)
@@ -135,7 +138,7 @@ def model_settings(args, code):
                         chemistry_settings={'input_path': os.environ.get('FASTCHEM_INPUT_PATH')})
     if code == 'bear':
         settings.update(code='bear', resolution=args.resolution,
-                        bear_settings=dict(opacities, use_gpu=args.gpu))
+                        bear_settings=dict(opacities, use_gpu=args.gpu, backend=args.backend))
     else:
         settings.update(code='petit', petit_vmr=True, resolution='c-k')
     return settings

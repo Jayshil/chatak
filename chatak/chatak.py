@@ -215,7 +215,10 @@ class load(object):
         #         'molecule_path', 'atom_path', and 'cia_path', each defaulting to 'opacity_path'), BeAR's folder
         #         ('bear_path', or the BEAR_PATH environment variable), 'use_gpu', 'nb_omp_processes', and the stellar
         #         spectrum grid in BeAR's format ('stellar_grid', built with bear_utils.build_phoenix_grid; needed for
-        #         occultations, stellar_weighting, and stellar contamination).
+        #         occultations, stellar_weighting, and stellar contamination), and the 'backend' of transmission
+        #         spectra: 'auto' (default; chatak's compiled BeAR extension if it is built, see bear_ext/build.sh,
+        #         otherwise BeAR's Python module), 'extension', or 'python'. Both give the same spectra; the extension
+        #         is faster with clouds or haze (no cloud optical-depth array is passed to BeAR's Python module).
         # Normal runs save wavelength-space inputs and per-instrument modes.
         # Forward runs only need priors and output location.
         # Model settings (pressure grid, filling/CIA/Rayleigh species, etc.) are saved in setup.txt for every run;
