@@ -1,6 +1,8 @@
 #!/bin/bash
-# Injection-recovery retrievals with code='bear' on a GPU (tests/Retrieval_bear_injection.py --gpu): one sampler
-# process, BeAR's forward model on the GPU (upstream BeAR built with CUDA, see setup_bear.sh).
+# Injection-recovery retrievals with code='bear' on a GPU (tests/Retrieval_bear_injection.py --gpu): BeAR's forward
+# model on the GPU (upstream BeAR built with CUDA, see setup_bear.sh). One sampler process per core (-n); all of them
+# share the GPU through MPS (mps=yes; without it, the GPU accepts a single process and chatak stops with an error).
+# Single process instead (any GPU mode): -n 1.
 #
 # Submit from the repository's tests/ folder (edit the queue here, and the environment in cluster/bear_env.sh):
 #     bsub < cluster/submit_bear_retrievals_gpu.lsf
@@ -8,10 +10,10 @@
 #
 #BSUB -J "chatak-bear-gpu[1-2]"
 #BSUB -q gpudtuspace
-#BSUB -gpu "num=1:mode=exclusive_process"
-#BSUB -n 4
+#BSUB -gpu "num=1:mode=exclusive_process:mps=yes"
+#BSUB -n 8
 #BSUB -R "span[hosts=1]"
-#BSUB -R "rusage[mem=8GB]"
+#BSUB -R "rusage[mem=4GB]"
 #BSUB -W 24:00
 #BSUB -o chatak-bear-gpu_%J_%I.out
 #BSUB -e chatak-bear-gpu_%J_%I.err

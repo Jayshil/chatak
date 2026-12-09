@@ -6,6 +6,8 @@
 #     bsub -gpu "num=1:mode=exclusive_process:mps=yes" < cluster/submit_bear_gpu_sharing.lsf           # with MPS
 #     bsub -gpu "num=1:mode=shared" < cluster/submit_bear_gpu_sharing.lsf                              # shared
 # The output starts with the GPU's compute mode and whether MPS is running, so the three outputs can be told apart.
+# SHARING_ARGS adds options, e.g. chatak's BeAR extension (fast spectra, so more of them per worker):
+#     SHARING_ARGS="--extension --calls 2000" bsub -gpu "num=1:mode=exclusive_process:mps=yes" < cluster/submit_bear_gpu_sharing.lsf
 #
 #BSUB -J chatak-bear-gpu-sharing
 #BSUB -q gpudtuspace
@@ -22,4 +24,4 @@ set -eo pipefail
 # Environment (modules, conda, BeAR/opacity locations): edit cluster/bear_env.sh
 source /work2/lbuc/japa/Codes/chatak/tests/cluster/bear_env.sh
 
-python -u /work2/lbuc/japa/Codes/chatak/tests/cluster/bear_gpu_sharing.py --nprocs 1 2 4 8
+python -u /work2/lbuc/japa/Codes/chatak/tests/cluster/bear_gpu_sharing.py --nprocs 1 2 4 8 ${SHARING_ARGS:-}

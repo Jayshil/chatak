@@ -45,6 +45,9 @@ def parse_args():
     parser.add_argument('--wmax', type=float, default=5.)
     parser.add_argument('--clear', action='store_true', help='clear spectra instead of a cloud-deck array')
     parser.add_argument('--no-gpu', action='store_true', help='CPU (only to test this script on a CPU-only build)')
+    parser.add_argument('--extension', action='store_true',
+                        help="chatak's BeAR extension (bear_ext/, gray deck computed on the GPU) instead of BeAR's "
+                             "Python module (cloud array copied from Python)")
     parser.add_argument('--timeout', type=float, default=900., help='seconds allowed for each N')
     return parser.parse_args()
 
@@ -69,6 +72,29 @@ def build_model(args):
     symbols += ['H2', 'He']
     folders += ['Rayleigh', 'Rayleigh']
 
+    p = np.logspace(2, -6, NLEV)
+    T = np.full(NLEV, 900.)
+    species = ['H2', 'He'] + LINES
+    x = np.array([0., 0.15, 1e-3, 3e-5, 1e-5, 3e-4])
+    x[0] = 1. - x.sum()
+    mix = np.ascontiguousarray(np.tile(x, (NLEV, 1)))
+
+    if args.extension:
+        ext, reason = bu.import_bear_ext()
+        if ext is None:
+            raise ImportError(f"chatak's BeAR extension is not available: {reason}")
+        engine = ext.TransmissionEngine(not args.no_gpu, args.resolution, args.wmin, args.wmax, NLEV, symbols, folders, 1)
+        grey = None
+        if not args.clear:
+            grey = np.zeros(NLEV - 1)
+            grey[:40] = 100.                     # layers 0-39 (bottom up) opaque: a deck at ~1e-1 bar
+
+        def spectrum():
+            return engine.spectrum(1000., 7e9, 0.1, p, T, species, mix, grey, None, True, 0.01)
+
+        spectrum.keep = (engine,)
+        return spectrum, engine.nb_spectral_points
+
     config = bear.Config()
     config.use_gpu = not args.no_gpu
     config.forward_model_type = 'transmission'
@@ -81,12 +107,6 @@ def build_model(args):
     nw = len(grid.wavelength_list)
     model = bear.TransmissionModel(config, grid, NLEV, symbols, folders)
 
-    p = np.logspace(2, -6, NLEV)
-    T = np.full(NLEV, 900.)
-    species = ['H2', 'He'] + LINES
-    x = np.array([0., 0.15, 1e-3, 3e-5, 1e-5, 3e-4])
-    x[0] = 1. - x.sum()
-    mix = np.ascontiguousarray(np.tile(x, (NLEV, 1)))
     if args.clear:
         clouds = []
     else:
@@ -195,7 +215,7 @@ def environment():
 def main():
     args = parse_args()
     print('\n'.join(environment()), flush=True)
-    print(f'Spectra: {"clear" if args.clear else "cloud-deck array"}, R = {args.resolution}, '
+    print(f'Spectra: {"clear" if args.clear else "cloud deck"} ({"chatak extension" if args.extension else "BeAR Python module, cloud array"}), R = {args.resolution}, '
           f'{args.wmin}-{args.wmax} micron, {args.calls} per worker; start method: spawn\n', flush=True)
 
     summary = []

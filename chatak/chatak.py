@@ -1716,9 +1716,15 @@ class fit(object):
         self.results = None
         self.sampler = sampler
         self.nthreads = nthreads
+        ## Worker processes are forked by default. With BeAR on the GPU, they are started with spawn instead (a forked
+        ## process cannot use CUDA safely), and all of them share the GPU, which needs MPS or the shared compute mode.
+        self.pool_start_method = None
         if data.code == 'bear' and data.bear_settings.get('use_gpu', False) and nthreads is not None and nthreads > 1:
-            raise ValueError('With a GPU build of BeAR (use_gpu), run the sampler in a single process (nthreads = 1 or '
-                             'None): the worker processes would share the GPU.')
+            problem = bu.gpu_sharing_problem()
+            if problem is not None:
+                raise ValueError(f'With BeAR on the GPU (use_gpu) and nthreads = {nthreads}, all sampler processes '
+                                 f'share the GPU, but {problem}. Use nthreads = 1 (or None) otherwise.')
+            self.pool_start_method = 'spawn'
 
         ## Set this to true if the user wants to convolve the model with the instrumental response function.
         self.convolve = convolve
@@ -1895,7 +1901,8 @@ class fit(object):
 
 
                     ### The likelihood (and the model it carries) is sent to each worker once, not with every task (see LikelihoodPool).
-                    with LikelihoodPool(self.nthreads, self.loglike, self.prior_transform_r) as pool:
+                    with LikelihoodPool(self.nthreads, self.loglike, self.prior_transform_r,
+                                        start_method=self.pool_start_method) as pool:
 
                         ### NOTE: In case we are resuming a dynesty run, we need to restore from checkpoint file:
                         if not self.dynesty_resume:

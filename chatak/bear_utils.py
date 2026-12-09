@@ -253,6 +253,40 @@ def import_bear_ext():
     return _bear_ext, None
 
 
+def gpu_sharing_problem():
+    """Reason why several processes cannot share the GPU, or None if they can (or if it cannot be checked).
+
+    In the compute mode Exclusive_Process the GPU accepts a single CUDA context, unless the CUDA MPS daemon runs
+    (LSF: -gpu "num=1:mode=exclusive_process:mps=yes"); Default (LSF: mode=shared) accepts several. Prohibited accepts
+    none. Measured on a V100 (tests/cluster/bear_gpu_sharing.py): with MPS or in shared mode, 8 processes ran without
+    errors and gave identical spectra; in Exclusive_Process without MPS, the second process fails."""
+    import subprocess
+    try:
+        query = subprocess.run(['nvidia-smi', '--query-gpu=compute_mode', '--format=csv,noheader'],
+                               capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    modes = [line.strip() for line in query.stdout.splitlines() if line.strip()]
+    if query.returncode != 0 or not modes:
+        return None
+    visible = os.environ.get('CUDA_VISIBLE_DEVICES', '').split(',')[0].strip()
+    mode = modes[int(visible)] if visible.isdigit() and int(visible) < len(modes) else modes[0]
+    if mode == 'Prohibited':
+        return 'the GPU is in the compute mode Prohibited'
+    if mode == 'Exclusive_Process':
+        mps = bool(os.environ.get('CUDA_MPS_PIPE_DIRECTORY'))
+        if not mps:
+            try:
+                mps = bool(subprocess.run(['pgrep', '-f', 'nvidia-cuda-mps'], capture_output=True, text=True,
+                                          timeout=10).stdout.strip())
+            except (OSError, subprocess.SubprocessError):
+                mps = False
+        if not mps:
+            return ('the GPU is in the compute mode Exclusive_Process without MPS, which accepts a single process '
+                    '(LSF: use -gpu "num=1:mode=exclusive_process:mps=yes" or mode=shared)')
+    return None
+
+
 def bear_checkout_commit(bear_path=None):
     """Commit of BeAR's git checkout (bear_path, $BEAR_PATH, or ~/BeAR; also a folder or file inside it), or None."""
     path = os.path.abspath(os.path.expanduser(bear_path or os.environ.get('BEAR_PATH', None) or DEFAULT_BEAR_PATH))

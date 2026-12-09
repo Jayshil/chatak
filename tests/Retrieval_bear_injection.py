@@ -11,7 +11,8 @@ Cases (--case):
     eq-high   FastChem at 1000x solar (logZ = 3)
 The synthetic data are computed with BeAR (self-consistent test), or with petitRADTRANS (--truth-code petit; a
 cross-check of the two codes, needs petitRADTRANS and its opacities; differences of line lists bias the result).
---gpu runs BeAR on the GPU (one sampler process).
+--gpu runs BeAR on the GPU. With --nthreads > 1, the sampler processes share the GPU, which needs MPS or the shared
+compute mode (LSF: -gpu "num=1:mode=exclusive_process:mps=yes"); otherwise use --nthreads 1.
 
 Examples:
     python Retrieval_bear_injection.py --case free
@@ -47,7 +48,7 @@ def parse_args():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--case', choices=sorted(TRUTHS), default='free')
     parser.add_argument('--truth-code', choices=['bear', 'petit'], default='bear')
-    parser.add_argument('--gpu', action='store_true', help='BeAR on the GPU (nthreads = 1)')
+    parser.add_argument('--gpu', action='store_true', help='BeAR on the GPU (with nthreads > 1, the processes share the GPU: needs MPS)')
     parser.add_argument('--backend', choices=['auto', 'extension', 'python'], default='auto',
                         help="bear_settings['backend']: chatak's BeAR extension or BeAR's Python module (auto: the "
                              "extension if it is built)")
@@ -61,8 +62,6 @@ def parse_args():
     parser.add_argument('--restart', action='store_true',
                         help='start the sampling from scratch even if a checkpoint exists (the checkpoint is overwritten)')
     args = parser.parse_args()
-    if args.gpu:
-        args.nthreads = 1
     return args
 
 
