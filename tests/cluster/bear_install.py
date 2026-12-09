@@ -18,6 +18,7 @@ import os
 import sys
 import tempfile
 import time
+import traceback
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -32,6 +33,8 @@ def step(number, text):
 
 
 def fail(message, hint=None):
+    if sys.exc_info()[0] is not None:
+        traceback.print_exc()
     print(f'    FAILED: {message}')
     if hint:
         print(f'    Hint: {hint}')
