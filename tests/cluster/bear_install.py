@@ -107,7 +107,11 @@ def main():
         fail(f'none of {SPECIES} found', 'check BEAR_MOLECULE_PATH (folders named like 1H2-16O_POKAZATEL).')
     cia = []
     for name in ('H2--H2', 'H2--He'):
-        folder = bm.find_cia_folder(name, settings)
+        try:
+            folder = bm.find_cia_folder(name, settings)
+        except ValueError as error:
+            print(f'    {name}: skipped ({error})')
+            continue
         if os.path.exists(os.path.join(folder, 'filelist.dat')):
             cia.append(name)
             print(f'    {name}: {folder}')

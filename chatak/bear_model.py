@@ -1,9 +1,15 @@
 """BeAR forward models for chatak (code='bear').
 
 BeARSpectralModel computes the atmosphere (temperature profile, abundances, clouds) in chatak and only gives the
-radiative transfer to BeAR's standalone models (bear.TransmissionModel and bear.OccultationModel of BeAR's Python
+radiative transfer to BeAR's standalone models (bear.TransmissionModel and bear.EmissionModel of BeAR's Python
 module). It only uses BeAR's upstream Python API, so the same code runs with a CPU or a CUDA (use_gpu) build of BeAR,
 and it does not need petitRADTRANS.
+
+Occultation spectra use bear.EmissionModel (short-characteristics radiative transfer, as bear.OccultationModel), and
+chatak divides the planet flux by the stellar flux: depth = F_planet / F_star * (Rp/Rs)^2 * 1e6 ppm, which is what
+bear.OccultationModel computes. bear.OccultationModel itself is not used: on the GPU, its calcSpectrum fails ("cannot
+create std::vector larger than max_size()") because the standalone constructors give ForwardModel, which keeps a
+reference to the observations, a temporary vector (the reference dangles; only the occultation GPU path reads it).
 
 Conventions:
     - Abundances are volume mixing ratios (VMRs). With free chemistry, all species must be BeAR species, and the VMRs
@@ -382,10 +388,10 @@ class BeARSpectralModel(object):
         if self.mode == 'transmission':
             engine['model'] = bear.TransmissionModel(config, grid, self.pressures.size, symbols, folders)
         else:
-            star_flux = self.stellar_flux(wavelengths)
-            engine['star_flux'] = star_flux
-            engine['model'] = bear.OccultationModel(config, grid, self.pressures.size, list(wavelengths),
-                                                    list(star_flux), symbols, folders)
+            ## Planet flux (W m^-2 micron^-1) with the short-characteristics radiative transfer, divided by the stellar
+            ## flux in calculate_spectrum (see the module docstring for why not bear.OccultationModel).
+            engine['star_flux'] = self.stellar_flux(wavelengths)
+            engine['model'] = bear.EmissionModel(config, grid, self.pressures.size, 'scm', [], symbols, folders)
         return engine
 
     @property
@@ -557,11 +563,16 @@ class BeARSpectralModel(object):
                 spectrum = engine['model'].calcSpectrum(gravity, planet_radius, planet_radius / star_radius, p_desc,
                                                         t_desc, species, mixing, clouds, True, reference_pressure)
             else:
-                spectrum = engine['model'].calcSpectrum(gravity, planet_radius / star_radius, p_desc, t_desc, species,
-                                                        mixing, clouds)
+                ## constant gravity, and radius = distance = 1 (no flux scaling), as in bear.OccultationModel
+                planet_flux = engine['model'].calcSpectrum(gravity, 1., 1., p_desc, t_desc, species, mixing, clouds,
+                                                           False)
         except RuntimeError as error:
             raise BeARModelError(f'BeAR: {error}')
-        spectrum = np.flip(np.asarray(spectrum, dtype=float))
+        if self.mode == 'transmission':
+            spectrum = np.flip(np.asarray(spectrum, dtype=float))
+        else:
+            spectrum = ( np.flip(np.asarray(planet_flux, dtype=float)) / engine['star_flux']
+                         * ( planet_radius / star_radius )**2 * 1e6 )
         if np.any(~np.isfinite(spectrum)):
             raise BeARModelError('BeAR returned a non-finite spectrum (a CPU build of BeAR needs the fix for NaN '
                                  'transmission spectra, see the cpu-only branch)')
