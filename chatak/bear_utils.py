@@ -12,6 +12,7 @@ Nothing here needs petitRADTRANS: code='bear' works without it. The module conta
 Units: wavelengths in micron, pressures in bar, temperatures in K, molar masses in g/mol, cgs otherwise.
 """
 import os
+import re
 import sys
 import importlib.util
 import urllib.request
@@ -164,11 +165,14 @@ def mmw_carrier_vmr(vmr, mmw, carrier):
 
 _BEAR_MODULE = None
 
+DEFAULT_BEAR_PATH = os.path.join('~', 'BeAR')
+
+
 def import_bear(bear_path=None):
     """Import BeAR's compiled Python module (bear.*.so).
 
     bear_path can be BeAR's root folder, its python/ folder, its python/lib/ folder, or the module file itself; if None,
-    the BEAR_PATH environment variable is used, and then a module named bear on the Python path."""
+    the BEAR_PATH environment variable is used, then a module named bear on the Python path, and then ~/BeAR."""
     global _BEAR_MODULE
     if _BEAR_MODULE is not None:
         return _BEAR_MODULE
@@ -181,24 +185,49 @@ def import_bear(bear_path=None):
                 return bear
         except ImportError:
             pass
-        raise ImportError("BeAR's Python module was not found: set bear_settings['bear_path'] (or the BEAR_PATH "
-                          "environment variable) to the BeAR folder.")
+        if os.path.isdir(os.path.expanduser(DEFAULT_BEAR_PATH)):
+            path = DEFAULT_BEAR_PATH
+        else:
+            raise ImportError("BeAR's Python module was not found: set bear_settings['bear_path'] (or the BEAR_PATH "
+                              f"environment variable) to the BeAR folder (it is not in {DEFAULT_BEAR_PATH} either).")
     path = os.path.abspath(os.path.expanduser(path))
+    if not os.path.exists(path):
+        raise ImportError(f"The BeAR folder {path} (bear_path or BEAR_PATH) does not exist.")
+    import importlib.machinery
+    suffixes = tuple(importlib.machinery.EXTENSION_SUFFIXES)
     candidates = [path] if os.path.isfile(path) else [os.path.join(path, sub) for sub in ('python/lib', 'lib', '')]
+    built = []
     for candidate in candidates:
-        files = [candidate] if os.path.isfile(candidate) else \
-                ( sorted(f for f in os.listdir(candidate) if f.startswith('bear.') and f.endswith(('.so', '.pyd')))
-                  if os.path.isdir(candidate) else [] )
-        for name in files:
-            module_file = name if os.path.isfile(name) else os.path.join(candidate, name)
+        if os.path.isfile(candidate):
+            files = [candidate]
+        elif os.path.isdir(candidate):
+            files = [os.path.join(candidate, f) for f in sorted(os.listdir(candidate))
+                     if f.startswith('bear.') and f.endswith(('.so', '.pyd'))]
+        else:
+            files = []
+        built += files
+        for module_file in files:
+            tagged = re.search(r'\.(cpython|cp)-?\d+', os.path.basename(module_file)) is not None
+            if not module_file.endswith(suffixes) or ( tagged and not module_file.endswith(suffixes[0]) ):
+                continue                      # built for another Python version
             spec = importlib.util.spec_from_file_location('bear', module_file)
             module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
+            try:
+                spec.loader.exec_module(module)
+            except ImportError as error:
+                raise ImportError(f"BeAR's module {module_file} could not be loaded: {error}. If a library is missing "
+                                  "(e.g., libcudart, libgfortran, or a GLIBCXX version), load the same modules (CUDA, "
+                                  "GCC) as for building BeAR, in the same conda environment.") from error
             sys.modules.setdefault('bear', module)
             _BEAR_MODULE = module
             return module
+    if built:
+        raise ImportError(f"BeAR's module in {path} was built for another Python: {[os.path.basename(f) for f in built]}, "
+                          f"but this is Python {sys.version_info.major}.{sys.version_info.minor} (expects *{suffixes[0]}). "
+                          "Activate the conda environment that BeAR was built with, or rebuild BeAR (setup_bear.sh) in "
+                          "this one.")
     raise ImportError(f"No compiled BeAR module (bear.*.so) found in {path} (looked in python/lib/). Build BeAR's "
-                      "Python module first.")
+                      "Python module first (setup_bear.sh).")
 
 
 # ----------------------------------------------------------------------------------------------------------------------

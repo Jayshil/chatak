@@ -1,5 +1,5 @@
 #!/bin/bash
-# Quick test of the BeAR installation (test_bear_install.py): BeAR import, opacity folders, a GPU and a CPU spectrum,
+# Quick test of the BeAR installation (bear_install.py): BeAR import, opacity folders, a GPU and a CPU spectrum,
 # and an occultation spectrum with the stellar grid. Takes about a minute. Submit from the repository's tests/ folder:
 #     bsub < cluster/submit_bear_install_test.lsf
 # The result is in chatak-bear-install_<jobid>.out (it ends with "All tests passed." or "FAILED: ...").

@@ -2,8 +2,8 @@
 
 Run it interactively on a GPU node (with the modules and the conda environment of setup_bear.sh), or submit
 submit_bear_install_test.lsf:
-    python tests/cluster/test_bear_install.py            # GPU and CPU
-    python tests/cluster/test_bear_install.py --no-gpu   # CPU only
+    python tests/cluster/bear_install.py            # GPU and CPU
+    python tests/cluster/bear_install.py --no-gpu   # CPU only
 
 Steps (it stops at the first failure, with a hint):
     1. import BeAR's Python module (BEAR_PATH)
@@ -66,13 +66,14 @@ def main():
     pout = tempfile.mkdtemp(prefix='bear_install_test_')
 
     step(1, "Importing BeAR's Python module")
+    print(f'    Python {sys.version.split()[0]} ({sys.executable}); BEAR_PATH = {os.environ.get("BEAR_PATH", "not set (~/BeAR is tried)")}')
     from chatak import bear_utils as bu, bear_model as bm
     try:
         bear = bu.import_bear()
     except Exception as error:
         fail(f'{type(error).__name__}: {error}',
-             'set BEAR_PATH to the BeAR folder (with python/lib/bear*.so), use the Python that BeAR was built for '
-             '(setup_bear.sh), and load the same CUDA/GCC modules.')
+             'export BEAR_PATH=<BeAR folder> (with python/lib/bear*.so); run in the conda environment BeAR was built '
+             'with, after loading the same CUDA/GCC modules (module load cuda/12.9.1 gcc/13.4.0-binutils-2.44).')
     print(f'    OK: {bear.__file__}')
 
     step(2, 'Finding the opacity data')
