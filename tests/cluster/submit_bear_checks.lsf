@@ -7,7 +7,7 @@
 #     bsub < cluster/submit_bear_checks.lsf
 #
 #BSUB -J chatak-bear-checks
-#BSUB -q gpuv100
+#BSUB -q gpudtuspace
 #BSUB -gpu "num=1:mode=exclusive_process"
 #BSUB -n 4
 #BSUB -R "span[hosts=1]"
@@ -24,10 +24,10 @@ module load cuda/12.9.1
 module load gcc/13.4.0-binutils-2.44
 source ~/miniforge3/bin/activate
 conda activate /work2/lbuc/japa/env/prtest/
-export BEAR_PATH=$HOME/BeAR
-export BEAR_OPACITY_PATH=/work2/lbuc/japa/BeAR_Molecules
-# Or separate locations (each defaults to BEAR_OPACITY_PATH; CIA to $BEAR_OPACITY_PATH/CIA):
-# export BEAR_MOLECULE_PATH=... BEAR_ATOM_PATH=... BEAR_CIA_PATH=...
+export BEAR_PATH=$HOME/BeAR                              # BeAR (python/lib/bear*.so), see setup_bear.sh
+export BEAR_MOLECULE_PATH=/work3/lukfe/Molecules         # molecular opacities (<isotopologue>_<line list> folders)
+export BEAR_CIA_PATH=/work3/lukfe/CIA                    # CIA opacities (folders H2-H2, H2-He)
+export BEAR_OPACITY_FOLDERS="CH4=12C-1H4_HITEMP2020"     # choice where several folders hold the same species
 export BEAR_STELLAR_GRID=$HOME/BeAR_stellar_grid
 export FASTCHEM_INPUT_PATH=$HOME/FastChem/input
 export OMP_NUM_THREADS=1

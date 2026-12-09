@@ -5,7 +5,7 @@
 # Upstream BeAR needs, at build time: nvcc (a CUDA toolkit module, not only the driver), a C++17 compiler, gfortran
 # (for MultiNest), CMake >= 3.15, and the Python of the environment chatak runs in. Run it with bash (not sh) on a GPU
 # node of the type the jobs will use, e.g.:
-#     bsub -q gpuv100 -gpu "num=1:mode=exclusive_process" -n 4 -W 1:00 -R "rusage[mem=8GB]" -Is bash
+#     bsub -q gpudtuspace -gpu "num=1:mode=exclusive_process" -n 4 -W 1:00 -R "rusage[mem=8GB]" -Is bash
 #     module avail cuda gcc            # pick the modules (names differ between clusters)
 #     module load cuda/12.9.1          # CUDA 12 (not 13: CUDA 13 dropped V100 / Volta, sm_70, support)
 #     module load gcc/13.4.0-binutils-2.44   # host compiler supported by CUDA 12.9, with gfortran

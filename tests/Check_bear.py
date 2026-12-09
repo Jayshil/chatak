@@ -35,12 +35,16 @@ def parse_args():
 
 def opacity_settings():
     ## BeAR opacity locations from the environment: BEAR_OPACITY_PATH (all data), or BEAR_MOLECULE_PATH, BEAR_ATOM_PATH,
-    ## and BEAR_CIA_PATH (each defaults to BEAR_OPACITY_PATH). Returns (bear_settings entries, whether CIA data exist).
+    ## and BEAR_CIA_PATH (each defaults to BEAR_OPACITY_PATH), and BEAR_OPACITY_FOLDERS to choose folders (comma-separated
+    ## species=folder, e.g. CH4=12C-1H4_HITEMP2020). Returns (bear_settings entries, whether CIA data exist).
     keys = {'opacity_path': 'BEAR_OPACITY_PATH', 'molecule_path': 'BEAR_MOLECULE_PATH', 'atom_path': 'BEAR_ATOM_PATH',
             'cia_path': 'BEAR_CIA_PATH'}
     settings = { key: os.environ[name] for key, name in keys.items() if os.environ.get(name) }
+    folders = [item.split('=', 1) for item in os.environ.get('BEAR_OPACITY_FOLDERS', '').split(',') if '=' in item]
+    if folders:
+        settings['opacity_folders'] = { species.strip(): folder.strip() for species, folder in folders }
     cia_path = settings.get('cia_path', os.path.join(settings['opacity_path'], 'CIA') if 'opacity_path' in settings else None)
-    return settings, cia_path is not None and os.path.isdir(cia_path)
+    return settings, cia_path is not None and os.path.isdir(os.path.join(cia_path, 'H2-H2'))
 
 
 def fixed(value):
