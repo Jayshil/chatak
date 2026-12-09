@@ -17,6 +17,11 @@ Backends of transmission spectra (bear_settings['backend']):
     - 'auto' (default): 'extension' if it is built (and has CUDA when use_gpu), otherwise 'python'.
 Occultation spectra always use 'python'.
 
+A model can cover several wavelength ranges (e.g., the instruments sharing one spectrum, see chatak.load's share_spectra).
+The extension builds one spectral grid for all of them as BeAR's retrievals do (SpectralGrid::sampleSpectralGrid), which
+leaves out the gaps between the ranges; BeAR's Python module covers the full range from the shortest to the longest
+wavelength.
+
 Occultation spectra use bear.EmissionModel (short-characteristics radiative transfer, as bear.OccultationModel), and
 chatak divides the planet flux by the stellar flux: depth = F_planet / F_star * (Rp/Rs)^2 * 1e6 ppm, which is what
 bear.OccultationModel computes. bear.OccultationModel itself is not used: on the GPU, its calcSpectrum fails ("cannot
@@ -45,6 +50,9 @@ import numpy as np
 
 from . import bear_utils as bu
 from .chemistry import ChemistryError
+
+## Version of chatak's BeAR extension (bear_ext/bear_ext.cpp) that this module needs.
+EXT_VERSION = 2
 
 ## Optical depth of an opaque cloud layer (finite, so that the GPU's float32 extinction does not overflow).
 OPAQUE_OPTICAL_DEPTH = 1e10
@@ -104,7 +112,12 @@ def normalize_settings(settings):
     for key in ('opacity_path', 'molecule_path', 'atom_path', 'cia_path', 'stellar_grid', 'bear_path'):
         if normalized[key] is not None:
             normalized[key] = os.path.abspath(os.path.expanduser(str(normalized[key])))
+    ## (cia_path equal to its default opacity_path/CIA, as restored from setup.txt, need not exist without CIA: a missing
+    ## CIA folder is reported when the model is built.)
+    default_cia = os.path.join(normalized['opacity_path'], 'CIA') if normalized['opacity_path'] is not None else None
     for key in OPACITY_PATH_KEYS:
+        if key == 'cia_path' and normalized[key] == default_cia:
+            continue
         if normalized[key] is not None and not os.path.isdir(normalized[key]):
             raise ValueError(f"bear_settings['{key}'] is not a folder: {normalized[key]}")
     if all(normalized[key] is None for key in OPACITY_PATH_KEYS):
@@ -141,6 +154,12 @@ def select_backend(settings, mode):
                              "'auto' (occultations then use BeAR's Python module).")
         return 'python'
     ext, reason = bu.import_bear_ext()
+    if ext is not None and getattr(ext, 'version', 1) < EXT_VERSION:
+        ext, reason = None, ("chatak's BeAR extension is out of date (version "
+                             f"{getattr(ext, 'version', 1)}, chatak needs {EXT_VERSION}): rebuild it with bear_ext/build.sh")
+        if requested != 'extension' and not _EXT_COMMIT_WARNED:
+            _EXT_COMMIT_WARNED = True
+            warnings.warn(reason + "; using BeAR's Python module meanwhile (slower with clouds or haze).")
     if ext is None or ( settings['use_gpu'] and not ext.cuda ):
         if ext is not None:
             reason = "chatak's BeAR extension was built without CUDA (against a CPU-only BeAR), but use_gpu is True"
@@ -153,6 +172,26 @@ def select_backend(settings, mode):
         warnings.warn(f"chatak's BeAR extension was built against BeAR {ext.bear_commit[:10]}, but BeAR's checkout is "
                       f"at {commit[:10]}: rebuild it (bear_ext/build.sh) after rebuilding BeAR.")
     return 'extension'
+
+
+def merge_wavelength_ranges(ranges):
+    """Sorted, disjoint wavelength ranges [[min, max], ...] (micron) from a (min, max) pair or a list of them;
+    overlapping (or touching) ranges are joined. chatak joins them itself: BeAR's own joining
+    (SpectralGrid::sampleSpectralGrid) keeps two ranges with the same short-wavelength edge as separate ranges, which puts
+    two interleaved sets of grid points in their overlap."""
+    ranges = np.asarray(ranges, dtype=float)
+    if ranges.ndim == 1:
+        ranges = ranges[None, :]
+    if ranges.ndim != 2 or ranges.shape[1] != 2 or len(ranges) == 0 or np.any(ranges[:, 0] <= 0) \
+            or np.any(ranges[:, 1] <= ranges[:, 0]):
+        raise ValueError(f'Wavelength ranges must be (min, max) pairs with 0 < min < max, not {ranges.tolist()}.')
+    merged = []
+    for lo, hi in ranges[np.argsort(ranges[:, 0])]:
+        if merged and lo <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], float(hi))
+        else:
+            merged.append([float(lo), float(hi)])
+    return merged
 
 
 ## Most abundant isotope (mass number) of the elements of BeAR's species (and a few more). An opacity folder matches a
@@ -302,13 +341,17 @@ class BeARSpectralModel(object):
     def __init__(self, mode, pressures, wavelength_boundaries, resolution, settings, line_species, cia=(),
                  rayleigh_species=(), temperature_profile=None, chemistry=None, free_species=(), haze=False,
                  star_effective_temperature=None, verbose=False):
+        ## wavelength_boundaries: (min, max) [micron], or a list of such ranges (e.g., of the instruments sharing this
+        ## model). Overlapping ranges are joined; with chatak's extension, the gaps between the joined ranges are left
+        ## out of the spectral grid (as in BeAR's retrievals), while BeAR's Python module covers min-max.
         if mode not in ('transmission', 'occultation'):
             raise ValueError(f"mode must be 'transmission' or 'occultation', not {mode!r}.")
         self.mode = mode
         self.pressures = np.asarray(pressures, dtype=float)            # bar, ascending
         if np.any(np.diff(self.pressures) <= 0):
             raise ValueError('The pressures must be ascending.')
-        self.wavelength_boundaries = [float(wavelength_boundaries[0]), float(wavelength_boundaries[1])]
+        self.wavelength_ranges = merge_wavelength_ranges(wavelength_boundaries)
+        self.wavelength_boundaries = [self.wavelength_ranges[0][0], self.wavelength_ranges[-1][1]]
         self.resolution = float(resolution)
         self.settings = settings
         self.line_species = list(line_species)
@@ -423,9 +466,8 @@ class BeARSpectralModel(object):
         symbols, folders = [s for s, _ in opacity], [f for _, f in opacity]
         if self.backend == 'extension':
             ext, _ = bu.import_bear_ext()
-            model = ext.TransmissionEngine(bool(self.settings['use_gpu']), self.resolution, self.wavelength_boundaries[0],
-                                           self.wavelength_boundaries[1], self.pressures.size, symbols, folders,
-                                           int(self.settings['nb_omp_processes']))
+            model = ext.TransmissionEngine(bool(self.settings['use_gpu']), self.resolution, self.wavelength_ranges,
+                                           self.pressures.size, symbols, folders, int(self.settings['nb_omp_processes']))
             wavelengths = np.flip(model.wavelengths())
             if self.haze and self.rayleigh_species:
                 ## cross sections of the haze (Rayleigh) species, in BeAR's (wavenumber) order
@@ -454,6 +496,14 @@ class BeARSpectralModel(object):
             engine['star_flux'] = self.stellar_flux(wavelengths)
             engine['model'] = bear.EmissionModel(config, grid, self.pressures.size, 'scm', [], symbols, folders)
         return engine
+
+    @property
+    def wavelength_segments(self):
+        """(min, max) [micron] of the contiguous parts of the model's wavelength grid: the joined wavelength ranges with
+        chatak's extension (no grid points in between), otherwise the full range."""
+        if self.backend == 'extension':
+            return [tuple(r) for r in self.wavelength_ranges]
+        return [tuple(self.wavelength_boundaries)]
 
     @property
     def engine(self):

@@ -159,6 +159,7 @@ class load(object):
         'line_species': [],
         'chemistry_settings': {},
         'bear_settings': {},
+        'share_spectra': True,
     }
 
     def __init__(self, wavelength=None, depth=None, depth_err=None, wav_band=None, res_func=None, priors=None, mode=None,\
@@ -166,7 +167,7 @@ class load(object):
                  cia=None, rayleigh_species=None, resolution='c-k', lbl_line_sampling=None, code=None, petit_vmr=None,\
                  LM_regressors=None, GP_regressors=None, NLM=None, pout=None, pin=None, matern_eps=None, star_effective_temperature=None,\
                  photometric=None, detector_type=None, stellar_weighting=None, chemistry=None, line_species=None,\
-                 chemistry_settings=None, bear_settings=None, verbose=False):
+                 chemistry_settings=None, bear_settings=None, share_spectra=None, verbose=False):
         # Instrument response functions (wav_band [micron], res_func) are optional dicts with instrument names as keys.
         # When provided for an instrument, the forward model is integrated over the response function within each data
         # bin (bin edges are the midpoints between neighbouring wavelengths), following BeAR.
@@ -219,6 +220,16 @@ class load(object):
         #         spectra: 'auto' (default; chatak's compiled BeAR extension if it is built, see bear_ext/build.sh,
         #         otherwise BeAR's Python module), 'extension', or 'python'. Both give the same spectra; the extension
         #         is faster with clouds or haze (no cloud optical-depth array is passed to BeAR's Python module).
+        # share_spectra: if True (default), instruments with the same atmosphere and model settings share one forward
+        #                model spectrum, computed once per likelihood evaluation; each instrument then convolves,
+        #                contaminates (stellar contamination), and bins its part of it. Instruments share a spectrum when
+        #                they have the same model settings (mode, temperature profile, species, clouds, haze, resolution)
+        #                and the same instrument-specific priors, apart from the priors that only act on their own spectrum
+        #                (offset, sigma_w, linear models, GP, stellar contamination). With code='bear', all such
+        #                instruments share one spectrum, whose grid leaves out the gaps between their wavelength ranges
+        #                (with chatak's BeAR extension); with code='petit', only instruments with overlapping wavelength
+        #                ranges share one (a pRT spectrum costs in proportion to its wavelength range). False: one
+        #                spectrum per instrument (the default when restoring a run saved before this option existed).
         # Normal runs save wavelength-space inputs and per-instrument modes.
         # Forward runs only need priors and output location.
         # Model settings (pressure grid, filling/CIA/Rayleigh species, etc.) are saved in setup.txt for every run;
@@ -243,6 +254,7 @@ class load(object):
             'line_species': line_species,
             'chemistry_settings': chemistry_settings,
             'bear_settings': bear_settings,
+            'share_spectra': share_spectra,
         }
         ## BeAR uses volume mixing ratios only (petit_vmr is always True with code='bear').
         if code == 'bear' and petit_vmr is False:
@@ -994,6 +1006,8 @@ class load(object):
                 passed = [key for key, value in passed_setup.items() if value is not None]
                 if len(passed) > 0:
                     raise ValueError(f'When pin is provided, do not pass {", ".join(passed)}; they will be restored from {setup_path}.')
+            ## Runs saved before share_spectra existed had one spectrum per instrument.
+            self.share_spectra = False
             with open(setup_path, 'r') as f:
                 for line in f:
                     line = line.strip()
@@ -1555,10 +1569,73 @@ class load(object):
                              "equilibrium chemistry network; remove them, or give them free abundances with line-* priors.")
         return { sp: [sp] for sp in sorted(needed) }
 
+    ## data_dict entries that define an instrument's model up to its spectrum on the model wavelength grid: instruments
+    ## that share a spectrum (share_spectra) agree on all of them, on the resolution, and on their own priors.
+    _SPECTRUM_SETTINGS = ('petitTrans', 'petitEmiss', 'temperature_profile', 'line_species', 'log_line_species',
+                          'free_line_species', 'filling_species', 'filling_species_weights', 'filling_line_species',
+                          'cloud_species', 'logcloud', 'gray_cloud', 'haze', 'rayleigh_species', 'opacity_mode')
+
+    def _atmosphere_priors(self, ins):
+        ## Names of the instrument-specific priors (with an instrument suffix) of instrument ins, without those that only
+        ## act on its own spectrum after the radiative transfer: offset, sigma_w, linear models (theta), GP, and stellar
+        ## contamination. Any other instrument-specific prior (including non-linear model parameters, which cannot be
+        ## told apart) prevents sharing the spectrum with instruments that do not have the same prior.
+        names = []
+        for pri in self.priors:
+            vec = pri.split('_')
+            if len(vec) == 1 or ins not in vec:
+                continue
+            first = vec[0]
+            if first in ('offset', 'sigma', 'GP') or first.lower().startswith('theta') or \
+                    first in tlse.STELLAR_CONTAMINATION_PRIORS:
+                continue
+            names.append(pri)
+        return tuple(sorted(names))
+
+    def _spectrum_groups(self):
+        ## Instruments sharing one forward-model spectrum: spectrum_group[ins] is the instrument whose model computes it
+        ## (the first of the group), and spectrum_members[leader] lists the instruments of the group (see share_spectra).
+        self.spectrum_group, self.spectrum_members = {}, {}
+        resolution = self.resolution if isinstance(self.resolution, dict) else {}
+        keyed = {}
+        for ins in self.instruments:
+            if self.data_dict[ins]['temperature_profile'] is None:
+                continue
+            if not self.share_spectra:
+                key = ins
+            else:
+                key = (tuple(repr(self.data_dict[ins].get(name, None)) for name in self._SPECTRUM_SETTINGS),
+                       repr(resolution.get(ins, self.resolution)), self._atmosphere_priors(ins))
+            keyed.setdefault(key, []).append(ins)
+
+        for members in keyed.values():
+            if self.code == 'bear':
+                ## One BeAR spectrum: a call costs nearly the same whatever its wavelength range at low resolution, and
+                ## the extension leaves the gaps between the ranges out of the grid.
+                groups = [members]
+            else:
+                ## pRT: a spectrum costs in proportion to its wavelength range, so only overlapping ranges are joined.
+                groups = []
+                for ins in sorted(members, key=lambda name: self.data_dict[name]['wav_min']):
+                    if groups and self.data_dict[ins]['wav_min'] <= max(self.data_dict[m]['wav_max'] for m in groups[-1]):
+                        groups[-1].append(ins)
+                    else:
+                        groups.append([ins])
+            for group in groups:
+                self.spectrum_members[group[0]] = list(group)
+                for ins in group:
+                    self.spectrum_group[ins] = group[0]
+
+        if self.verbose:
+            for leader, group in self.spectrum_members.items():
+                if len(group) > 1:
+                    print(f'Instruments sharing one model spectrum: {", ".join(group)}')
+
     def init_models(self):
         self.models = {}
         self.chemistry_backend = None
         self.chemistry_adapters = {}
+        self._spectrum_groups()
         pressures = np.logspace(self.pressure_range[0], self.pressure_range[1], self.pressure_points)
         if self.chemistry != 'free':
             work_dir = os.path.join(self.pout, 'fastchem') if self.pout is not None else None
@@ -1568,43 +1645,47 @@ class load(object):
             if self.element_ratios:
                 self.chemistry_backend.check_element_ratios(self.element_ratios)
 
-        for i in range( len( self.instruments ) ):
-            ins = self.instruments[i]
-            if self.data_dict[ins]['temperature_profile'] is not None:
-                if self.code == 'petit':
-                    model_functions = {'temperatures': self.data_dict[ins]['temperature_profile_func']}
-                    chemistry_parameters = {}
-                    if self.chemistry != 'free':
-                        ## Equilibrium chemistry: chatak computes the mass fractions and the mean molar mass from the
-                        ## temperature profile (see chemistry.py).
-                        self.chemistry_adapters[ins] = chem.InstrumentChemistry(self.chemistry_backend,
-                                                                                self._chemistry_species_names(ins))
-                        model_functions['mass_fractions'] = chem.prt_mass_fractions
-                        model_functions['mean_molar_masses'] = chem.prt_mean_molar_masses
-                        chemistry_parameters = {'chatak_chemistry': self.chemistry_adapters[ins],
-                                                'chatak_chemistry_parameters': {}}
+        ## One model per group of instruments sharing a spectrum (see _spectrum_groups), used by all its instruments.
+        for ins, group in self.spectrum_members.items():
+            if self.code == 'petit':
+                model_functions = {'temperatures': self.data_dict[ins]['temperature_profile_func']}
+                chemistry_parameters = {}
+                if self.chemistry != 'free':
+                    ## Equilibrium chemistry: chatak computes the mass fractions and the mean molar mass from the
+                    ## temperature profile (see chemistry.py).
+                    self.chemistry_adapters[ins] = chem.InstrumentChemistry(self.chemistry_backend,
+                                                                            self._chemistry_species_names(ins))
+                    model_functions['mass_fractions'] = chem.prt_mass_fractions
+                    model_functions['mean_molar_masses'] = chem.prt_mean_molar_masses
+                    chemistry_parameters = {'chatak_chemistry': self.chemistry_adapters[ins],
+                                            'chatak_chemistry_parameters': {}}
 
-                    with warnings.catch_warnings():
-                        ## pRT's default chemistry parameters are unused when chatak computes the chemistry.
-                        warnings.filterwarnings('ignore', message="model parameter '(co_ratio|carbon_pressure_quench)' is not used")
-                        self.models[ins] = SpectralModel(
-                                                        pressures=pressures,
-                                                        line_species=self.data_dict[ins]['line_species'],
-                                                        rayleigh_species=self.rayleigh_species,
-                                                        gas_continuum_contributors=self.cia,
-                                                        wavelength_boundaries=[self.data_dict[ins]['wav_min'], self.data_dict[ins]['wav_max']],
-                                                        line_opacity_mode=self.data_dict[ins]['opacity_mode'],
-                                                        line_by_line_opacity_sampling=self.lbl_line_sampling,
-                                                        ## Temperature profile function (and chemistry functions)
-                                                        model_functions_map=model_functions,
-                                                        ## Stellar effective temperature
-                                                        star_effective_temperature=self.star_effective_temperature,
-                                                        **chemistry_parameters
-                                                        )
-                elif self.code == 'bear':
-                    self.models[ins] = self._bear_model(ins, pressures)
-                else:
-                    raise NotImplementedError(f"Unsupported code: {self.code}")
+                with warnings.catch_warnings():
+                    ## pRT's default chemistry parameters are unused when chatak computes the chemistry.
+                    warnings.filterwarnings('ignore', message="model parameter '(co_ratio|carbon_pressure_quench)' is not used")
+                    self.models[ins] = SpectralModel(
+                                                    pressures=pressures,
+                                                    line_species=self.data_dict[ins]['line_species'],
+                                                    rayleigh_species=self.rayleigh_species,
+                                                    gas_continuum_contributors=self.cia,
+                                                    wavelength_boundaries=[min(self.data_dict[m]['wav_min'] for m in group),
+                                                                           max(self.data_dict[m]['wav_max'] for m in group)],
+                                                    line_opacity_mode=self.data_dict[ins]['opacity_mode'],
+                                                    line_by_line_opacity_sampling=self.lbl_line_sampling,
+                                                    ## Temperature profile function (and chemistry functions)
+                                                    model_functions_map=model_functions,
+                                                    ## Stellar effective temperature
+                                                    star_effective_temperature=self.star_effective_temperature,
+                                                    **chemistry_parameters
+                                                    )
+            elif self.code == 'bear':
+                self.models[ins] = self._bear_model(ins, pressures, group)
+            else:
+                raise NotImplementedError(f"Unsupported code: {self.code}")
+            for member in group:
+                self.models[member] = self.models[ins]
+                if ins in self.chemistry_adapters:
+                    self.chemistry_adapters[member] = self.chemistry_adapters[ins]
 
         ## Element ratios only change the spectrum directly through the modelled species that contain their element.
         if self.element_ratios:
@@ -1622,8 +1703,10 @@ class load(object):
         if self.chemistry_backend is not None:
             self.chemistry_backend.prepare(pressures=pressures, ranges=self._chemistry_ranges)
 
-    def _bear_model(self, ins, pressures):
-        ## BeAR model of instrument ins (see bear_model.BeARSpectralModel).
+    def _bear_model(self, ins, pressures, group=None):
+        ## BeAR model of instrument ins and the instruments of its group (see bear_model.BeARSpectralModel), which share
+        ## its spectrum.
+        group = [ins] if group is None else group
         adapter = None
         free_species = []
         if self.chemistry != 'free':
@@ -1641,7 +1724,7 @@ class load(object):
         return bear_model.BeARSpectralModel(
             mode='transmission' if self.data_dict[ins]['petitTrans'] else 'occultation',
             pressures=pressures,
-            wavelength_boundaries=[self.data_dict[ins]['wav_min'], self.data_dict[ins]['wav_max']],
+            wavelength_boundaries=[[self.data_dict[m]['wav_min'], self.data_dict[m]['wav_max']] for m in group],
             resolution=self.resolution[ins],
             settings=self.bear_settings,
             line_species=self.data_dict[ins]['line_species'],
@@ -2164,6 +2247,11 @@ class model(object):
         ## native model wavelength grid and then reused.
         self._band_kernels = {}
 
+        ## Spectra of the groups of instruments sharing one (see load.share_spectra), on the model wavelength grid, of the
+        ## current model evaluation; and the part of that grid of each instrument (see native_indices).
+        self._native = {}
+        self._native_slices = {}
+
         ## Instrumental dependence of various parameters
         self.line_inames = {}
         self.cloud_inames = {}
@@ -2607,6 +2695,8 @@ class model(object):
 
         self.modelOK = True
         self.invalid_reason = None
+        ## Spectra on the model wavelength grid of the groups of instruments sharing one (see _native_spectrum).
+        self._native = {}
 
         ## With composition priors, compute the VMRs once (they are the same for all instruments);
         ## invalid compositions (CLR points outside the floor) are rejected without calling the forward model.
@@ -2618,78 +2708,7 @@ class model(object):
             ## We do the calculation ONLY is there is temperature profile available for this instrument. Otherwise the spectrum is simply zeros
             if self.data_dict[ins]['temperature_profile'] is not None:
 
-                if self.data.code == 'petit':
-                    # Alright, we will generate the forward model using petitRADTRANS for this instrument.
-
-                    rst_cm = self._set_model_parameters(ins, parameter_values)
-
-                    ## Band-integrated instruments (response function, photometry, or stellar weighting): pRT computes the
-                    ## spectrum on its native grid and we integrate it over the bins ourselves. Otherwise, pRT rebins.
-                    band_integrate = rebin and self.data_dict[ins]['band_integrate']
-                    prt_rebin = rebin and not band_integrate
-                    ## No instrumental-profile convolution for photometric data (as in BeAR).
-                    prt_convolve = self.convolve and not self.data_dict[ins]['photometric']
-
-                    if prt_rebin:
-                        self.models[ins].model_parameters['rebinned_wavelengths'] = ( self.data.wavelength[ins] * u.micron ).to(u.cm).value
-
-                    # ------ Calculating the spectrum
-                    if self.data_dict[ins]['petitTrans']:
-
-                        ## Stellar contamination parameters (checked before the radiative transfer).
-                        tls_parameters = None
-                        if self.modelOK and self.data_dict[ins]['stellar_contamination']:
-                            tls_parameters = self._stellar_contamination_parameters(ins, parameter_values)
-
-                        if self.modelOK:
-                            forward = self._prt_spectrum(ins, mode='transmission', rebin=prt_rebin, convolve=prt_convolve)
-                        if self.modelOK:
-                            forward_wav_model, forward_spec_model = forward
-                            self.model_spec[ins]['wavelength'] = np.ravel( ( forward_wav_model[0] * u.cm ).to(u.micron).value )
-                            ## pRT returns (1, 1, N) when rebinning and (1, N) otherwise; flatten to (N,).
-                            self.model_spec[ins]['spectrum'] = ( ( np.ravel(forward_spec_model[0]) / rst_cm )**2 ) * 1e6
-
-                            if tls_parameters is not None:
-                                ## Transit light source effect: D_obs = epsilon * D, on the grid of the pRT spectrum
-                                ## (the data bins if pRT rebins, otherwise the native grid, before band integration).
-                                epsilon = self.stellar_contamination.factor(self.model_spec[ins]['wavelength'], **tls_parameters)
-                                self.model_spec[ins]['stellar_contamination'] = {
-                                    'wavelength': np.copy(self.model_spec[ins]['wavelength']), 'epsilon': epsilon }
-                                self.model_spec[ins]['spectrum'] = self.model_spec[ins]['spectrum'] * epsilon
-
-                            if band_integrate:
-                                ## Transit depth averaged over each bin, weighted by the response function (and the stellar spectrum if requested)
-                                kernel = self.get_band_kernel(ins, self.model_spec[ins]['wavelength'])
-                                self.model_spec[ins]['spectrum'] = kernel['normalised'] @ self.model_spec[ins]['spectrum']
-                                self.model_spec[ins]['wavelength'] = np.copy(self.data.wavelength[ins])
-                        else:
-                            self._invalid_model_spectrum(ins)
-
-                    elif self.data_dict[ins]['petitEmiss']:
-                        if self.modelOK:
-                            forward = self._prt_spectrum(ins, mode='emission', rebin=prt_rebin, convolve=prt_convolve, scale=True)
-                        if self.modelOK:
-                            forward_wav_model, forward_spec_model = forward
-                            self.model_spec[ins]['wavelength'] = np.ravel( ( forward_wav_model[0] * u.cm ).to(u.micron).value )
-                            ## pRT returns (1, 1, N) when rebinning and (1, N) otherwise; flatten to (N,).
-                            self.model_spec[ins]['spectrum'] = np.ravel(forward_spec_model[0]) * 1e6
-
-                            if band_integrate:
-                                ## As in BeAR, band-integrate the planet flux and the stellar flux separately and take their ratio:
-                                ##     Fp/Fs = int (Fp/Fs) Fs T w dlambda / int Fs T w dlambda
-                                ## pRT stores the observed stellar flux on the native wavelength grid.
-                                star_flux = np.ravel( self.models[ins].model_parameters['star_observed_spectrum'] )
-                                kernel = self.get_band_kernel(ins, self.model_spec[ins]['wavelength'])
-                                self.model_spec[ins]['spectrum'] = ( kernel['kernel'] @ ( self.model_spec[ins]['spectrum'] * star_flux ) ) / ( kernel['kernel'] @ star_flux )
-                                self.model_spec[ins]['wavelength'] = np.copy(self.data.wavelength[ins])
-                        else:
-                            self._invalid_model_spectrum(ins)
-
-                elif self.data.code == 'bear':
-                    self._bear_forward_model(ins, parameter_values, rebin)
-
-                else:
-                    raise NotImplementedError(f"Unsupported code: {self.data.code}")
+                self._instrument_spectrum(ins, parameter_values, rebin)
 
             else:
                 ## Okay so temperature profile is None, i.e., no planetary model, but we are still fitting a line or a non-linear func, or a GP func
@@ -2735,40 +2754,140 @@ class model(object):
                 self.model_spec[ins]['variances'] = self.data.depth_err[ins] ** 2 + parameter_values['sigma_w_' + ins ] ** 2
 
 
-    def _bear_forward_model(self, ins, parameter_values, rebin):
-        ## BeAR spectrum of instrument ins (transit depth or occultation depth, ppm). With rebin, the spectrum is always
-        ## integrated over the data bins (top-hat without response function; see load.band_integrated).
-        self._set_model_parameters(ins, parameter_values)
-        convolve = self.convolve and not self.data_dict[ins]['photometric']
-        transmission = self.data_dict[ins]['petitTrans']
+    def _native_spectrum(self, leader, parameter_values):
+        ## Spectrum on the model wavelength grid of the group of instruments whose model is that of instrument leader
+        ## (see load._spectrum_groups), computed once per model evaluation. Returns a dict with 'wavelength' (micron,
+        ## ascending), 'value' (pRT: transit radius [cm] or Fp/Fs; BeAR: transit or occultation depth [ppm]),
+        ## 'segments' (contiguous parts of the grid), 'rst_cm', and 'star_flux' (occultations), or None for an invalid
+        ## model (modelOK is then False).
+        rst_cm = self._set_model_parameters(leader, parameter_values)
+        if not self.modelOK:
+            return None
+        dd = self.data_dict[leader]
+        emission = not dd['petitTrans']
+        if self.data.code == 'petit':
+            ## pRT without convolution and rebinning (done per instrument in _instrument_spectrum, with pRT's functions
+            ## and in pRT's order); occultations are scaled to Fp/Fs by pRT.
+            if emission:
+                forward = self._prt_spectrum(leader, mode='emission', rebin=False, convolve=False, scale=True)
+            else:
+                forward = self._prt_spectrum(leader, mode='transmission', rebin=False, convolve=False)
+            if forward is None:
+                return None
+            wavelength = np.ravel(forward[0][0]) * 1e4                    # cm -> micron
+            native = {'wavelength': wavelength, 'value': np.ravel(forward[1][0]), 'rst_cm': rst_cm,
+                      'segments': [(wavelength[0], wavelength[-1])]}
+            if emission:
+                native['star_flux'] = np.ravel(self.models[leader].model_parameters['star_observed_spectrum'])
+        elif self.data.code == 'bear':
+            forward = self._prt_spectrum(leader, convolve=False)
+            if forward is None:
+                return None
+            native = {'wavelength': forward[0], 'value': forward[1], 'rst_cm': rst_cm,
+                      'segments': self.models[leader].wavelength_segments}
+            if emission:
+                native['star_flux'] = self.models[leader].star_flux
+        else:
+            raise NotImplementedError(f"Unsupported code: {self.data.code}")
+        if 'convolve_resolving_power' in self.models[leader].model_parameters:
+            del self.models[leader].model_parameters['convolve_resolving_power']
+        return native
+
+    def native_indices(self, ins):
+        """Indices (slice) of instrument ins in the model wavelength grid of its group's spectrum (the points between
+        its wav_min and wav_max), set by the last model evaluation."""
+        return self._native_slices[ins]
+
+    def _instrument_spectrum(self, ins, parameter_values, rebin):
+        ## Spectrum of instrument ins (model_spec[ins]['wavelength'], ['spectrum']) from the spectrum of its group: the
+        ## instrument's part of it, convolved to its resolving power (if convolve), multiplied by the stellar
+        ## contamination factor (transmission), and, with rebin, binned to the data (pRT's rebinning, or the band
+        ## integration over the data bins; BeAR models are always band-integrated).
+        dd = self.data_dict[ins]
+        leader = self.data.spectrum_group[ins]
+        transmission = dd['petitTrans']
+        petit = self.data.code == 'petit'
 
         tls_parameters = None
-        if self.modelOK and transmission and self.data_dict[ins]['stellar_contamination']:
+        if self.modelOK and transmission and dd['stellar_contamination']:
             tls_parameters = self._stellar_contamination_parameters(ins, parameter_values)
-
-        forward = self._prt_spectrum(ins, convolve=convolve) if self.modelOK else None
-        if not self.modelOK:
+        if self.modelOK and leader not in self._native:
+            self._native[leader] = self._native_spectrum(leader, parameter_values)
+        native = self._native.get(leader, None) if self.modelOK else None
+        if native is None:
             self._invalid_model_spectrum(ins)
             return
+        if self.data.chemistry != 'free' and leader in self.chemistry_profiles:
+            self.chemistry_profiles[ins] = self.chemistry_profiles[leader]
 
-        wavelength, spectrum = forward
+        ## The instrument's part of the grid (and, for the convolution, a margin of 5 resolution elements within the
+        ## contiguous part of the grid that contains it).
+        wavelength, value = native['wavelength'], native['value']
+        lo, hi = dd['wav_min'], dd['wav_max']
+        i0, i1 = np.searchsorted(wavelength, lo, side='left'), np.searchsorted(wavelength, hi, side='right')
+        if not petit:
+            ## BeAR's grid of a range includes the grid points closest to its edges (also just outside of it).
+            if i0 > 0 and abs(wavelength[i0 - 1] - lo) < abs(wavelength[min(i0, wavelength.size - 1)] - lo):
+                i0 -= 1
+            if i1 < wavelength.size and abs(wavelength[i1] - hi) < abs(wavelength[i1 - 1] - hi):
+                i1 += 1
+        if i1 - i0 < 2:
+            raise ValueError(f'The model wavelength grid has fewer than two points in the range of instrument {ins} '
+                             f'({lo}-{hi} micron).')
+        self._native_slices[ins] = slice(i0, i1)
+        resolving_power = None
+        if self.convolve and not dd['photometric']:
+            resolving_power = self.resolving_power if 'FORWARD' in self.data.mode.keys() else self.resolving_power[ins]
+        if resolving_power is None:
+            value = value[i0:i1]
+        else:
+            centre = 0.5 * ( lo + hi )
+            seg_lo, seg_hi = next(( a, b ) for a, b in native['segments'] if a <= centre <= b) \
+                if any(a <= centre <= b for a, b in native['segments']) else ( wavelength[0], wavelength[-1] )
+            pad = 5. / float(resolving_power)
+            ## (the window always contains the instrument's points, which can be just outside of the segment's range)
+            j0 = min(int(np.searchsorted(wavelength, max(lo * ( 1. - pad ), seg_lo), side='left')), i0)
+            j1 = max(int(np.searchsorted(wavelength, min(hi * ( 1. + pad ), seg_hi), side='right')), i1)
+            if petit:
+                convolved = SpectralModel.convolve(input_wavelengths=wavelength[j0:j1] * 1e-4, input_spectrum=value[j0:j1],
+                                                   convolve_resolving_power=resolving_power)
+            else:
+                convolved = bu.convolve_constant_resolution(wavelength[j0:j1], value[j0:j1], resolving_power)
+            value = convolved[i0 - j0:i1 - j0]
+        wavelength = wavelength[i0:i1]
+
+        ## pRT rebins the spectroscopic data that are not band-integrated (response function, photometry, or stellar
+        ## weighting); these are band-integrated below, as all BeAR spectra.
+        band_integrate = rebin and ( not petit or dd['band_integrate'] )
+        if petit and rebin and not dd['band_integrate']:
+            _, value = SpectralModel.rebin_spectrum(input_wavelengths=wavelength * 1e-4, input_spectrum=value,
+                                                    rebinned_wavelengths=np.asarray(self.data.wavelength[ins], dtype=float) * 1e-4)
+            value = np.ravel(value)
+            wavelength = np.copy(self.data.wavelength[ins])
+
+        if transmission:
+            ## pRT gives the transit radius; BeAR the transit depth (ppm)
+            spectrum = ( value / native['rst_cm'] )**2 * 1e6 if petit else value
+            if tls_parameters is not None:
+                ## Transit light source effect, before the band integration.
+                epsilon = self.stellar_contamination.factor(wavelength, **tls_parameters)
+                self.model_spec[ins]['stellar_contamination'] = {'wavelength': np.copy(wavelength), 'epsilon': epsilon}
+                spectrum = spectrum * epsilon
+            if band_integrate:
+                kernel = self.get_band_kernel(ins, wavelength)
+                spectrum = kernel['normalised'] @ spectrum
+                wavelength = np.copy(self.data.wavelength[ins])
+        else:
+            spectrum = value * 1e6 if petit else value
+            if band_integrate:
+                ## Band-integrated planet flux / band-integrated stellar flux (as in BeAR).
+                star_flux = native['star_flux'][i0:i1]
+                kernel = self.get_band_kernel(ins, wavelength)
+                spectrum = ( kernel['kernel'] @ ( spectrum * star_flux ) ) / ( kernel['kernel'] @ star_flux )
+                wavelength = np.copy(self.data.wavelength[ins])
+
         self.model_spec[ins]['wavelength'] = wavelength
         self.model_spec[ins]['spectrum'] = spectrum
-        if tls_parameters is not None:
-            ## Transit light source effect on the native grid, before the band integration.
-            epsilon = self.stellar_contamination.factor(wavelength, **tls_parameters)
-            self.model_spec[ins]['stellar_contamination'] = {'wavelength': np.copy(wavelength), 'epsilon': epsilon}
-            self.model_spec[ins]['spectrum'] = spectrum * epsilon
-
-        if rebin:
-            kernel = self.get_band_kernel(ins, wavelength)
-            if transmission:
-                self.model_spec[ins]['spectrum'] = kernel['normalised'] @ self.model_spec[ins]['spectrum']
-            else:
-                ## Band-integrated planet flux / band-integrated stellar flux (as in BeAR).
-                star_flux = self.models[ins].star_flux
-                self.model_spec[ins]['spectrum'] = ( kernel['kernel'] @ ( self.model_spec[ins]['spectrum'] * star_flux ) ) / ( kernel['kernel'] @ star_flux )
-            self.model_spec[ins]['wavelength'] = np.copy(self.data.wavelength[ins])
 
     def _set_invalid(self, reason):
         ## Mark the current model as invalid (the likelihood rejects it); the reason is reported by forward runs.
@@ -2895,12 +3014,7 @@ class model(object):
         ## Reference pressure
         self.models[ins].model_parameters['reference_pressure'] = parameter_values['refP']
 
-        ## Convolution settings for the model
-        if self.convolve and not self.data_dict[ins]['photometric']:
-            if 'FORWARD' in self.data.mode.keys():
-                self.models[ins].model_parameters['convolve_resolving_power'] = self.resolving_power
-            else:
-                self.models[ins].model_parameters['convolve_resolving_power'] = self.resolving_power[ins]
+        ## (The convolution to the instrument's resolving power is done per instrument, see _instrument_spectrum.)
 
         ## See if the user has provided cloud top pressure
         if self.data_dict[ins]['gray_cloud']:

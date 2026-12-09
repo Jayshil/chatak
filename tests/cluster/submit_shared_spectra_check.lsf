@@ -1,0 +1,30 @@
+#!/bin/bash
+# Shared model spectra (chatak.load's share_spectra) with code='bear' on the GPU (tests/cluster/check_shared_spectra.py):
+# time per likelihood with and without sharing, and the accuracy of both against an R = 100000 model. It rebuilds
+# chatak's BeAR extension first (bear_ext/build.sh, needed after updating chatak: the extension is now version 2), so
+# BeAR must already be built (setup_bear.sh). Results: tests/Analysis/SharedSpectraCheck/summary.txt.
+#
+# Submit from the repository's tests/ folder (edit the queue here, and the environment in cluster/bear_env.sh):
+#     bsub < cluster/submit_shared_spectra_check.lsf
+# To skip the build (extension already rebuilt): BUILD_EXT=0 bsub < cluster/submit_shared_spectra_check.lsf
+#
+#BSUB -J chatak-shared-spectra-check
+#BSUB -q gpudtuspace
+#BSUB -gpu "num=1:mode=exclusive_process"
+#BSUB -n 4
+#BSUB -R "span[hosts=1]"
+#BSUB -R "rusage[mem=8GB]"
+#BSUB -W 2:00
+#BSUB -o chatak-shared-spectra-check_%J.out
+#BSUB -e chatak-shared-spectra-check_%J.err
+
+set -eo pipefail
+
+# Environment (modules, conda, BeAR/opacity/FastChem locations): edit cluster/bear_env.sh
+source /work2/lbuc/japa/Codes/chatak/tests/cluster/bear_env.sh
+
+echo "Host: $(hostname); GPU: $(nvidia-smi --query-gpu=name --format=csv,noheader)"
+if [ "${BUILD_EXT:-1}" = "1" ]; then
+    bash /work2/lbuc/japa/Codes/chatak/bear_ext/build.sh
+fi
+python -u /work2/lbuc/japa/Codes/chatak/tests/cluster/check_shared_spectra.py

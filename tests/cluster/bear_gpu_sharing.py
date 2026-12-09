@@ -83,7 +83,7 @@ def build_model(args):
         ext, reason = bu.import_bear_ext()
         if ext is None:
             raise ImportError(f"chatak's BeAR extension is not available: {reason}")
-        engine = ext.TransmissionEngine(not args.no_gpu, args.resolution, args.wmin, args.wmax, NLEV, symbols, folders, 1)
+        engine = ext.TransmissionEngine(not args.no_gpu, args.resolution, [[args.wmin, args.wmax]], NLEV, symbols, folders, 1)
         grey = None
         if not args.clear:
             grey = np.zeros(NLEV - 1)

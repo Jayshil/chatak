@@ -19,6 +19,7 @@
 
 #include "config/global_config.h"
 #include "spectral_grid/spectral_grid.h"
+#include "observations/observations.h"
 #include "forward_model/transmission/transmission.h"
 #include "CUDA_kernels/data_management_kernels.h"
 
@@ -227,15 +228,15 @@ class ChatakTransmissionModel : public bear::TransmissionModel {
 
 
 
-// BeAR's configuration, spectral grid, and transmission model of one instrument (members are destroyed in reverse
-// order: the model before the grid and the configuration it points to)
+// BeAR's configuration, spectral grid, and transmission model of one or several wavelength ranges (e.g., the instruments
+// that share a spectrum). Members are destroyed in reverse order: the model before the grid and the configuration it
+// points to.
 class TransmissionEngine {
   public:
     TransmissionEngine(
       const bool use_gpu,
       const double resolution,
-      const double wavelength_min,
-      const double wavelength_max,
+      const std::vector<std::vector<double>>& wavelength_ranges,
       const size_t nb_grid_points,
       const std::vector<std::string>& opacity_species_symbol,
       const std::vector<std::string>& opacity_species_folder,
@@ -255,7 +256,28 @@ class TransmissionEngine {
       config->spectral_resolution = resolution;
       config->nb_omp_processes = nb_omp_processes;
 
-      grid = std::make_unique<bear::SpectralGrid>(config.get(), wavelength_min, wavelength_max);
+      if (wavelength_ranges.empty())
+        throw std::invalid_argument("wavelength_ranges must contain at least one (min, max) range");
+
+      //one spectral grid for all ranges, built as in BeAR's retrievals (SpectralGrid::sampleSpectralGrid): overlapping
+      //ranges are joined and the gaps between ranges are left out. The observations only carry their wavelength range
+      //(BeAR's order: longest wavelength first); they have no bands and are discarded after the grid is built.
+      grid = std::make_unique<bear::SpectralGrid>(config.get());
+      {
+        std::vector<bear::Observation> observations;
+        observations.reserve(wavelength_ranges.size());
+
+        for (const auto& range : wavelength_ranges)
+        {
+          if (range.size() != 2 || !(range[0] > 0) || !(range[1] > range[0]))
+            throw std::invalid_argument("each wavelength range must be (min, max) with 0 < min < max [micron]");
+
+          observations.emplace_back(config.get(), grid.get());
+          observations.back().wavelength_edges = {range[1], range[0]};
+        }
+
+        grid->sampleSpectralGrid(observations);
+      }
       model = std::make_unique<ChatakTransmissionModel>(
         config.get(), grid.get(), nb_grid_points, opacity_species_symbol, opacity_species_folder);
     }
@@ -350,14 +372,14 @@ class TransmissionEngine {
 
 PYBIND11_MODULE(_bear_ext, m) {
   m.doc() = "chatak's BeAR extension: BeAR's transmission model with numpy arrays and clouds computed in place.";
-  m.attr("version") = 1;
+  m.attr("version") = 2;
   m.attr("bear_commit") = CHATAK_BEAR_COMMIT;
   m.attr("cuda") = chatak_ext::hasCuda();
 
   py::class_<chatak_ext::TransmissionEngine>(m, "TransmissionEngine")
-    .def(py::init<bool, double, double, double, size_t, const std::vector<std::string>&,
+    .def(py::init<bool, double, const std::vector<std::vector<double>>&, size_t, const std::vector<std::string>&,
                   const std::vector<std::string>&, unsigned int>(),
-         py::arg("use_gpu"), py::arg("resolution"), py::arg("wavelength_min"), py::arg("wavelength_max"),
+         py::arg("use_gpu"), py::arg("resolution"), py::arg("wavelength_ranges"),
          py::arg("nb_grid_points"), py::arg("opacity_species_symbol"), py::arg("opacity_species_folder"),
          py::arg("nb_omp_processes") = 1)
     .def("wavelengths", &chatak_ext::TransmissionEngine::wavelengths,

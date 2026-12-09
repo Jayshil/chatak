@@ -2,7 +2,7 @@
 
 Notes from the work on `code='bear'` after the first cluster runs: why the first GPU retrieval was slow, what was
 measured, what was decided, what was built, and what is still open. File and function names refer to the repository
-as of 2026-12-09.
+as of 2026-12-09 (sections 5-9 updated 2026-12-10).
 
 ---
 
@@ -77,9 +77,9 @@ Results: tests/Analysis/BeARInjection_free_truth-bear_gpu/recovery_summary.txt.
 | Upstream BeAR: accept the cloud array as `py::array_t` (and return numpy) | Worth requesting (with the two bugs above), but not in our hands. Alone it would remove only pybind11's part; BeAR's host copies remain (~1 s per call at R = 1e6 with clouds). |
 | Grid bottom at the cloud top (no cloud array) | Not pursued: user prefers no workarounds. |
 | One shared spectrum for all instruments | Rejected by the user: keep one spectrum per instrument (instruments can have their own atmosphere parameters and resolutions; the gain would be ~20 % after the extension). If profiling shows a repeated per-instrument cost (e.g., FastChem in equilibrium runs), cache that step instead. |
-| Several sampler processes sharing one GPU | Being tested (section 6). |
+| Several sampler processes sharing one GPU | Works with MPS; implemented (section 6). |
 | Own C++/CUDA extension ("Level 2") | Approved and implemented (section 5). |
-| BeAR's own retrieval path (`bear.Retrieval(...).computeLikelihood`) | Planned as a new code mode (section 7). |
+| BeAR's own retrieval path (`bear.Retrieval(...).computeLikelihood`) | Planned as a new code mode (section 8). |
 
 ## 5. chatak's BeAR extension (implemented, transmission only)
 
@@ -119,9 +119,11 @@ building BeAR. Rebuild the extension after every rebuild of BeAR.
 - Laptop (CPU): identical to BeAR's Python module (0 ppm) for clear, deck, haze, deck + haze, a deep deck, and
   FastChem with a deck, through chatak.load / chatak.model (tests/cluster/check_bear_ext.py --no-gpu), and directly
   against `bear.TransmissionModel` with constant and variable gravity.
-- GPU: not yet tested. Job: tests/cluster/submit_bear_ext_check.lsf (builds the extension, then compares the backends
-  on CPU and GPU; results in tests/Analysis/BeARExtCheck/summary.txt). Expected: differences well below 1 ppm
-  (float32) and ~0.5 ms instead of ~18 ms per cloudy spectrum.
+- GPU (V100, tests/cluster/submit_bear_ext_check.lsf): passed. 0 ppm against BeAR's Python module on the GPU, and
+  31-33x faster than the Python module with clouds.
+- Extension version 2 (2026-12-10): the constructor takes a list of wavelength ranges (section 7). chatak treats a
+  version-1 build as missing (falls back to the Python module, with a warning for backend='auto'), so rebuild the
+  extension after updating chatak.
 - tests/Retrieval_bear_injection.py has `--backend auto|extension|python`.
 
 ## 6. Several sampler processes on one GPU
@@ -132,21 +134,90 @@ building BeAR. Rebuild the extension after every rebuild of BeAR.
   processes, so it does not help; spawn only avoids the fork-after-CUDA problem. Threads do not help either: BeAR's
   calls hold the GIL during the conversion. Ways out: MPS (`-gpu "num=1:mode=exclusive_process:mps=yes"`) or
   `mode=shared`.
-- Test: tests/cluster/bear_gpu_sharing.py + submit_bear_gpu_sharing.lsf, submitted three times (exclusive_process,
-  MPS, shared), N = 1, 2, 4, 8 spawned processes, each with its own GPU model. Results pending.
-- If sharing works: allow nthreads > 1 with use_gpu, start the workers with 'spawn', drop `exclusive_process` (or use
-  MPS). Each worker holds its own opacity tables on the GPU (small at R = 2000, a limit at R ~ 1e6). Check how many
-  cores per GPU the queue allows.
+- Test: tests/cluster/bear_gpu_sharing.py + submit_bear_gpu_sharing.lsf (BeAR's Python module, cloud array),
+  N = 1, 2, 4, 8 spawned processes, each with its own GPU model. Results (V100):
+  - `exclusive_process` without MPS: the second process fails ("CUDA-capable device(s) is/are busy or unavailable").
+  - MPS: 6.1x the single-process throughput with 8 processes.
+  - `mode=shared`: 5.8x with 8 processes.
+  `--extension` runs the same test with chatak's extension (`SHARING_ARGS="--extension --calls 2000"`).
+- Implemented: fit accepts nthreads > 1 with use_gpu. The workers start with 'spawn' (LikelihoodPool
+  `start_method`). Before that, `bear_utils.gpu_sharing_problem()` reads the compute mode with nvidia-smi and
+  refuses `Prohibited`, and `Exclusive_Process` unless MPS runs (`CUDA_MPS_PIPE_DIRECTORY` set or an
+  `nvidia-cuda-mps` process). submit_bear_retrievals_gpu.lsf now asks for
+  `-gpu "num=1:mode=exclusive_process:mps=yes"` and `-n 8`.
+- Each worker holds its own opacity tables on the GPU: small at R = 2000, a limit at R ~ 1e6.
 
-## 7. Planned: `code='bear-native'` (BeAR's own retrieval path)
+### Where the time goes in the GPU retrievals
 
-- New code mode (name to be decided) that uses `bear.Retrieval(config, TransmissionModelConfig, observations,
-  priors).computeLikelihood(params)` whatever the data, with chatak's front end, priors and sampler (chatak passes
-  only physical parameter values, so all chatak prior types are kept). Everything is computed on the GPU.
-- Joint fits: per-instrument choice of route (e.g. `bear_route={'NIRSpec': 'chatak'}`). Suggested implementation of
-  the chatak route inside bear-native: a second `Retrieval` with only those instruments returns their binned spectra
-  (`computeModel`), and chatak adds its own noise model (offsets, jitter, LM/NLM, GP). The atmosphere is then the same
-  for all instruments. (Check that `computeModel` runs on the GPU.)
+- Free chemistry: 1.48 M likelihood calls in 1.56 h = 3.8 ms per call: 4 spectra x ~0.7 ms on the GPU, ~1 ms of
+  chatak Python per call, and dynesty's own bookkeeping. Shared spectra (section 7) and several workers (above)
+  address the first two.
+- Equilibrium chemistry: ~0.67 s per call, almost all FastChem on the CPU (laptop: mean 262 ms over the prior, tail
+  up to 1.8 s, slowest at logZ 2-3; the cluster cores are ~2.5x slower). chatak already computes the chemistry once
+  for all instruments. bear-native would not help (BeAR calls the same FastChem on the CPU). Ways out: several
+  workers (MPS), chatak's FastChem grid mode, or a smaller FastChem network.
+
+### Bimodal posteriors (free retrieval)
+
+- Cause: the grey deck snaps to the pressure levels (100 levels over 8 dex = 0.081 dex). Two modes: deck top at
+  log P = -2.929 with refP -2.00 (truth), and -2.848 with refP -1.92 and abundances 0.06 dex lower; max lnL -2104.29
+  against -2104.09.
+- pRT does the same (opacity += 1e99 at the levels with P > ctp), and so does BeAR's own grey cloud (index-based,
+  `cloudPosition`, on CPU and GPU). Not a chatak bug. To confirm: BeAR seems to make the layer containing the cloud
+  top cloudy, while chatak and pRT leave it clear (matters for bear-native).
+
+## 7. One spectrum shared by several instruments (implemented)
+
+- Setting: `load(..., share_spectra=True)` (default). Instruments whose atmosphere is the same share one model
+  spectrum, which is then cut, convolved and binned for each instrument. Older setup.txt files (without the key)
+  restore with sharing off, so old runs reproduce exactly.
+- Grouping (`load._spectrum_groups`): instruments are in one group when the spectrum settings (`_SPECTRUM_SETTINGS`:
+  T-P profile, species, clouds, haze, opacity mode, ...), the resolution and the instrument-specific atmosphere
+  priors are the same. Priors that do not change the spectrum (offset, sigma, GP, theta, stellar contamination) are
+  ignored. pRT: the group is split further into sets with overlapping wavelength ranges (pRT computes one continuous
+  range, so a gap costs time). BeAR: one group per key, whatever the ranges, because the extension computes only on
+  the requested ranges (`SpectralGrid::sampleSpectralGrid`).
+- `model._native_spectrum` computes the group's spectrum once per likelihood call; `model._instrument_spectrum`
+  cuts the instrument's part (BeAR: plus the grid points closest to the edges), convolves it (padding 5/R inside the
+  containing range), rebins it (pRT), converts it (transmission: (R/R*)^2 in ppm, then stellar contamination;
+  occultation: Fp/Fs) and applies the band kernel. Stellar contamination stays per instrument.
+- BeAR extension v2: `TransmissionEngine(use_gpu, resolution, wavelength_ranges, ...)`. chatak merges the ranges
+  first (`bear_model.merge_wavelength_ranges`), because BeAR does not join ranges that start at the same
+  wavelength (strict `<`) and then builds two interleaved point sets. Candidate for an upstream report.
+- Validation (laptop, CPU, against the code before this change):
+  - share_spectra=False: identical (0 ppm) for both codes, binned, unbinned and convolved.
+  - pRT, shared: binned and unbinned identical; convolved spectra differ by up to 0.55 ppm at the edges;
+    occultations by 4e-5 ppm. 251 -> 155 ms per likelihood (4 NIRCam modes).
+  - BeAR, shared: identical when the ranges do not overlap. Where ranges are joined, the grid points move, and the
+    spectra differ by up to ~430 ppm, within the opacity-sampling noise (next point).
+  - BeAR timing (CPU): free 14 -> 9 ms, eq 17 -> 11 ms per likelihood.
+  - Forward mode, contribution spectra (`plots.contribution_spectra`), spawn pickling and restoring: checked.
+- Opacity sampling noise: at R = 2000, BeAR's binned NIRCam spectra differ from R = 20,000 by 40-80 ppm rms (up to
+  300 ppm), well above the data errors. The shared spectrum is as accurate or slightly better (F322W2: 68 against
+  75 ppm rms). For real data, use a higher model resolution. Cluster check:
+  tests/cluster/check_shared_spectra.py + submit_shared_spectra_check.lsf (rebuilds the extension; times both
+  settings on the GPU at R = 2000 and 20,000 and compares them with R = 100,000; summary in
+  tests/Analysis/SharedSpectraCheck/summary.txt). Results pending.
+- NIRCam ranges, for reference: F150W2-F322 and F150W2-F444 are both short-wavelength data at ~0.99-2.02 um,
+  F322W2 is 2.39-4.09 um, F444W 3.82-5.02 um. pRT makes two groups; BeAR one spectrum with a 2.02-2.39 um gap.
+
+## 8. Planned: `code='bear-native'` (BeAR's own retrieval path)
+
+- Decided (2026-12-10): `code='bear-native'` uses BeAR's `Retrieval` with chatak's front end, priors and sampler
+  (chatak passes only physical parameter values, so all chatak prior types are kept). Two routes, chosen with
+  `bear_settings['likelihood']`:
+  - `'chatak'` (default, route M): BeAR's `computeModel` returns the binned spectra (one spectrum, binned per
+    observation on the GPU); chatak adds its own noise model (offsets, jitter, LM/NLM, GP).
+  - `'bear'` (route L): BeAR's `computeLikelihood`; only BeAR's noise model (one global error inflation, offsets).
+- First version: transmission only; refP fixed (rprs fitted); an H2/He ratio other than BeAR's solar H2He raises an
+  error; unsupported features raise errors at load time.
+- Stellar contamination: BeAR's module (proposed). Same Rackham formula as chatak, applied before binning on the
+  GPU; dT_fac = Tfac - Tphot, dT_spot = Tphot - Tspot. One parameter set per model, so no per-instrument
+  contamination priors.
+- T-P: BeAR's `cubicbspline` (Boost interpolating spline through >= 5 points, absolute temperatures, index 0 at
+  the bottom) matches chatak's `tcs` except at the end conditions; `poly` with degree 1 is close to `tls`.
+- FastChem: BeAR's C/O moves C, chatak's moves O; translate with an "O/H" ratio. BeAR rejects non-converged FastChem
+  results, chatak keeps them.
 - Feature inventory against BeAR's modules:
 
 | chatak feature | BeAR native path |
@@ -155,10 +226,11 @@ building BeAR. Rebuild the extension after every rebuild of BeAR.
 | FastChem logZ, C/O | yes: eq |
 | logPquench, element ratios | no |
 | T-P isothermal, Guillot, Madhusudhan-Seager | yes (check conventions) |
-| T-P isosurf, powerlaw, tgrad, tcs, tls | no (BeAR has B-spline, PCHIP, polynomial, Milne) |
-| Grey deck (ctp) | yes: grey cloud model |
+| T-P tcs, tls | close: cubicbspline (end conditions differ), poly degree 1 |
+| T-P isosurf, powerlaw, tgrad | no (BeAR has PCHIP, Milne) |
+| Grey deck (ctp) | yes: grey cloud model (layer convention to check) |
 | Haze (hazefac x Rayleigh) | no (power_law cloud is different physics) |
-| Stellar contamination | yes: module with temperature offsets (convert chatak's absolute Tspot/Tfac) |
+| Stellar contamination | yes: module with temperature offsets (convert chatak's absolute Tspot/Tfac); one set for all instruments |
 | Mass fit, Rp, Rs | yes, by translation (g = GM/Rp^2) |
 | Free refP | no: BeAR's reference pressure is fixed in the config |
 | Instrument offsets | yes: shift_const |
@@ -171,7 +243,7 @@ building BeAR. Rebuild the extension after every rebuild of BeAR.
   large optical depth, bottom of the grid); offset_<ins> -> shift_const; Tspot, Tfac -> offsets from Tphot.
 - Confirm that BeAR does not apply prior bounds inside `computeLikelihood`.
 
-## 8. Planned: ground-based high resolution
+## 9. Planned: ground-based high resolution
 
 - In bear-native first (BeAR has high-resolution observations, model transforms, GPU likelihood kernels, velocity and
   phase-resolved broadening modules).
@@ -181,20 +253,20 @@ building BeAR. Rebuild the extension after every rebuild of BeAR.
   10-100x slower than bear-native.
 - Design the high-resolution data format and front end once, for all codes.
 
-## 9. Order of work
+## 10. Order of work
 
-1. GPU sharing test (results pending).
-2. Extension GPU check (results pending); then rerun the GPU retrieval with the extension (and several workers, if
-   sharing works).
+1. Done: GPU sharing test (MPS works); nthreads > 1 with use_gpu implemented.
+2. Done: extension GPU check (passed). Done: shared spectra (cluster check pending). Next: rerun the GPU retrievals
+   with the v2 extension, shared spectra and several workers.
 3. Occultations in the extension (subclass of EmissionModel), after transmission is validated.
-4. bear-native for low resolution, compared against code='bear'.
+4. bear-native for low resolution (both routes), compared against code='bear'. In progress.
 5. High-resolution data format and front end; high resolution in bear-native.
 6. Code-independent high-resolution module for petit and bear.
 
-Other open items: report the two BeAR bugs and the numpy-buffer request upstream; the 6.79 ppm GPU-CPU difference of
+Other open items: report the two BeAR bugs (and the sampleSpectralGrid merge quirk, section 7) and the numpy-buffer request upstream; the 6.79 ppm GPU-CPU difference of
 the occultation check; the pRT Chrome error in the occultation/spot comparisons of tests/Check_bear.py.
 
-## 10. Installing with pip (question for later)
+## 11. Installing with pip (question for later)
 
 Goal: `pip install chatak`, with a simple build of the extension. Constraint: the extension depends on the user's own
 BeAR build (static libraries, CUDA version, GPU architecture), and BeAR is not pip-installable, so the extension
@@ -212,12 +284,13 @@ BeAR), the user builds the extension with one command. To be implemented after t
 - chatak fetches and builds BeAR itself: long and fragile installs (CUDA, Fortran).
 - If BeAR upstream accepts numpy buffers (and a grey-cloud input), the extension may no longer be needed.
 
-## 11. Files from this work
+## 12. Files from this work
 
 - chatak/bear_model.py (backends, cloud terms, EmissionModel occultations), chatak/bear_utils.py
-  (import_bear_ext, bear_checkout_commit), chatak/chatak.py (bear_settings documentation).
+  (import_bear_ext, bear_checkout_commit, gpu_sharing_problem), chatak/chatak.py (bear_settings documentation).
 - bear_ext/ (extension sources and build).
 - tests/cluster/: bear_cloud_timing.py (cloud-array timing; `--clear-only`, `--wmin`, `--wmax`),
-  bear_occultation_debug.py, bear_gpu_sharing.py + submit_bear_gpu_sharing.lsf, check_bear_ext.py +
+  bear_occultation_debug.py, bear_gpu_sharing.py (`--extension`) + submit_bear_gpu_sharing.lsf,
+  check_shared_spectra.py + submit_shared_spectra_check.lsf, check_bear_ext.py +
   submit_bear_ext_check.lsf, setup_bear.sh (builds the extension), bear_install.py.
 - tests/Retrieval_bear_injection.py (`--backend`).

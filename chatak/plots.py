@@ -447,9 +447,11 @@ def contribution_spectra(mod, instrument, parameter_values, species=None, mode='
     emission = bool(dd['petitEmiss'])
     wavelength = np.copy(mod.model_spec[instrument]['wavelength'])
     total = np.copy(mod.model_spec[instrument]['spectrum'])
+    ## The model may compute the spectrum of several instruments at once (share_spectra): keep the instrument's part.
+    part = mod.native_indices(instrument)
     if mod.data.code == 'bear':
         return _bear_contribution_spectra(mod, instrument, prt, dd, wavelength, total, species, mode, include_continuum,
-                                          return_baseline)
+                                          return_baseline, part)
     rst_cm = ( parameter_values['rst'] * u.R_sun ).to(u.cm).value
 
     full = prt.mass_fractions
@@ -482,7 +484,7 @@ def contribution_spectra(mod, instrument, parameter_values, species=None, mode='
                 _, spectrum, _ = prt.calculate_emission_spectrum(**pars)
             else:
                 _, spectrum, _ = prt.calculate_transmission_spectrum(**pars)
-        spectrum = np.ravel(spectrum)
+        spectrum = np.ravel(spectrum)[part]
         return spectrum if emission else ( spectrum / rst_cm )**2 * 1e6
 
     has_cia = len(prt.gas_continuum_contributors) > 0
@@ -525,7 +527,7 @@ def contribution_spectra(mod, instrument, parameter_values, species=None, mode='
 
 
 def _bear_contribution_spectra(mod, instrument, bear, dd, wavelength, total, species, mode, include_continuum,
-                               return_baseline):
+                               return_baseline, part=slice(None)):
     ## contribution_spectra for BeAR models: the spectrum is re-computed with the last atmosphere and the VMRs of the
     ## removed line species set to zero (the mean molecular weight is kept, see BeARSpectralModel).
     full = bear.last['vmr']
@@ -545,7 +547,7 @@ def _bear_contribution_spectra(mod, instrument, bear, dd, wavelength, total, spe
         with warnings.catch_warnings():
             warnings.simplefilter('ignore')
             _, spectrum = bear.calculate_spectrum(vmr=vmr, cia=cia, rayleigh=rayleigh, cloud=cloud)
-        return spectrum
+        return spectrum[part]
 
     has_cia = len(bear.cia) > 0
     has_rayleigh = len(bear.rayleigh_species) > 0
