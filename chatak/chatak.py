@@ -44,6 +44,7 @@ from . import stellar_contamination as tlse
 from . import bear_utils as bu
 from . import bear_model
 from . import bear_native
+from . import clouds
 
 log2pi = np.log(2. * np.pi)  # ln(2*pi)
 
@@ -193,6 +194,12 @@ class load(object):
         #            number ratio X/Y by changing X (CtoO changes O, as in pRT's table); see chemistry.py.
         #            line-* priors on top of equilibrium chemistry impose free (vertically constant) abundances of these
         #            species (hybrid chemistry; VMRs if petit_vmr, otherwise mass fractions).
+        # Clouds: a ctp prior (cloud top pressure, bar) alone is an opaque gray deck (opaque below ctp). With a tauc prior
+        #         (the cloud's total vertical optical depth; e.g., loguniform 1e-5 to 1e3: the slant path in transmission is
+        #         ~50-100 times longer), the deck is finite: it ends at a cbp prior (bottom pressure, bar, > ctp) or after
+        #         a cth prior (thickness in scale heights: bottom = ctp * exp(cth)), or one scale height below ctp without
+        #         either. Its optical depth is shared equally by the whole layers of the pressure grid between top and
+        #         bottom, as in BeAR's grey cloud model, in all codes (see clouds.py). Instrument suffixes as for ctp.
         # line_species: species with line opacities whose abundances come from the equilibrium chemistry (e.g.,
         #               ['H2O', 'CO', 'CO2', 'CH4']); only used with equilibrium chemistry.
         # chemistry_settings: FastChem settings (see chemistry.FASTCHEM_DEFAULTS), e.g., {'mode': 'direct' or 'grid',
@@ -230,8 +237,9 @@ class load(object):
         #       models) or 'bear' (BeAR's likelihood: offsets, and sigma_w only with one instrument). Transmission only,
         #       with a fixed refP, isothermal, tcs, or tls temperature profiles, free chemistry with H2 and He in BeAR's
         #       solar ratio (filling_species = {'H2': 0.5, 'He': 0.085114}) or FastChem (direct mode, gas phase, no
-        #       quenching or free species), a grey cloud deck (ctp), and stellar contamination priors without instrument
-        #       suffixes; no haze, response functions, photometry, or convolution yet.
+        #       quenching or free species), a grey cloud deck (ctp; finite with tauc and cbp or cth), and stellar
+        #       contamination priors without instrument suffixes; no haze, response functions, photometry, or convolution
+        #       yet.
         # share_spectra: if True (default), instruments with the same atmosphere and model settings share one forward
         #                model spectrum, computed once per likelihood evaluation; each instrument then convolves,
         #                contaminates (stellar contamination), and bins its part of it. Instruments share a spectrum when
@@ -1178,6 +1186,10 @@ class load(object):
             self.data_dict[ self.instruments[i] ]['cloud_species'] = []
             self.data_dict[ self.instruments[i] ]['logcloud'] = False
             self.data_dict[ self.instruments[i] ]['gray_cloud'] = False
+            ### Finite gray deck (see clouds.py): tauc prior (cloud_tau), and the bottom from a cbp or cth prior
+            ### (cloud_bottom: 'cbp', 'cth', or None for one scale height).
+            self.data_dict[ self.instruments[i] ]['cloud_tau'] = False
+            self.data_dict[ self.instruments[i] ]['cloud_bottom'] = None
             self.data_dict[ self.instruments[i] ]['haze'] = False
 
             ### Stellar contamination (transit light source effect) by unocculted spots and/or faculae
@@ -1398,6 +1410,19 @@ class load(object):
                         if self.verbose:
                             print(f"Adding a gray cloud deck for instrument {self.instruments[i]}.")
 
+                if pri.split('_')[0].lower() in ('tauc', 'cbp', 'cth'):
+                    ## Finite gray deck: total vertical optical depth (tauc) and bottom (cbp: pressure; cth: thickness in
+                    ## scale heights), see clouds.py.
+                    if ( self.instruments[i] in pri.split('_') ) or ( len(pri.split('_')) == 1 ):
+                        name = pri.split('_')[0].lower()
+                        if name == 'tauc':
+                            self.data_dict[ self.instruments[i] ]['cloud_tau'] = True
+                        elif self.data_dict[ self.instruments[i] ]['cloud_bottom'] not in (None, name):
+                            raise ValueError(f'Give the cloud bottom of instrument {self.instruments[i]} either as a '
+                                             'pressure (cbp) or as a thickness in scale heights (cth), not both.')
+                        else:
+                            self.data_dict[ self.instruments[i] ]['cloud_bottom'] = name
+
                 if pri[0:7].lower() == 'hazefac':
                     ## This means that the prior is for a haze factor (scaled Rayleight scattering).
                     if ( self.instruments[i] in pri.split('_') ) or ( len(pri.split('_')) == 1 ):
@@ -1431,6 +1456,16 @@ class load(object):
                     if ( self.instruments[i] in species.split('_') ) or ( len(species.split('_')) == 1 ):
                         self.data_dict[ self.instruments[i] ]['line_species'].append(species + resolution)
                         self.data_dict[ self.instruments[i] ]['filling_line_species'].append(species + resolution)
+
+        # A finite gray deck needs ctp (its top) and tauc (its optical depth); cbp or cth (its bottom) are optional.
+        for ins in self.instruments:
+            dd = self.data_dict[ins]
+            if dd['cloud_tau'] and not dd['gray_cloud']:
+                raise ValueError(f'A tauc prior (finite gray cloud deck) needs a ctp prior (cloud top pressure) for '
+                                 f'instrument {ins}.')
+            if dd['cloud_bottom'] is not None and not dd['cloud_tau']:
+                raise ValueError(f"A {dd['cloud_bottom']} prior (bottom of a finite gray cloud deck) needs a tauc prior "
+                                 f"(the cloud's optical depth) for instrument {ins}; without tauc, ctp is an opaque deck.")
 
         # The isothermal profile with a surface needs both Tatm and Tsurf priors.
         for ins in self.instruments:
@@ -1590,7 +1625,8 @@ class load(object):
     ## that share a spectrum (share_spectra) agree on all of them, on the resolution, and on their own priors.
     _SPECTRUM_SETTINGS = ('petitTrans', 'petitEmiss', 'temperature_profile', 'line_species', 'log_line_species',
                           'free_line_species', 'filling_species', 'filling_species_weights', 'filling_line_species',
-                          'cloud_species', 'logcloud', 'gray_cloud', 'haze', 'rayleigh_species', 'opacity_mode')
+                          'cloud_species', 'logcloud', 'gray_cloud', 'cloud_tau', 'cloud_bottom', 'haze',
+                          'rayleigh_species', 'opacity_mode')
 
     def _atmosphere_priors(self, ins):
         ## Names of the instrument-specific priors (with an instrument suffix) of instrument ins, without those that only
@@ -2295,6 +2331,7 @@ class model(object):
         #self.rayleigh_inames = {}        ### Commenting this out, because we are providing Rayleigh species differently.
         self.tp_inames = {}
         self.ctp_inames = {}
+        self.tauc_inames, self.cbp_inames, self.cth_inames = {}, {}, {}     # finite gray deck (clouds.py)
         self.haze_inames = {}
         self.lm_inames = {}
         self.chem_inames = { name: {} for name in list(chem.EQUILIBRIUM_PRIORS) + list(getattr(self.data, 'element_ratios', [])) }
@@ -2310,7 +2347,8 @@ class model(object):
                           ('tint', self.tp_inames), ('log10p1', self.tp_inames), ('alpha', self.tp_inames),
                           ('tgrad', self.tp_inames), ('tcs', self.tp_inames), ('tls', self.tp_inames),
                           ('tatm', self.tp_inames), ('tsurf', self.tp_inames),
-                          ('hazefac', self.haze_inames), ('ctp', self.ctp_inames)]
+                          ('hazefac', self.haze_inames), ('ctp', self.ctp_inames), ('tauc', self.tauc_inames),
+                          ('cbp', self.cbp_inames), ('cth', self.cth_inames)]
 
         ## Abundance profiles of the last model of each instrument (equilibrium chemistry only).
         self.chemistry_profiles = {}
@@ -3073,6 +3111,22 @@ class model(object):
             vmr[base] = ones * np.ravel(w) * mmw / self._molar_masses[base]
         return {'pressures': pressures, 'temperatures': ones * np.ravel(m.temperatures), 'vmr': vmr, 'mmw': mmw}
 
+    def gray_cloud_deck(self, ins, parameter_values):
+        ## Finite gray deck of instrument ins: (top [bar], bottom [bar], total vertical optical depth), or None for an
+        ## opaque deck (no tauc prior) or no deck. Marks the model invalid (and returns None) for invalid parameters.
+        dd = self.data_dict[ins]
+        if not ( dd['gray_cloud'] and dd['cloud_tau'] ):
+            return None
+        ctp = float(parameter_values['ctp' + self.ctp_inames[ins]])
+        tauc = float(parameter_values['tauc' + self.tauc_inames[ins]])
+        cbp = float(parameter_values['cbp' + self.cbp_inames[ins]]) if dd['cloud_bottom'] == 'cbp' else None
+        cth = float(parameter_values['cth' + self.cth_inames[ins]]) if dd['cloud_bottom'] == 'cth' else None
+        reason = clouds.check_cloud(ctp, tauc, cbp=cbp, cth=cth)
+        if reason is not None:
+            self._set_invalid(reason)
+            return None
+        return ctp, clouds.cloud_bottom_pressure(ctp, cbp=cbp, cth=cth), tauc
+
     def _set_model_parameters(self, ins, parameter_values):
         ## Set the pRT model parameters of instrument ins (abundances, planet, clouds, temperature profile) from the
         ## parameter values; sets modelOK to False for invalid free abundances. Returns the stellar radius in cm.
@@ -3104,9 +3158,20 @@ class model(object):
 
         ## (The convolution to the instrument's resolving power is done per instrument, see _instrument_spectrum.)
 
-        ## See if the user has provided cloud top pressure
+        ## Gray cloud deck: opaque below ctp, or finite (tauc; see clouds.py)
         if self.data_dict[ins]['gray_cloud']:
-            self.models[ins].model_parameters['opaque_cloud_top_pressure'] = parameter_values['ctp' + self.ctp_inames[ins]]
+            deck = self.gray_cloud_deck(ins, parameter_values)
+            if not self.data_dict[ins]['cloud_tau']:
+                self.models[ins].model_parameters['opaque_cloud_top_pressure'] = parameter_values['ctp' + self.ctp_inames[ins]]
+            elif deck is None:
+                pass                                    # invalid deck parameters: the model is marked invalid
+            elif self.data.code == 'bear':
+                self.models[ins].model_parameters['opaque_cloud_top_pressure'] = None
+                self.models[ins].model_parameters['gray_cloud'] = deck
+            else:
+                self.models[ins].model_parameters['opaque_cloud_top_pressure'] = None
+                self.models[ins].model_parameters['additional_absorption_opacities_function'] = \
+                    clouds.GrayCloudOpacity(*deck, gravity=self.models[ins].model_parameters['reference_gravity'])
 
         ## Setting the parameters for haze factor
         if self.data_dict[ins]['haze']:

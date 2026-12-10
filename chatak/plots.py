@@ -34,6 +34,7 @@ from tqdm import tqdm
 
 from . import chemistry as chem
 from . import composition
+from . import clouds
 from . import bear_utils as bu
 
 __all__ = ['ForwardPlots', 'RetrievalPlots', 'STYLE', 'PALETTE', 'use_style', 'styled', 'bin_spectrum',
@@ -326,6 +327,7 @@ _PLAIN_LABELS = {
     'log10P2': r'$\log_{10} P_2$', 'log10P3': r'$\log_{10} P_3$', 'log10Pset': r'$\log_{10} P_{\rm set}$', 'Tref': r'$T_{\rm ref}$ [K]',
     'Tbottom': r'$T_{\rm bottom}$ [K]', 'Ptop': r'$P_{\rm top}$ [bar]',
     'refP': r'$P_{\rm ref}$ [bar]', 'ctp': r'$P_{\rm cloud}$ [bar]', 'hazefac': r'$f_{\rm haze}$',
+    'tauc': r'$\tau_{\rm cloud}$', 'cbp': r'$P_{\rm cloud,\,bottom}$ [bar]', 'cth': r'$\Delta_{\rm cloud}$ [$H$]',
     'rprs': r'$R_{\rm p}/R_\star$', 'rst': r'$R_\star$ [$R_\odot$]', 'mp': r'$M_{\rm p}$ [$M_\oplus$]',
     'surfgrav': r'$g$ [cm s$^{-2}$]', 'logZ': '[M/H]', 'CtoO': 'C/O', 'logPquench': r'$\log_{10} P_{\rm quench}$ [bar]',
     'fmetal': r'$f_{\rm metal}$', 'MMW': r'$\mu$ [amu]',
@@ -481,6 +483,7 @@ def contribution_spectra(mod, instrument, parameter_values, species=None, mode='
         pars = dict(params)
         if not cloud:
             pars['opaque_cloud_top_pressure'] = None
+            pars['additional_absorption_opacities_function'] = None      # finite gray deck (clouds.py)
         with _continuum(prt, cia, rayleigh), warnings.catch_warnings():
             warnings.simplefilter('ignore')
             if emission:
@@ -492,7 +495,8 @@ def contribution_spectra(mod, instrument, parameter_values, species=None, mode='
 
     has_cia = len(prt.gas_continuum_contributors) > 0
     has_rayleigh = len(prt.rayleigh_species) > 0
-    has_cloud = params.get('opaque_cloud_top_pressure', None) is not None
+    has_cloud = any(params.get(key, None) is not None for key in
+                    ('opaque_cloud_top_pressure', 'additional_absorption_opacities_function', 'gray_cloud'))
     rayleigh_name = 'Rayleigh + haze' if dd['haze'] else 'Rayleigh'
     everything = set(line_species)
 
@@ -554,7 +558,8 @@ def _bear_contribution_spectra(mod, instrument, bear, dd, wavelength, total, spe
 
     has_cia = len(bear.cia) > 0
     has_rayleigh = len(bear.rayleigh_species) > 0
-    has_cloud = params.get('opaque_cloud_top_pressure', None) is not None
+    has_cloud = any(params.get(key, None) is not None for key in
+                    ('opaque_cloud_top_pressure', 'additional_absorption_opacities_function', 'gray_cloud'))
     rayleigh_name = 'Rayleigh + haze' if dd['haze'] else 'Rayleigh'
     everything = set(line_species)
 
@@ -603,10 +608,23 @@ def _line_species(data):
     return out
 
 
+def _cloud_bottom(data, model, ins, values):
+    ## Bottom pressure [bar] of instrument ins's finite gray deck for the parameter values, or None (opaque or no deck).
+    dd = data.data_dict[ins]
+    if not ( dd['gray_cloud'] and dd.get('cloud_tau', False) ):
+        return None
+    ctp = values['ctp' + model.ctp_inames[ins]]
+    bottom = dd.get('cloud_bottom', None)
+    cbp = values['cbp' + model.cbp_inames[ins]] if bottom == 'cbp' else None
+    cth = values['cth' + model.cth_inames[ins]] if bottom == 'cth' else None
+    return clouds.cloud_bottom_pressure(ctp, cbp=cbp, cth=cth)
+
+
 def _atmosphere_figure(profiles, species, colors, quantile_models=True, nrandom=50, rng=None, cloud_top=None,
-                       width_ratios=(2.5, 1.), xlim=None, figsize=None):
+                       width_ratios=(2.5, 1.), xlim=None, figsize=None, cloud_bottom=None):
     ## Mixing ratios (left) and temperature (right) as a function of pressure. profiles has 'pressures' (nl,),
-    ## 'temperatures' (n, nl), and 'vmr' {species: (n, nl)}; cloud_top (bar) is drawn as a horizontal line.
+    ## 'temperatures' (n, nl), and 'vmr' {species: (n, nl)}; cloud_top (bar) is drawn as a horizontal line, and a
+    ## finite deck (cloud_bottom, bar) as a shaded band between its top and bottom.
     pressures = profiles['pressures']
     figsize = (WIDTH, 0.52 * WIDTH) if figsize is None else figsize
     fig = plt.figure(figsize=figsize)
@@ -634,8 +652,14 @@ def _atmosphere_figure(profiles, species, colors, quantile_models=True, nrandom=
     if cloud_top is not None:
         for ax in (ax_vmr, ax_t):
             ax.axhline(cloud_top, color=MUTED, ls=(0, (6, 2, 1, 2)), lw=1.0, zorder=1)
-        handles.append(Line2D([], [], color=MUTED, ls=(0, (6, 2, 1, 2)), lw=1.0))
-        labels.append('Cloud top')
+            if cloud_bottom is not None:
+                ax.axhspan(cloud_top, cloud_bottom, color=MUTED, alpha=0.15, lw=0, zorder=0)
+        if cloud_bottom is None:
+            handles.append(Line2D([], [], color=MUTED, ls=(0, (6, 2, 1, 2)), lw=1.0))
+            labels.append('Cloud top')
+        else:
+            handles.append(Patch(facecolor=MUTED, alpha=0.3, edgecolor=MUTED, ls=(0, (6, 2, 1, 2)), lw=1.0))
+            labels.append('Cloud')
 
     ax_vmr.set_xscale('log')
     ax_vmr.set_yscale('log')
@@ -864,6 +888,7 @@ class ForwardPlots(object):
         profiles = {'pressures': self.profiles['pressures'], 'temperatures': self.profiles['temperatures'],
                     'vmr': { sp: self.profiles['vmr'][sp] for sp in species }}
         fig, axes = _atmosphere_figure(profiles, species, self.colors, cloud_top=self._cloud_top(),
+                                       cloud_bottom=_cloud_bottom(self.data, self.model, self.instrument, self.parameters),
                                        width_ratios=width_ratios, xlim=xlim)
         self._save(fig, 'forward_atmosphere', save)
         return fig, axes
@@ -872,6 +897,7 @@ class ForwardPlots(object):
         if not self.data.data_dict[self.instrument]['gray_cloud']:
             return None
         return self.parameters['ctp' + self.model.ctp_inames[self.instrument]]
+
 
     @styled
     def opacity_contributions(self, species=None, mode='only', include_continuum=True, R_bin=None, xscale='linear',
@@ -1042,7 +1068,8 @@ class RetrievalPlots(object):
     def _global_atmosphere(self):
         ## True if all modelled instruments share the same atmosphere (no instrument-specific atmospheric priors).
         m = self.model
-        for names in (m.line_inames, m.tp_inames, m.ctp_inames, m.haze_inames, *m.chem_inames.values()):
+        for names in (m.line_inames, m.tp_inames, m.ctp_inames, m.haze_inames, *m.chem_inames.values(),
+                      getattr(m, 'tauc_inames', {}), getattr(m, 'cbp_inames', {}), getattr(m, 'cth_inames', {})):
             if any(names.get(ins, '') != '' for ins in self.atmosphere_instruments):
                 return False
         return True
@@ -1637,7 +1664,8 @@ class RetrievalPlots(object):
         if self.data.data_dict[ins]['gray_cloud']:
             cloud_top = self.median_parameters['ctp' + self.model.ctp_inames[ins]]
         fig, axes = _atmosphere_figure(shown, species, colors, quantile_models=quantile_models, nrandom=nrandom,
-                                       rng=self.rng, cloud_top=cloud_top, width_ratios=width_ratios, xlim=xlim)
+                                       rng=self.rng, cloud_top=cloud_top, width_ratios=width_ratios, xlim=xlim,
+                                       cloud_bottom=_cloud_bottom(self.data, self.model, ins, self.median_parameters))
         if not self._global_atmosphere():
             axes[0].set_title(ins)
         self._save(fig, 'atmosphere' + ( '' if self._global_atmosphere() else f'_{ins}' ), save)

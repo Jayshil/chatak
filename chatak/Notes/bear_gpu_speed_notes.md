@@ -381,6 +381,36 @@ spectra); optionally sending BeAR's stdout to a log file, since it prints every 
   not depend on the grid's resolution either; but it samples instead of averaging (fine when the model is at least as
   fine as the stellar grid, as in high resolution).
 
+## 8c. Finite gray cloud deck (implemented 2026-12-10, all codes)
+
+- Priors: `ctp` (top, bar) with `tauc` (total vertical optical depth of the cloud, linear), and optionally the bottom as
+  `cbp` (pressure, bar) or `cth` (thickness in scale heights, P_bottom = ctp e^cth). Without either, the cloud is one
+  scale height thick (cth = 1, P_bottom = e ctp; BeAR's own `fb` option, P_bottom from the scale height at the top, is
+  not used). `ctp` alone is still the opaque deck, unchanged (regression: 0 ppm difference for bear, petit, bear eq,
+  shared or not). Errors at load time: tauc without ctp, cbp or cth without tauc, cbp together with cth. Invalid values
+  (cbp <= ctp, cth <= 0, tauc < 0) make the model invalid.
+- The cloud follows BeAR's grey cloud model (GreyCloudModel::opticalProperties, cloudPosition) in all three codes
+  (chatak/clouds.py): whole layers, from the layer containing P_top down to the layer containing P_bottom (excluded),
+  at least two layers, tau_c shared equally among them. Checked against a line-by-line port of cloudPosition: 0
+  mismatches in 50,000 random clouds. The spectrum changes in steps as ctp, cbp, or cth cross a level.
+- code='bear': layer optical depths into the extension's grey term (no rebuild). code='bear-native': BeAR's grey cloud
+  with cloud_optical_depth = tauc, cloud_top_pressure, cloud_bottom_fraction = P_bottom / P_top. code='petit':
+  `additional_absorption_opacities_function` (clouds.GrayCloudOpacity, picklable), with level opacities scaled so
+  that pRT's trapezoid vertical optical depth is tauc (the edges spread over half a layer; uses the reference gravity).
+- Checks (CPU, R = 20000, free chemistry, 4 NIRCam instruments):
+  - tauc = 1e10 over the layers of the opaque deck reproduces the opaque deck exactly (0 ppm) in all three codes, at
+    ctp = 3e-4 to 0.3 bar;
+  - bear-native vs bear, rms per instrument F322W2 / F444W / F150W2 (x2): 0.4-1.0 / 0.9-1.5 / 9-23 ppm for finite
+    decks (tauc 0.1-10; default, cth = 2.5, cbp), the same as for the opaque deck (0.5-0.9 / 0.9-1.5 / 9-20) and clear
+    sky (1.2 / 1.7 / 36): opacity sampling, not the cloud;
+  - petit (c-k) vs bear: 9-20 / 18-30 / 6-15 ppm, the same as for the opaque deck (11-20 / 21-31 / 8-12);
+  - default bottom = cth 1 = cbp e ctp exactly; invalid values give the reasons above in all codes; a cloud top above
+    the grid is kept inside it (finite spectra).
+- BeAR bug (6th): GreyCloudModel::cloudPosition sets top_index = n - 1 for a cloud top above the grid, and the loop
+  then writes the optical depth of layer n - 1, past the end of the arrays. chatak passes clamped pressures, so it is
+  never reached. (This also confirms the open point of section 6: BeAR makes the layer containing the cloud top cloudy.)
+- Plots: the atmosphere plots shade the cloud between top and bottom.
+
 ## 9. Planned: ground-based high resolution
 
 - In bear-native first (BeAR has high-resolution observations, model transforms, GPU likelihood kernels, velocity and
@@ -402,7 +432,7 @@ spectra); optionally sending BeAR's stdout to a log file, since it prints every 
 5. High-resolution data format and front end; high resolution in bear-native.
 6. Code-independent high-resolution module for petit and bear.
 
-Other open items: report the two BeAR bugs (and the sampleSpectralGrid merge quirk, section 7) and the numpy-buffer request upstream; the 6.79 ppm GPU-CPU difference of
+Other open items: report the BeAR bugs (sections 2, 7, 8, 8c: occultation observations reference, calcFluxGPU, sampleSpectralGrid merge, stellar grid path, GPU opacity pressure interpolation, grey cloud top above the grid) and the numpy-buffer request upstream; the 6.79 ppm GPU-CPU difference of
 the occultation check; the pRT Chrome error in the occultation/spot comparisons of tests/Check_bear.py.
 
 ## 11. Installing with pip (question for later)
@@ -434,4 +464,5 @@ BeAR), the user builds the extension with one command. To be implemented after t
   submit_bear_ext_check.lsf, setup_bear.sh (builds the extension), bear_install.py.
 - chatak/bear_native.py (code='bear-native').
 - tests/cluster/check_bear_native.py + submit_bear_native_check.lsf, submit_bear_native_retrievals_gpu.lsf.
+- chatak/clouds.py (finite gray cloud deck, section 8c).
 - tests/Retrieval_bear_injection.py (`--backend`, `--code`, `--likelihood`; `--truth-code bear-native`).

@@ -33,7 +33,8 @@ Conventions:
       sum to 1. With equilibrium chemistry (FastChem), only the needed species (opacity species, CIA partners, H2, He)
       are given to BeAR; BeAR computes the mean molecular weight from the species it is given, so the missing mass is
       carried by one heavy BeAR species without opacity (see bear_utils.mmw_carrier_vmr), which makes it exact.
-    - Grey cloud deck (opaque_cloud_top_pressure): opaque at all levels with P > P_cloud, as in petitRADTRANS.
+    - Grey cloud deck (opaque_cloud_top_pressure): opaque at all levels with P > P_cloud, as in petitRADTRANS; or a
+      finite gray deck (gray_cloud: top, bottom, total vertical optical depth; BeAR's grey cloud rule, see clouds.py).
     - Haze factor: Rayleigh scattering of the Rayleigh species scaled by the haze factor (as in petitRADTRANS). For such
       models, chatak computes the Rayleigh optical depths (BeAR's cross sections) and gives them to BeAR as cloud
       optical depths; the Rayleigh species are then not given to BeAR. BeAR's occultation radiative transfer has no
@@ -49,6 +50,7 @@ import warnings
 import numpy as np
 
 from . import bear_utils as bu
+from . import clouds
 from .chemistry import ChemistryError
 
 ## Version of chatak's BeAR extension (bear_ext/bear_ext.cpp) that this module needs.
@@ -629,10 +631,13 @@ class BeARSpectralModel(object):
         ## Cloud optical depths of the layers (levels from the bottom up; BeAR assigns the optical depth of the layer
         ## between levels j-1 and j to level j), as two terms, each None if absent:
         ##     grey[l]           gray cloud deck (if deck): opaque if the pressure of the layer's upper level > P_cloud
+        ##                       (opaque_cloud_top_pressure), or a finite deck (gray_cloud = (top, bottom, total vertical
+        ##                       optical depth): BeAR's grey cloud rule, see clouds.py)
         ##     haze_coeff[l, s]  haze (if haze): haze factor x number density of Rayleigh species s at the layer's upper
         ##                       level [cm^-3] x layer thickness [cm]
         ## The optical depth of layer l is grey[l] + sum_s haze_coeff[l, s] * sigma_s(wavelength) [sigma in cm^2].
         ctp = parameters.get('opaque_cloud_top_pressure', None) if deck else None
+        finite = parameters.get('gray_cloud', None) if deck else None
         factor = parameters.get('haze_factor', None) if ( self.haze and haze ) else None
         p_desc = self.pressures[::-1]
         n = p_desc.size
@@ -646,6 +651,8 @@ class BeARSpectralModel(object):
                 haze_coeff[:, k] = float(factor) * ( x * number_density )[1:] * dz
         if ctp is not None:
             grey = np.where(p_desc[1:] > float(ctp), OPAQUE_OPTICAL_DEPTH, 0.)
+        elif finite is not None:
+            grey = clouds.cloud_layer_optical_depths(p_desc, *finite)
         return grey, haze_coeff
 
     def _cloud_optical_depths(self, grey, haze_coeff, wavelengths):
@@ -699,17 +706,17 @@ class BeARSpectralModel(object):
         grey, haze_coeff = self._cloud_terms(parameters, temperatures, vmr, altitude, deck=cloud, haze=rayleigh)
         p_desc, t_desc = np.ascontiguousarray(self.pressures[::-1]), np.ascontiguousarray(temperatures[::-1])
         if engine['backend'] == 'python':
-            clouds = self._cloud_optical_depths(grey, haze_coeff, wavelengths)
+            cloud_tau = self._cloud_optical_depths(grey, haze_coeff, wavelengths)
         try:
             if engine['backend'] == 'extension':
                 spectrum = engine['model'].spectrum(gravity, planet_radius, planet_radius / star_radius, p_desc, t_desc,
                                                     species, mixing, grey, haze_coeff, True, reference_pressure)
             elif self.mode == 'transmission':
                 spectrum = engine['model'].calcSpectrum(gravity, planet_radius, planet_radius / star_radius, p_desc,
-                                                        t_desc, species, mixing, clouds, True, reference_pressure)
+                                                        t_desc, species, mixing, cloud_tau, True, reference_pressure)
             else:
                 ## constant gravity, and radius = distance = 1 (no flux scaling), as in bear.OccultationModel
-                planet_flux = engine['model'].calcSpectrum(gravity, 1., 1., p_desc, t_desc, species, mixing, clouds,
+                planet_flux = engine['model'].calcSpectrum(gravity, 1., 1., p_desc, t_desc, species, mixing, cloud_tau,
                                                            False)
         except RuntimeError as error:
             raise BeARModelError(f'BeAR: {error}')

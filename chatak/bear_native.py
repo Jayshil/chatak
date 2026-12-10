@@ -48,6 +48,7 @@ from astropy import units as u
 from . import bear_model
 from . import bear_utils as bu
 from . import chemistry as chem
+from . import clouds
 from . import stellar_contamination as tlse
 from .utils import bin_edges_from_centres
 
@@ -325,9 +326,22 @@ class NativeRetrieval(object):
 
     def _plan_clouds(self, data):
         self.cloud_models = []
+        self.cloud_names = None
         if not self.dd['gray_cloud']:
             return
         self.cloud_models = [('grey', [])]
+        if self.dd['cloud_tau']:
+            ## Finite gray deck (clouds.py): BeAR's grey cloud with the total optical depth tauc, the top ctp, and the
+            ## bottom as a fraction of the top (cbp / ctp, or exp(cth), or e: one scale height), both kept inside the
+            ## pressure grid (BeAR writes past its arrays for a cloud top above the grid).
+            bottom = self.dd['cloud_bottom']
+            self.cloud_names = (self._prior_name(data, 'ctp'), self._prior_name(data, 'tauc'),
+                                self._prior_name(data, 'cbp') if bottom == 'cbp' else None,
+                                self._prior_name(data, 'cth') if bottom == 'cth' else None)
+            self.terms.append(('cloud_optical_depth', 'value', (self.cloud_names[1],)))
+            self.terms.append(('cloud_top_pressure', 'finite_cloud', ('top',)))
+            self.terms.append(('cloud_bottom_fraction', 'finite_cloud', ('fraction',)))
+            return
         self.terms.append(('cloud_optical_depth', 'constant', (CLOUD_OPTICAL_DEPTH,)))
         self.terms.append(('cloud_top_pressure', 'cloud_top', (self._prior_name(data, 'ctp'),)))
         self.terms.append(('cloud_bottom_fraction', 'constant', (CLOUD_BOTTOM_FACTOR,)))
@@ -517,6 +531,9 @@ class NativeRetrieval(object):
         if kind == 'log_g_mass':
             rp = float(pv['rprs']) * float(pv['rst']) * RSUN_CM
             return np.log10(GM_EARTH_CGS * float(pv['mp']) / rp**2)
+        if kind == 'finite_cloud':
+            top, bottom = self._finite_cloud(pv)
+            return top if args[0] == 'top' else bottom / top
         if kind == 'cloud_top':
             ## chatak's deck is opaque at the levels with P > ctp. BeAR makes the layer that contains its cloud top
             ## cloudy (and all layers below), so its cloud top is set just below the first level with P > ctp: the deck
@@ -540,6 +557,16 @@ class NativeRetrieval(object):
                 return float(np.log10(float(pv[args[0]])**2))
         raise ValueError(f'Unknown parameter kind {kind!r}.')
 
+    def _cloud_values(self, pv):
+        ## (ctp, tauc, cbp, cth) of the finite gray deck (cbp, cth: None when not given).
+        return tuple(None if name is None else float(pv[name]) for name in self.cloud_names)
+
+    def _finite_cloud(self, pv):
+        ## Top and bottom pressures [bar] of the finite gray deck, inside the pressure grid (see clouds.py).
+        ctp, _, cbp, cth = self._cloud_values(pv)
+        return clouds.cloud_pressures_in_grid(ctp, clouds.cloud_bottom_pressure(ctp, cbp=cbp, cth=cth),
+                                              float(np.min(self.pressures)))
+
     def parameter_vector(self, parameter_values, shifts=True):
         """BeAR's physical parameter vector for chatak's parameter values, or (None, reason) if they are invalid. With
         shifts=False, the observation shifts (route 'bear') are zero (chatak adds the offsets itself)."""
@@ -548,6 +575,11 @@ class NativeRetrieval(object):
                                                  if v is not None or k == 'T_phot'})
             if reason is not None:
                 return None, f'invalid stellar contamination parameters ({reason})'
+        if self.cloud_names is not None:
+            ctp, tauc, cbp, cth = self._cloud_values(parameter_values)
+            reason = clouds.check_cloud(ctp, tauc, cbp=cbp, cth=cth)
+            if reason is not None:
+                return None, f'invalid cloud parameters ({reason})'
         vector = []
         for name, kind, args in self.terms:
             if not shifts and kind == 'shift':
