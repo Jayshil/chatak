@@ -76,6 +76,8 @@ BEAR_DEFAULTS = {
     'star_metallicity': None,       # [M/H] of the stellar spectra (default: the grid's only/first value)
     'backend': 'auto',              # transmission spectra: 'auto', 'extension' (chatak._bear_ext), or 'python' (BeAR's
                                     # Python module); see the module docstring
+    'likelihood': 'chatak',         # code='bear-native' only: 'chatak' (BeAR's binned models, chatak's likelihood) or
+                                    # 'bear' (BeAR's likelihood); see bear_native.py
 }
 
 BACKENDS = ('auto', 'extension', 'python')
@@ -121,7 +123,7 @@ def normalize_settings(settings):
         if normalized[key] is not None and not os.path.isdir(normalized[key]):
             raise ValueError(f"bear_settings['{key}'] is not a folder: {normalized[key]}")
     if all(normalized[key] is None for key in OPACITY_PATH_KEYS):
-        raise ValueError("code='bear' needs the location of BeAR's opacity data: bear_settings['opacity_path'] (all "
+        raise ValueError("code='bear' and code='bear-native' need the location of BeAR's opacity data: bear_settings['opacity_path'] (all "
                          "data in one folder), or 'molecule_path', 'atom_path', and 'cia_path'.")
     ## Defaults of the separate locations (cia_path: the CIA/ folder of opacity_path, which need not exist without CIA).
     base = normalized['opacity_path']

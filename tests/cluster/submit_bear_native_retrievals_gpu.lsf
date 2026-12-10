@@ -1,0 +1,44 @@
+#!/bin/bash
+# Injection-recovery retrievals with code='bear-native' on a GPU (tests/Retrieval_bear_injection.py --code bear-native
+# --gpu): BeAR's own retrieval models (bear.Retrieval) compute the atmosphere and the binned spectra; with
+# --likelihood bear, BeAR also computes the likelihood. The data are injected with code='bear-native' (bear-native
+# setup: BeAR's H2/He ratio, refP fixed, rprs fitted, no response functions). One sampler process per core (-n); all of
+# them share the GPU through MPS (mps=yes). Single process instead (any GPU mode): -n 1.
+#
+# Configurations: 1 free (route M: chatak's likelihood), 2 free (route L: BeAR's likelihood), 3 eq (M), 4 eq (L).
+#
+# Submit from the repository's tests/ folder (edit the queue here, and the environment in cluster/bear_env.sh):
+#     bsub < cluster/submit_bear_native_retrievals_gpu.lsf
+#     bsub -J "chatak-bear-native-gpu[1,3]" < cluster/submit_bear_native_retrievals_gpu.lsf
+# A job resumes from its checkpoint if one exists; to start from scratch: RESTART=1 bsub < ...
+#
+#BSUB -J "chatak-bear-native-gpu[1-4]"
+#BSUB -q gpudtuspace
+#BSUB -gpu "num=1:mode=exclusive_process:mps=yes"
+#BSUB -n 8
+#BSUB -R "span[hosts=1]"
+#BSUB -R "rusage[mem=4GB]"
+#BSUB -W 24:00
+#BSUB -o chatak-bear-native-gpu_%J_%I.out
+#BSUB -e chatak-bear-native-gpu_%J_%I.err
+
+set -eo pipefail
+
+# Environment (modules, conda, BeAR/opacity/stellar grid/FastChem locations): edit cluster/bear_env.sh
+source /work2/lbuc/japa/Codes/chatak/tests/cluster/bear_env.sh
+
+CONFIGS=(
+    "--case free --code bear-native --truth-code bear-native --likelihood chatak --gpu"
+    "--case free --code bear-native --truth-code bear-native --likelihood bear --gpu"
+    "--case eq --code bear-native --truth-code bear-native --likelihood chatak --gpu"
+    "--case eq --code bear-native --truth-code bear-native --likelihood bear --gpu"
+)
+INDEX="${LSB_JOBINDEX:-1}"
+CONFIG="${CONFIGS[$((INDEX - 1))]}"
+EXTRA=""
+if [ "${RESTART:-0}" = "1" ]; then EXTRA="--restart"; fi
+
+echo "Host: $(hostname); GPU: $(nvidia-smi --query-gpu=name --format=csv,noheader); configuration $INDEX: $CONFIG"
+CMD="python -u /work2/lbuc/japa/Codes/chatak/tests/Retrieval_bear_injection.py $CONFIG $EXTRA"
+echo "Running: $CMD"
+$CMD

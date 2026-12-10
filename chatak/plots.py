@@ -432,6 +432,9 @@ def contribution_spectra(mod, instrument, parameter_values, species=None, mode='
     """
     if mode not in ('only', 'removed'):
         raise ValueError("mode must be 'only' or 'removed'.")
+    if mod.data.code == 'bear-native':
+        raise NotImplementedError("Contribution spectra are not implemented for code='bear-native' yet (BeAR's retrieval "
+                                  "object computes the spectra); load the same data with code='bear' for them.")
     convolve = mod.convolve
     mod.convolve = False
     try:
@@ -1548,7 +1551,7 @@ class RetrievalPlots(object):
             valid = np.asarray(valid, dtype=bool)
             if derived:
                 dq = composition.derived_quantities(X, cfg['X_min'], background=cfg['background'],
-                                                    molar_mass=bu.species_molar_mass if self.data.code == 'bear' else None)
+                                                    molar_mass=bu.species_molar_mass if self.data.code in ('bear', 'bear-native') else None)
                 derived_values = { 'log10X-' + sp: np.asarray(dq['log10X-' + sp]) for sp in cfg['species'] }
                 derived_values['MMW'] = np.asarray(dq['mu'])
         if derived and cfg is None:

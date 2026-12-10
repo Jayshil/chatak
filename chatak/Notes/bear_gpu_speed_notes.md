@@ -201,47 +201,102 @@ building BeAR. Rebuild the extension after every rebuild of BeAR.
 - NIRCam ranges, for reference: F150W2-F322 and F150W2-F444 are both short-wavelength data at ~0.99-2.02 um,
   F322W2 is 2.39-4.09 um, F444W 3.82-5.02 um. pRT makes two groups; BeAR one spectrum with a 2.02-2.39 um gap.
 
-## 8. Planned: `code='bear-native'` (BeAR's own retrieval path)
+## 8. `code='bear-native'` (BeAR's own retrieval path; implemented, transmission only)
 
-- Decided (2026-12-10): `code='bear-native'` uses BeAR's `Retrieval` with chatak's front end, priors and sampler
-  (chatak passes only physical parameter values, so all chatak prior types are kept). Two routes, chosen with
-  `bear_settings['likelihood']`:
-  - `'chatak'` (default, route M): BeAR's `computeModel` returns the binned spectra (one spectrum, binned per
-    observation on the GPU); chatak adds its own noise model (offsets, jitter, LM/NLM, GP).
-  - `'bear'` (route L): BeAR's `computeLikelihood`; only BeAR's noise model (one global error inflation, offsets).
-- First version: transmission only; refP fixed (rprs fitted); an H2/He ratio other than BeAR's solar H2He raises an
-  error; unsupported features raise errors at load time.
-- Stellar contamination: BeAR's module (proposed). Same Rackham formula as chatak, applied before binning on the
-  GPU; dT_fac = Tfac - Tphot, dT_spot = Tphot - Tspot. One parameter set per model, so no per-instrument
-  contamination priors.
-- T-P: BeAR's `cubicbspline` (Boost interpolating spline through >= 5 points, absolute temperatures, index 0 at
-  the bottom) matches chatak's `tcs` except at the end conditions; `poly` with degree 1 is close to `tls`.
-- FastChem: BeAR's C/O moves C, chatak's moves O; translate with an "O/H" ratio. BeAR rejects non-converged FastChem
-  results, chatak keeps them.
-- Feature inventory against BeAR's modules:
+Implemented on 2026-12-10, in chatak/bear_native.py. It uses BeAR's `Retrieval` built without a config folder,
+with chatak's front end, priors and sampler: chatak passes only physical values. Every BeAR prior is
+uniform(-1e300, 1e300), since BeAR doesn't check the bounds. The two routes are chosen with
+`bear_settings['likelihood']`:
 
-| chatak feature | BeAR native path |
+- `'chatak'` (default, route M): `computeModel` returns the binned spectra, one BeAR spectrum binned per
+  observation. chatak adds its own noise model: offsets, jitter, LM/NLM and GP.
+- `'bear'` (route L): `computeLikelihood`. Offsets go through `shift_const`. sigma_w becomes BeAR's error exponent,
+  log10(sigma^2), and is only allowed with one instrument. LM, NLM and GP raise errors.
+
+**Structure:**
+- `load.init_models` creates `NativeRetrieval(data, pressures)`, with no chatak models and no chemistry backend.
+- `NativeRetrieval` turns the settings into BeAR's config and a list of terms. Each term maps chatak parameters to
+  one BeAR parameter: value, pow10, log10, planet radius, log g from the mass, cloud top, stellar, shift, and so on.
+- The opacity list comes from `bear_model.BeARSpectralModel`.
+- The BeAR object is built lazily once per process (pid), and isn't pickled, so spawned workers rebuild it.
+- `model.generate_forward_models` calls `_bear_native_spectra`. `fit.loglike` calls `native_loglike` in route L.
+- `get_atmosphere` and `current_atmosphere` read BeAR's own atmosphere.
+- Outputs (`cube_parameters.dat`, FastChem parameter file) go to `pout/bear_native/`.
+
+**Translations:**
+- Chemistry:
+  - free chemistry maps to isoprofiles plus BeAR's H2He background. Any other H2/He ratio raises an error.
+  - FastChem: `fc_metallicity = 10**logZ`, and C/O becomes an "O/C" ratio of 1/CtoO, since BeAR's C/O moves C.
+    `XtoY` becomes "X/Y"; when Y is H, it's divided by the solar X/H of the abundance file. Ratios are applied in
+    `chem.order_element_ratios` order.
+- T–P profiles: isothermal maps to `const`; tcs to `cubicbspline` (points reversed, at least 5 points); tls to
+  `poly` (degree n-1, points reversed).
+- Grey deck: BeAR's grey cloud makes the layer containing its cloud top cloudy. Setting
+  `ctp_bear = P[k] * (1 + 1e-4)` reproduces chatak's level rule (opaque at P > ctp) to about 0.1 ppm, where k is
+  the first chatak level with P > ctp. The optical depth is 1e10 and the bottom is far below the grid.
+- Stellar contamination uses BeAR's `grid` module. logg and [M/H] come from `bear_settings`, or default to the
+  grid's first values. Validity checks use chatak's `tlse.StellarContamination.check`.
+- refP must be fixed (BeAR's reference pressure is in the config), and rprs is fitted.
+
+**Unsupported (errors at load time):**
+- occultations; response functions, photometric data and stellar weighting; `convolve`;
+- haze; cloud species;
+- more than one atmosphere or spectrum group;
+- clr/dirichlet composition priors; `filling_line`;
+- FastChem modes other than `'direct'`, condensation, logPquench, hybrid free species;
+- T–P profiles other than isothermal, tcs and tls;
+- per-instrument stellar contamination priors;
+- contribution spectra (in plots).
+
+**Validation (laptop, CPU):**
+
+| Check | Result |
 |---|---|
-| Free chemistry (line-log, H2/He filling) | yes: isoprofile + background (check the H2/He filling) |
-| FastChem logZ, C/O | yes: eq |
-| logPquench, element ratios | no |
-| T-P isothermal, Guillot, Madhusudhan-Seager | yes (check conventions) |
-| T-P tcs, tls | close: cubicbspline (end conditions differ), poly degree 1 |
-| T-P isosurf, powerlaw, tgrad | no (BeAR has PCHIP, Milne) |
-| Grey deck (ctp) | yes: grey cloud model (layer convention to check) |
-| Haze (hazefac x Rayleigh) | no (power_law cloud is different physics) |
-| Stellar contamination | yes: module with temperature offsets (convert chatak's absolute Tspot/Tfac); one set for all instruments |
-| Mass fit, Rp, Rs | yes, by translation (g = GM/Rp^2) |
-| Free refP | no: BeAR's reference pressure is fixed in the config |
-| Instrument offsets | yes: shift_const |
-| Per-instrument jitter, LM/NLM, GP | only through computeModel + chatak's likelihood (BeAR has one global error inflation) |
-| Different atmospheres per instrument | no (one atmosphere per Retrieval) |
-| Ground-based high resolution | yes, on the GPU |
+| Native vs `code='bear'`, R = 20000 | free 0.9–1.5 ppm rms, eq 0.67, tls 0.8–1.2, tcs 0.8–1.35 |
+| Stellar contamination epsilon | identical to 3e-7 |
+| lnL, route L vs route M | equal to about 1e-11 (≤ 6e-9 on large values) |
+| Spawned workers, pin rerun, two instruments, forward mode | OK |
+| `bear` and `petit` regression | 0.0 ppm |
+| Time per likelihood (CPU, 2 instruments) | about the same for all routes (~85–130 ms) |
 
-- Parameter translation example (free case): log10(surfgrav) -> log g; rprs x rst -> R_p (at the fixed reference
-  pressure); rst -> R_*; isotemp -> const T; line-log X -> isoprofile abundances; log10(ctp) -> grey cloud top (fixed
-  large optical depth, bottom of the grid); offset_<ins> -> shift_const; Tspot, Tfac -> offsets from Tphot.
-- Confirm that BeAR does not apply prior bounds inside `computeLikelihood`.
+The remaining differences between native and bear come from the grids. BeAR's own grid includes the data bin edges,
+so the two codes sample the opacities at different wavenumbers. For R ≈ 250 bins, the opacity-sampling noise is
+about 75 ppm per sampling at R = 2000 and about 24 ppm at R = 20000. Two unaligned grids differ by √2 times that.
+
+**Sampling noise and the injection tests.** The scaled M1 errors (ERROR_SCALE = 0.5) are about 7–25 ppm, so at
+R = 2000 the sampling noise is several times the data error. The injection tests inject and retrieve on the same
+grid (same code and resolution), which hides this. A local test of check_bear_native.py illustrates it: with data
+injected at R = 4000, the R = 2000 models give chi2/N ≈ 30–75 at the truth. For real data, use R ≳ 20000, or check
+the retrieval against a higher-resolution model.
+
+**Cluster files** (not run yet):
+- `tests/cluster/check_bear_native.py` + `submit_bear_native_check.lsf`: native GPU vs CPU, native vs bear (GPU
+  extension), routes L vs M, and timings, for free and eq at R = 2000 and 20000, against an R = 100000 reference.
+- `submit_bear_native_retrievals_gpu.lsf`: injection retrievals (truth bear-native), free and eq, routes M and L,
+  using MPS with `-n 8`.
+
+**Feature inventory against BeAR's modules** (updated):
+
+| chatak feature | bear-native |
+|---|---|
+| Free chemistry (line-log, H2/He filling) | yes (BeAR's H2He ratio only) |
+| FastChem logZ, C/O, element ratios | yes (`direct` mode, no condensation) |
+| logPquench | no |
+| T–P isothermal, tcs, tls | yes (tcs at least 5 points) |
+| T–P Guillot, Madhusudhan-Seager | not yet (BeAR has them; check conventions) |
+| T–P isosurf, powerlaw, tgrad | no |
+| Grey deck (ctp) | yes (level mapping above) |
+| Haze (hazefac × Rayleigh) | no |
+| Stellar contamination | yes: one set for all instruments |
+| Mass fit, Rp, Rs | yes |
+| Free refP | no |
+| Instrument offsets | yes |
+| Per-instrument jitter, LM/NLM, GP | route M only |
+| Occultations, response functions, convolution | not yet |
+| Ground-based high resolution | planned (section 9) |
+
+Later: extensions (response functions, convolution, Guillot/Madhusudhan profiles, occultations, contribution
+spectra); optionally sending BeAR's stdout to a log file, since it prints every data point at set-up.
 
 ## 9. Planned: ground-based high resolution
 
@@ -259,7 +314,8 @@ building BeAR. Rebuild the extension after every rebuild of BeAR.
 2. Done: extension GPU check (passed). Done: shared spectra (cluster check pending). Next: rerun the GPU retrievals
    with the v2 extension, shared spectra and several workers.
 3. Occultations in the extension (subclass of EmissionModel), after transmission is validated.
-4. bear-native for low resolution (both routes), compared against code='bear'. In progress.
+4. Done (CPU): bear-native for low resolution (both routes), compared against code='bear'. GPU check and
+   retrievals written (section 8), not run yet.
 5. High-resolution data format and front end; high resolution in bear-native.
 6. Code-independent high-resolution module for petit and bear.
 
@@ -293,4 +349,6 @@ BeAR), the user builds the extension with one command. To be implemented after t
   bear_occultation_debug.py, bear_gpu_sharing.py (`--extension`) + submit_bear_gpu_sharing.lsf,
   check_shared_spectra.py + submit_shared_spectra_check.lsf, check_bear_ext.py +
   submit_bear_ext_check.lsf, setup_bear.sh (builds the extension), bear_install.py.
-- tests/Retrieval_bear_injection.py (`--backend`).
+- chatak/bear_native.py (code='bear-native').
+- tests/cluster/check_bear_native.py + submit_bear_native_check.lsf, submit_bear_native_retrievals_gpu.lsf.
+- tests/Retrieval_bear_injection.py (`--backend`, `--code`, `--likelihood`; `--truth-code bear-native`).

@@ -14,10 +14,20 @@ cross-check of the two codes, needs petitRADTRANS and its opacities; differences
 --gpu runs BeAR on the GPU. With --nthreads > 1, the sampler processes share the GPU, which needs MPS or the shared
 compute mode (LSF: -gpu "num=1:mode=exclusive_process:mps=yes"); otherwise use --nthreads 1.
 
+--code bear-native retrieves with BeAR's own retrieval models (see chatak/bear_native.py), with
+--likelihood chatak (BeAR's binned spectra, chatak's likelihood) or bear (BeAR's likelihood). These runs (and their
+synthetic data) differ from the code='bear' runs: refP is fixed at its injected value and rprs is fitted instead, H2 and
+He are in BeAR's solar ratio, and no response functions are used (code='bear-native' does not support them yet). Use
+--truth-code bear-native for a self-consistent test: synthetic data from code='bear' at the same resolution sample the
+opacities at other wavelengths (BeAR's retrieval grid includes the bin edges), which differs by much more than the
+noise at R = 2000.
+
 Examples:
     python Retrieval_bear_injection.py --case free
     python Retrieval_bear_injection.py --case eq --gpu
     python Retrieval_bear_injection.py --case free --truth-code petit
+    python Retrieval_bear_injection.py --case free --code bear-native --truth-code bear-native --gpu
+    python Retrieval_bear_injection.py --case free --code bear-native --likelihood bear --truth-code bear-native --gpu
 
 Environment: BEAR_PATH (BeAR folder), BEAR_OPACITY_PATH (or BEAR_MOLECULE_PATH, BEAR_ATOM_PATH, BEAR_CIA_PATH),
 FASTCHEM_INPUT_PATH (eq cases).
@@ -47,7 +57,10 @@ ERROR_SCALE = 0.5            # the M1 uncertainties (~15-50 ppm per bin) are sca
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--case', choices=sorted(TRUTHS), default='free')
-    parser.add_argument('--truth-code', choices=['bear', 'petit'], default='bear')
+    parser.add_argument('--truth-code', choices=['bear', 'bear-native', 'petit'], default='bear')
+    parser.add_argument('--code', choices=['bear', 'bear-native'], default='bear', help='code of the retrieval')
+    parser.add_argument('--likelihood', choices=['chatak', 'bear'], default='chatak',
+                        help="bear_settings['likelihood'] of code='bear-native'")
     parser.add_argument('--gpu', action='store_true', help='BeAR on the GPU (with nthreads > 1, the processes share the GPU: needs MPS)')
     parser.add_argument('--backend', choices=['auto', 'extension', 'python'], default='auto',
                         help="bear_settings['backend']: chatak's BeAR extension or BeAR's Python module (auto: the "
@@ -62,11 +75,21 @@ def parse_args():
     parser.add_argument('--restart', action='store_true',
                         help='start the sampling from scratch even if a checkpoint exists (the checkpoint is overwritten)')
     args = parser.parse_args()
+    if args.code != 'bear-native' and ( args.truth_code == 'bear-native' or args.likelihood != 'chatak' ):
+        parser.error("--truth-code bear-native and --likelihood need --code bear-native.")
     return args
 
 
 def configuration_tag(args):
-    return f'{args.case}_truth-{args.truth_code}' + ( '_gpu' if args.gpu else '' )
+    tag = f'{args.case}_truth-{args.truth_code}'
+    if args.code == 'bear-native':
+        tag += '_native' + ( '-bearlike' if args.likelihood == 'bear' else '' )
+    return tag + ( '_gpu' if args.gpu else '' )
+
+
+def native_setup(args):
+    ## True for the bear-native configurations (fixed refP, fitted rprs, BeAR's H2/He ratio, no response functions).
+    return args.code == 'bear-native'
 
 
 def checkpoint_file(args, out):
@@ -74,7 +97,8 @@ def checkpoint_file(args, out):
     return os.path.join(out, 'retrieval', prefix + '_checkpoint.pkl')
 
 
-def load_observations():
+def load_observations(response=True):
+    ## Wavelengths and (scaled) uncertainties of the M1 data, and the NIRCam response functions (None without response).
     wav, err, wav_band, res_func = {}, {}, {}, {}
     for ins in INSTRUMENTS:
         fname = glob(os.path.join(HERE, 'Data', 'M1', f'*{ins.lower()}_R250.txt'))[0]
@@ -83,12 +107,23 @@ def load_observations():
         filt = ins.split('-')[0]
         wb, rf = np.loadtxt(os.path.join(HERE, 'Data', 'M1', f'JWST_NIRCam.{filt}.dat'), usecols=(0, 1), unpack=True)
         wav_band[ins], res_func[ins] = wb * 1e-4, rf      # Angstrom -> micron
+    if not response:
+        return wav, err, None, None
     return wav, err, wav_band, res_func
 
 
-def build_priors(case, fixed):
+def truth_values(case, native=False):
+    ## Injected values of the parameters (with code='bear-native', rprs is fitted).
+    truths = dict(TRUTHS[case])
+    if native:
+        truths['rprs'] = RPRS
+    return truths
+
+
+def build_priors(case, fixed, native=False):
+    ## native: refP fixed at its injected value and rprs fitted (code='bear-native' needs a fixed reference pressure).
     from chatak import utils
-    truths = TRUTHS[case]
+    truths = truth_values(case, native)
     names, dists, hypers = [], [], []
     def add(name, dist, hyper):
         names.append(name)
@@ -103,8 +138,13 @@ def build_priors(case, fixed):
         add('logZ', 'uniform', [-1., 3.])
         add('CtoO', 'uniform', [0.1, 1.5])
     add('isotemp', 'uniform', [400., 1600.])
-    add('refP', 'loguniform', [1e-5, 1e1])
-    for name, value in [('rprs', RPRS), ('mp', MP), ('rst', RST)]:
+    if native:
+        names.append('refP'); dists.append('fixed'); hypers.append(TRUTHS[case]['refP'])
+        add('rprs', 'uniform', [0.08, 0.12])
+    else:
+        add('refP', 'loguniform', [1e-5, 1e1])
+        add('rprs', 'fixed', RPRS)
+    for name, value in [('mp', MP), ('rst', RST)]:
         add(name, 'fixed', value)
     for ins in INSTRUMENTS:
         add('offset_' + ins, 'fixed', 0.)
@@ -131,13 +171,17 @@ def model_settings(args, code):
     cia = ['H2--H2', 'H2--He'] if ( code == 'petit' or has_cia ) else []
     settings = dict(mode='transmission', pressure_range=[-6, 2], rayleigh_species=['H2', 'He'], cia=cia)
     if args.case == 'free':
-        settings['filling_species'] = {'H2': 0.85, 'He': 0.15}
+        ## (code='bear-native' needs BeAR's solar H2/He ratio; the bear-native configurations use it for all codes)
+        settings['filling_species'] = {'H2': 0.5, 'He': 0.085114} if native_setup(args) else {'H2': 0.85, 'He': 0.15}
     else:
         settings.update(chemistry='fastchem', line_species=['H2O', 'CO2', 'CH4', 'CO'],
                         chemistry_settings={'input_path': os.environ.get('FASTCHEM_INPUT_PATH')})
     if code == 'bear':
         settings.update(code='bear', resolution=args.resolution,
                         bear_settings=dict(opacities, use_gpu=args.gpu, backend=args.backend))
+    elif code == 'bear-native':
+        settings.update(code='bear-native', resolution=args.resolution,
+                        bear_settings=dict(opacities, use_gpu=args.gpu, likelihood=args.likelihood))
     else:
         settings.update(code='petit', petit_vmr=True, resolution='c-k')
     return settings
@@ -145,13 +189,13 @@ def model_settings(args, code):
 
 def synthetic_data(args, out):
     from chatak import load, model
-    wav, err, wav_band, res_func = load_observations()
+    wav, err, wav_band, res_func = load_observations(response=not native_setup(args))
     files = {ins: os.path.join(out, f'synthetic_{ins}.txt') for ins in INSTRUMENTS}
     if all(os.path.exists(f) for f in files.values()):
         dep = {ins: np.loadtxt(files[ins], usecols=1) for ins in INSTRUMENTS}
         return wav, dep, err, wav_band, res_func
 
-    priors, _, _ = build_priors(args.case, fixed=True)
+    priors, _, _ = build_priors(args.case, fixed=True, native=native_setup(args))
     data = load(wavelength=wav, depth={ins: np.zeros_like(wav[ins]) for ins in INSTRUMENTS}, depth_err=err,
                 wav_band=wav_band, res_func=res_func, priors=priors, pout=os.path.join(out, 'truth_model'),
                 **model_settings(args, args.truth_code))
@@ -171,7 +215,7 @@ def synthetic_data(args, out):
 
 
 def summarize(res, names, dists, args, out):
-    truths = TRUTHS[args.case]
+    truths = truth_values(args.case, native_setup(args))
     lines = [f'# {"parameter":<14s} {"injected":>12s} {"median":>12s} {"+1sigma":>10s} {"-1sigma":>10s} {"(med-inj)/sigma":>16s}']
     samples = res.posteriors['posterior_samples']
     for name, dist in zip(names, dists):
@@ -223,9 +267,9 @@ def main():
     from chatak import load
     wav, dep, err, wav_band, res_func = synthetic_data(args, out)
 
-    priors, names, dists = build_priors(args.case, fixed=False)
+    priors, names, dists = build_priors(args.case, fixed=False, native=native_setup(args))
     data = load(wavelength=wav, depth=dep, depth_err=err, wav_band=wav_band, res_func=res_func, priors=priors,
-                pout=os.path.join(out, 'retrieval'), **model_settings(args, 'bear'))
+                pout=os.path.join(out, 'retrieval'), **model_settings(args, args.code))
 
     t0 = time.time()
     res = data.fit(sampler=args.sampler, n_live_points=args.nlive, nthreads=args.nthreads if args.nthreads > 1 else None,

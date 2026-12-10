@@ -1,0 +1,600 @@
+"""BeAR's own retrieval path for chatak (code='bear-native').
+
+With code='bear-native', chatak keeps its front end (data, priors, samplers, outputs) but computes the models with
+BeAR's retrieval object (bear.Retrieval of BeAR's Python module): BeAR computes the atmosphere (temperature profile,
+chemistry, clouds), the spectrum, the stellar contamination, and the binning to the data, on the GPU with a CUDA build
+(use_gpu). chatak only translates its parameter values into BeAR's parameter vector. BeAR is not modified, and
+petitRADTRANS is not needed.
+
+Two routes, chosen with bear_settings['likelihood']:
+    - 'chatak' (default): BeAR returns the binned spectra (Retrieval.computeModel), and chatak computes the likelihood
+      with its own noise model (offsets, sigma_w, linear and non-linear models, GPs).
+    - 'bear': BeAR computes the likelihood itself (Retrieval.computeLikelihood). Its noise model has an offset per
+      instrument (BeAR's shift_const) and one error inflation for all data (10^x added to the variances), so sigma_w is
+      only possible with one instrument, and linear models, non-linear models, and GPs are not.
+
+The atmosphere is the same for all instruments (one BeAR model): instrument-specific atmosphere priors are not possible.
+
+Translation of chatak's model (what is not listed raises an error when the data are loaded):
+    - Planet: log g from surfgrav, or from mp with the radius rprs x rst; reference radius rprs x rst at the reference
+      pressure refP, which must be fixed (BeAR's reference pressure is part of its model configuration).
+    - Free chemistry: the line species (line-* priors, VMRs) are BeAR's isoprofiles, and the filling species must be H2
+      and He in BeAR's solar ratio (BeAR's H2He background: H2/He = 0.5/0.085114).
+    - Equilibrium chemistry (chemistry='fastchem', direct mode, gas phase): BeAR's FastChem module with the same input
+      files (also for a reduced network); logZ -> metallicity factor 10**logZ; CtoO (chatak changes O) -> BeAR's O/C
+      ratio 1/CtoO; element ratios XtoY -> BeAR's X/Y ratios (BeAR gives X/H relative to the solar value). BeAR rejects
+      models for which FastChem does not converge (chatak keeps them).
+    - Temperature profiles: isothermal (BeAR's const), tcs (BeAR's cubic B-spline through the points, at least 5; its
+      end conditions differ from chatak's cubic spline), and tls (BeAR's piecewise linear polynomial, the same as
+      chatak's).
+    - Grey cloud deck (ctp): BeAR's grey cloud, opaque, from just below the first model level with P > ctp to below the
+      bottom of the atmosphere. BeAR places its cloud on whole layers (the layer that contains its cloud top is cloudy);
+      this choice gives the same deck as chatak's own (opaque at the levels with P > ctp), so ctp has the same meaning
+      as with code='bear' and code='petit'.
+    - Stellar contamination: BeAR's stellar contamination module with the stellar grid of bear_settings['stellar_grid'],
+      with one set of parameters for all instruments (priors without instrument suffix). BeAR samples the stellar
+      spectra at the model wavelengths (chatak's own contamination averages them over the model bins).
+    - Binning: BeAR integrates the model over each data bin (edges at the midpoints between the data wavelengths, as
+      chatak's band integration) with the trapezoidal rule. BeAR adds the bin edges to its model grid, so its grid
+      differs from that of code='bear' (and the opacities are sampled at other wavelengths); on the same grid, both
+      binnings agree (0.05 ppm rms).
+"""
+import os
+
+import numpy as np
+from astropy import constants as con
+from astropy import units as u
+
+from . import bear_model
+from . import bear_utils as bu
+from . import chemistry as chem
+from . import stellar_contamination as tlse
+from .utils import bin_edges_from_centres
+
+LIKELIHOODS = ('chatak', 'bear')
+
+## BeAR's H2He background (background_chemistry.cpp): H2 and He in the solar ratio 0.5 : 0.085114.
+BEAR_H2_HE = {'H2': 0.5, 'He': 0.085114}
+H2_HE_TOLERANCE = 1e-3
+
+## Grey cloud: total optical depth of the deck (finite, for the GPU's float32), and the cloud bottom as a multiple of the
+## cloud top pressure (far below the bottom of any atmosphere: the deck extends to the bottom).
+CLOUD_OPTICAL_DEPTH = 1e10
+CLOUD_BOTTOM_FACTOR = 1e30
+## BeAR's cloud top is placed this fraction below a model level (see NativeRetrieval._plan_clouds).
+CLOUD_LEVEL_OFFSET = 1e-4
+
+## Prior bounds given to BeAR. chatak samples the parameters and gives BeAR their physical values; BeAR's priors only
+## define the number of parameters (BeAR does not check the bounds when computing models or likelihoods).
+BEAR_PRIOR_BOUNDS = [-1e300, 1e300]
+
+## Spectral bins of the observation that defines the wavelength grid of forward runs (no data).
+FORWARD_BIN_RESOLUTION = 100.
+
+## FastChem settings of chatak's FastChem (pyfastchem's defaults), written into BeAR's FastChem parameter file.
+FASTCHEM_PARAMETERS = {'chem_accuracy': 1e-5, 'element_conserve_accuracy': 1e-4, 'max_chem_iterations': 3000,
+                       'max_solver_iterations': 3000}
+
+RSUN_CM = ( 1. * u.R_sun ).to(u.cm).value
+GM_EARTH_CGS = ( con.G * u.M_earth ).to(u.cm**3 / u.s**2).value
+
+
+class BeARNativeError(ValueError):
+    ## A chatak setting that code='bear-native' cannot translate to BeAR's model.
+    pass
+
+
+def _fixed_value(priors, name):
+    prior = priors.get(name, None)
+    if prior is None or str(prior['distribution']).lower() != 'fixed':
+        return None
+    return float(prior['hyperparameters'])
+
+
+def _abundance_ratio_to_h(abundance_file, element):
+    ## Number ratio X/H of the FastChem abundance file (log epsilon, with H = 12).
+    eps = {}
+    with open(abundance_file, 'r') as f:
+        for line in f:
+            if line.startswith('#') or not line.strip():
+                continue
+            parts = line.split()
+            eps[parts[0]] = float(parts[1])
+    if element not in eps or 'H' not in eps:
+        raise BeARNativeError(f'Element {element} is not in the FastChem abundance file {abundance_file}.')
+    return 10.**( eps[element] - eps['H'] )
+
+
+def write_fastchem_parameter_file(path, abundance_file, logK_file):
+    """FastChem parameter file (the format of the FastChem version in BeAR) for BeAR's equilibrium chemistry."""
+    for name in (abundance_file, logK_file):
+        if any(c.isspace() for c in name):
+            raise BeARNativeError(f'FastChem reads its parameter file word by word, so the path {name!r} must not '
+                                  'contain spaces.')
+    p = FASTCHEM_PARAMETERS
+    with open(path, 'w') as f:
+        f.write(f"#element abundance file\n{abundance_file}\n\n"
+                f"#species data file\n{logK_file}\n\n"
+                f"#accuracy of chemistry iteration\n{p['chem_accuracy']:.1e}\n\n"
+                f"#element conservation accuracy\n{p['element_conserve_accuracy']:.1e}\n\n"
+                f"#max number of chemistry iterations\n{p['max_chem_iterations']}\n\n"
+                f"#max number internal solver iterations\n{p['max_solver_iterations']}\n")
+    return path
+
+
+def grid_slice(wavelength, lo, hi):
+    """Slice of the ascending grid wavelength with the points between lo and hi, and the points closest to lo and hi
+    (BeAR's grid of a range includes the grid points closest to its edges, also just outside of it)."""
+    i0, i1 = np.searchsorted(wavelength, lo, side='left'), np.searchsorted(wavelength, hi, side='right')
+    if i0 > 0 and abs(wavelength[i0 - 1] - lo) < abs(wavelength[min(i0, wavelength.size - 1)] - lo):
+        i0 -= 1
+    if i1 < wavelength.size and abs(wavelength[i1] - hi) < abs(wavelength[i1 - 1] - hi):
+        i1 += 1
+    return slice(int(i0), int(i1))
+
+
+class NativeRetrieval(object):
+    """BeAR retrieval object for the data and model of a chatak.load instance (code='bear-native')."""
+
+    def __init__(self, data, pressures):
+        self.settings = data.bear_settings
+        self.likelihood = self.settings['likelihood']
+        self.use_gpu = bool(self.settings['use_gpu'])
+        self.verbose = data.verbose
+        self.pressures = np.asarray(pressures, dtype=float)                 # bar, ascending
+        self.output_dir = os.path.join(data.pout, 'bear_native')
+        os.makedirs(self.output_dir, exist_ok=True)
+
+        self._check_instruments(data)
+        self.leader = self.instruments[0]
+        self.dd = data.data_dict[self.leader]
+        self.resolution = float(data.resolution[self.leader])
+        self.forward = 'FORWARD' in data.mode
+
+        ## Translation of the parameters: BeAR's parameter vector is [general | chemistry | temperature | clouds |
+        ## modules | observation shifts | error inflation] (BeAR's TransmissionModel::extractParameters); each term is
+        ## (BeAR's parameter name, kind, arguments), evaluated by _term (plain data, so that the object can be pickled
+        ## for the sampler's worker processes).
+        self.terms = []
+        self._plan_planet(data)
+        self._plan_chemistry(data)
+        self._plan_temperature(data)
+        self._plan_clouds(data)
+        self._plan_stellar_contamination(data)
+        self._plan_observations(data)
+        self._plan_noise(data)
+        self.opacity = self._opacity(data)
+
+        self._retrieval = None
+        self._retrieval_pid = None
+        self._grid_wavelengths = None
+        self._grid_order = None
+
+    # ------------------------------------------------------------------------------------------------ checks
+    def _check_instruments(self, data):
+        self.instruments = list(data.instruments)
+        missing = [ins for ins in self.instruments if data.data_dict[ins]['temperature_profile'] is None]
+        if missing:
+            raise BeARNativeError(f"code='bear-native' needs a planet model for every instrument, but instruments "
+                                  f"{missing} have no temperature profile prior.")
+        if len(data.spectrum_members) != 1:
+            groups = '; '.join(', '.join(members) for members in data.spectrum_members.values())
+            raise BeARNativeError("code='bear-native' computes one atmosphere for all instruments (one BeAR model), but "
+                                  f"the instruments have different atmospheres or model settings (groups: {groups}). "
+                                  "Use the same priors (without instrument suffixes) and settings for all instruments, "
+                                  "or code='bear'.")
+        for ins in self.instruments:
+            dd = data.data_dict[ins]
+            if not dd['petitTrans']:
+                raise NotImplementedError(f"code='bear-native' is only implemented for transmission spectra (instrument "
+                                          f"{ins} is in {data.mode[ins]} mode); use code='bear' for occultations.")
+            if dd['photometric'] or dd['stellar_weighting'] or ( isinstance(data.wav_band, dict) and ins in data.wav_band ):
+                raise NotImplementedError(f"code='bear-native' does not support response functions (wav_band, "
+                                          f"res_func), photometric data, or stellar_weighting yet (instrument {ins}); "
+                                          "use code='bear'.")
+            if dd['haze']:
+                raise BeARNativeError("The haze factor (hazefac) is not available with code='bear-native' (BeAR's "
+                                      "retrieval has no scaled Rayleigh haze); use code='bear'.")
+            if dd['cloud_species']:
+                raise BeARNativeError("Cloud species (cloud-* priors) are not available with code='bear-native'.")
+            if self.likelihood == 'bear' and ( dd['has_LM'] or dd['has_NLM'] or dd['has_GP'] ):
+                raise BeARNativeError(f"With bear_settings['likelihood'] = 'bear', BeAR computes the likelihood, which "
+                                      f"has no linear models, non-linear models, or GPs (instrument {ins}); use "
+                                      "bear_settings['likelihood'] = 'chatak'.")
+        if data.composition is not None:
+            raise BeARNativeError("clr/dirichlet composition priors are not available with code='bear-native'.")
+        if len(data.filling_line) > 0:
+            raise BeARNativeError("filling_line is not available with code='bear-native'.")
+
+    def _prior_name(self, data, base):
+        ## Name of the prior with first token base that applies to the instruments (global, or with all instruments in
+        ## its suffix), or None.
+        for pri in data.priors:
+            vec = pri.split('_')
+            if vec[0] == base and ( len(vec) == 1 or self.leader in vec[1:] ):
+                return pri
+        return None
+
+    # ------------------------------------------------------------------------------------------------ plan
+    def _plan_planet(self, data):
+        refP = _fixed_value(data.priors, 'refP')
+        if refP is None:
+            raise BeARNativeError("code='bear-native' needs a fixed reference pressure (a 'fixed' refP prior): BeAR's "
+                                  "reference pressure is part of its model configuration. Fit rprs instead.")
+        p_lo, p_hi = self.pressures[0], self.pressures[-1]
+        if not p_lo <= refP <= p_hi:
+            raise BeARNativeError(f'refP = {refP} bar is outside the pressure range [{p_lo:.1e}, {p_hi:.1e}] bar.')
+        self.reference_pressure = refP
+
+        self.terms.append(('log_g', 'log_g_mass' if data.data_dict['mass_fit'] else 'log10', ('surfgrav',)))
+        self.terms.append(('reference_radius', 'planet_radius', ()))
+        self.terms.append(('star_radius', 'scaled', ('rst', RSUN_CM)))
+
+    def _plan_chemistry(self, data):
+        dd = self.dd
+        if data.chemistry == 'free':
+            weights = dd['filling_species_weights']
+            if set(dd['filling_species']) != set(BEAR_H2_HE):
+                raise BeARNativeError("With code='bear-native' and free chemistry, the filling species must be H2 and He "
+                                      f"in BeAR's solar ratio (filling_species = {BEAR_H2_HE}), not "
+                                      f"{dict(weights) if weights else dd['filling_species']}.")
+            ratio, solar = weights['H2'] / weights['He'], BEAR_H2_HE['H2'] / BEAR_H2_HE['He']
+            if abs(ratio / solar - 1.) > H2_HE_TOLERANCE:
+                raise BeARNativeError(f"With code='bear-native', H2 and He fill the atmosphere in BeAR's solar ratio "
+                                      f"H2/He = {solar:.5f} (filling_species = {BEAR_H2_HE}), but filling_species gives "
+                                      f"{ratio:.5f}; BeAR's background has no other ratio. Use code='bear' for other "
+                                      "ratios.")
+            self.chemistry_models = [('iso', list(dd['line_species'])), ('bg', ['H2He'])]
+            for ls in dd['line_species']:
+                if ls in dd['log_line_species']:
+                    self.terms.append(('chem_' + ls + '_mr', 'pow10', (self._prior_name(data, 'line-log' + ls),)))
+                else:
+                    self.terms.append(('chem_' + ls + '_mr', 'value', (self._prior_name(data, 'line-' + ls),)))
+            self.fastchem_parameter_file = None
+            return
+
+        if data.chemistry != 'fastchem':
+            raise BeARNativeError(f"code='bear-native' supports chemistry='free' and 'fastchem', not {data.chemistry!r}.")
+        settings = data.chemistry_settings
+        if settings['mode'] != 'direct':
+            raise BeARNativeError("With code='bear-native', BeAR runs FastChem itself for each model: use "
+                                  "chemistry_settings['mode'] = 'direct' (chatak's FastChem grid is not used).")
+        if settings['condensation'] is not None:
+            raise BeARNativeError("BeAR's FastChem chemistry is gas-phase only: use chemistry_settings['condensation'] "
+                                  "= None with code='bear-native'.")
+        if self._prior_name(data, 'logPquench') is not None:
+            raise BeARNativeError("Quenching (logPquench) is not available with code='bear-native'.")
+        if dd['free_line_species']:
+            raise BeARNativeError("Free species on top of equilibrium chemistry (line-* priors with chemistry='fastchem') "
+                                  "are not available with code='bear-native'.")
+
+        files = chem.fastchem_input_files(settings)
+        if settings['elements'] is not None:
+            files = chem.build_reduced_network(files, settings['elements'], settings['ions'],
+                                               os.path.join(self.output_dir, 'fastchem'))
+        self.fastchem_parameter_file = write_fastchem_parameter_file(
+            os.path.join(self.output_dir, 'fastchem_parameters.dat'), os.path.abspath(files['abundance_file']),
+            os.path.abspath(files['logK_file']))
+
+        ## Element ratios in the order chatak applies them (BeAR applies them in the given order, too): CtoO sets O from
+        ## C (BeAR's O/C), XtoY sets X from Y (BeAR's X/Y; relative to the solar value when Y is H).
+        ratios = chem.order_element_ratios(['CtoO'] + list(data.element_ratios))
+        specs = []
+        self.terms.append(('fc_metallicity', 'pow10', (self._prior_name(data, 'logZ'),)))
+        for name in ratios:
+            element, reference = chem.ratio_elements(name)
+            specs.append(f'{element}/{reference}')
+            prior = self._prior_name(data, name)
+            bear_name = f'fc_{element.lower()}_{reference.lower()}_ratio'
+            if name == 'CtoO':
+                self.terms.append((bear_name, 'inverse', (prior,)))
+            elif reference == 'H':
+                solar = _abundance_ratio_to_h(files['abundance_file'], element)
+                self.terms.append((bear_name, 'scaled', (prior, 1. / solar)))
+            else:
+                self.terms.append((bear_name, 'value', (prior,)))
+        self.chemistry_models = [('eq', [self.fastchem_parameter_file] + specs)]
+
+    def _plan_temperature(self, data):
+        profile = self.dd['temperature_profile']
+        if profile == 'isothermal':
+            name = self._prior_name(data, 'isotemp')
+            self.temperature_model = ('const', [])
+            self.terms.append(('temperature', 'value', (name,)))
+            return
+        if profile in ('tcs', 'tls'):
+            prefix = 'Tcs' if profile == 'tcs' else 'Tls'
+            ## chatak's points go from the top (lowest pressure) to the bottom of the atmosphere, in the order of the
+            ## priors; BeAR's go from the bottom to the top.
+            names = [pri for pri in data.priors if pri.startswith(prefix)][::-1]
+            n = len(names)
+            if profile == 'tcs':
+                if n < 5:
+                    raise BeARNativeError(f"BeAR's cubic B-spline temperature profile needs at least 5 points, but "
+                                          f"there are {n} Tcs priors.")
+                self.temperature_model = ('cubicbspline', [str(n), 'absolute'])
+            else:
+                if n < 2:
+                    raise BeARNativeError(f'The linear temperature profile needs at least 2 points (Tls priors), not {n}.')
+                self.temperature_model = ('poly', [str(n - 1), '1', 'absolute'])
+            for k, name in enumerate(names):
+                self.terms.append((f'temp_t{k}', 'value', (name,)))
+            return
+        raise BeARNativeError(f"The {profile} temperature profile is not available with code='bear-native' (available: "
+                              "isothermal, tcs, and tls); use code='bear'.")
+
+    def _plan_clouds(self, data):
+        self.cloud_models = []
+        if not self.dd['gray_cloud']:
+            return
+        self.cloud_models = [('grey', [])]
+        self.terms.append(('cloud_optical_depth', 'constant', (CLOUD_OPTICAL_DEPTH,)))
+        self.terms.append(('cloud_top_pressure', 'cloud_top', (self._prior_name(data, 'ctp'),)))
+        self.terms.append(('cloud_bottom_fraction', 'constant', (CLOUD_BOTTOM_FACTOR,)))
+
+    def _plan_stellar_contamination(self, data):
+        self.modules = []
+        self.stellar_check = None
+        flags = [data.data_dict[ins]['stellar_contamination'] for ins in self.instruments]
+        if not any(flags):
+            return
+        specific = [pri for pri in data.priors if pri.split('_')[0] in tlse.STELLAR_CONTAMINATION_PRIORS
+                    and len(pri.split('_')) > 1]
+        if specific or not all(flags):
+            raise BeARNativeError("With code='bear-native', the stellar contamination is the same for all instruments "
+                                  f"(BeAR's stellar contamination module): use priors without instrument suffixes "
+                                  f"(not {specific}).")
+        folder = self.settings['stellar_grid']
+        spectra = data.bear_stellar_spectra()
+        grid = spectra.grid
+        logg = float(grid.logg[0] if self.settings['star_logg'] is None else self.settings['star_logg'])
+        metallicity = float(grid.metallicity[0] if self.settings['star_metallicity'] is None
+                            else self.settings['star_metallicity'])
+        ## (BeAR's grid model appends '+' instead of '/' to a folder without a trailing '/'.)
+        self.modules = [('stellar_contamination', ['grid', folder.rstrip('/') + '/'])]
+        self.stellar_check = tlse.StellarContamination(stellar_spectra=spectra)
+
+        self.star_temperature = data.star_effective_temperature
+        self.stellar_names = { key: self._prior_name(data, key) for key in tlse.STELLAR_CONTAMINATION_PRIORS }
+        self.terms.append(('tls_star_t_eff', 'stellar', ('T_phot',)))
+        self.terms.append(('tls_star_log_g', 'constant', (logg,)))
+        self.terms.append(('tls_star_metallicity', 'constant', (metallicity,)))
+        self.terms.append(('tls_delta_t_faculae', 'stellar', ('dT_fac',)))
+        self.terms.append(('tls_delta_t_spot', 'stellar', ('dT_spot',)))
+        self.terms.append(('tls_fraction_faculae', 'stellar', ('f_fac',)))
+        self.terms.append(('tls_fraction_spot', 'stellar', ('f_spot',)))
+
+    def _plan_observations(self, data):
+        ## One BeAR observation per instrument: the data bins (edges at the midpoints between the data wavelengths, as
+        ## chatak's band integration), the data, and their errors. Forward runs have one observation whose bins define
+        ## the model's wavelength range.
+        self.observations = []
+        for ins in self.instruments:
+            if self.forward:
+                lo, hi = data.data_dict[ins]['wav_min'], data.data_dict[ins]['wav_max']
+                n = max(int(np.ceil(np.log(hi / lo) * FORWARD_BIN_RESOLUTION)), 2)
+                edges = np.geomspace(lo, hi, n + 1)
+                lower, upper = edges[:-1], edges[1:]
+                values, errors = np.zeros(n), np.ones(n)
+            else:
+                lower, upper = bin_edges_from_centres(data.wavelength[ins])
+                values = np.asarray(data.depth[ins], dtype=float)
+                errors = np.asarray(data.depth_err[ins], dtype=float)
+            self.observations.append({'name': ins, 'lower': np.asarray(lower, dtype=float),
+                                      'upper': np.asarray(upper, dtype=float), 'data': values, 'error': errors})
+        ## Route 'bear': BeAR adds the offsets (shift_const of every observation).
+        self.shift_names = []
+        if self.likelihood == 'bear':
+            for k, ins in enumerate(self.instruments):
+                name = 'offset_' + ins if 'offset_' + ins in data.priors else None
+                self.shift_names.append(name)
+                self.terms.append((f'spectrum_shift_{k + 1}', 'shift', (name,)))
+
+    def _plan_noise(self, data):
+        ## Route 'bear': BeAR's error inflation (10**x added to all variances) from sigma_w (one instrument only).
+        self.error_inflation = False
+        if self.likelihood != 'bear':
+            return
+        sigma = [pri for pri in data.priors if pri.split('_')[0] == 'sigma' and pri.startswith('sigma_w_')]
+        used = [pri for pri in sigma if not ( _fixed_value(data.priors, pri) == 0. )]
+        if not used:
+            return
+        if len(self.instruments) > 1:
+            raise BeARNativeError("With bear_settings['likelihood'] = 'bear', BeAR has one error inflation for all "
+                                  f"data, so sigma_w is only possible with one instrument (priors {used}); use "
+                                  "bear_settings['likelihood'] = 'chatak'.")
+        self.error_inflation = True
+        self.terms.append(('error exponent', 'log10_square', (used[0],)))
+
+    def _opacity(self, data):
+        ## (BeAR symbol, folder) of the opacity sources, checked as for code='bear' (BeAR itself skips missing data).
+        settings = dict(self.settings)
+        settings['backend'] = 'python'          # only the opacity list is used (no BeAR object is built)
+        ranges = [[min(o['lower']), max(o['upper'])] for o in self.observations]
+        reference = bear_model.BeARSpectralModel(
+            mode='transmission', pressures=self.pressures, wavelength_boundaries=ranges, resolution=self.resolution,
+            settings=settings, line_species=self.dd['line_species'], cia=data.cia, rayleigh_species=data.rayleigh_species,
+            free_species=list(self.dd['line_species']) + ( ['H2', 'He'] if data.chemistry == 'free' else [] ),
+            verbose=False)
+        return list(reference.opacity)
+
+    # ------------------------------------------------------------------------------------------------ BeAR objects
+    @property
+    def parameter_names(self):
+        return [name for name, _, _ in self.terms]
+
+    def _build(self):
+        bear = bu.import_bear(self.settings['bear_path'])
+        config = bear.Config()
+        config.use_gpu = self.use_gpu
+        config.forward_model_type = 'transmission'
+        ## The opacity folders and the FastChem parameter file are absolute paths.
+        config.cross_section_file_path = ''
+        config.wavenumber_file_path = ''
+        config.retrieval_folder_path = ''
+        config.spectral_disecretisation = 2          # constant resolution
+        config.spectral_resolution = self.resolution
+        config.nb_omp_processes = int(self.settings['nb_omp_processes'])
+        config.output_path = self.output_dir.rstrip('/') + '/'
+        config.use_error_inflation = self.error_inflation
+
+        observations = []
+        for obs in self.observations:
+            edges = np.column_stack([obs['upper'], obs['lower']]).tolist()
+            o = bear.Observation(obs['name'], 'band-spectroscopy', edges, obs['data'].tolist(), obs['error'].tolist())
+            if self.likelihood == 'bear':
+                o.spectrum_modifier_id = 'shift_const'
+            observations.append(o)
+
+        symbols, folders = [s for s, _ in self.opacity], [f for _, f in self.opacity]
+        model = bear.TransmissionModelConfig(int(self.pressures.size), float(self.pressures[-1]),
+                                             float(self.pressures[0]), self.temperature_model[0],
+                                             list(self.temperature_model[1]), [m for m, _ in self.chemistry_models],
+                                             [list(p) for _, p in self.chemistry_models], symbols, folders)
+        model.reference_pressure = float(self.reference_pressure)
+        model.cloud_model = [m for m, _ in self.cloud_models]
+        model.cloud_model_parameters = [list(p) for _, p in self.cloud_models]
+        model.modules = [m for m, _ in self.modules]
+        model.modules_parameters = [list(p) for _, p in self.modules]
+
+        priors = [bear.Prior('uniform', name, list(BEAR_PRIOR_BOUNDS)) for name in self.parameter_names]
+        retrieval = bear.Retrieval(config, model, observations, priors)
+        if retrieval.nbParameters() != len(self.terms):
+            raise RuntimeError(f'BeAR expects {retrieval.nbParameters()} parameters, chatak gives {len(self.terms)} '
+                               f'({self.parameter_names}).')
+        ## keep the configuration objects alive with the retrieval object (it keeps pointers to them)
+        return {'retrieval': retrieval, 'config': config, 'model': model, 'observations': observations,
+                'priors': priors}
+
+    @property
+    def retrieval(self):
+        ## BeAR's retrieval object, built at the first use in each process (it cannot be pickled or shared after a fork).
+        if self._retrieval is None or self._retrieval_pid != os.getpid():
+            self._retrieval = self._build()
+            self._retrieval_pid = os.getpid()
+            wavelengths = np.array(self._retrieval['retrieval'].spectral_grid.wavelength_list, dtype=float)
+            self._grid_order = np.argsort(wavelengths)
+            self._grid_wavelengths = wavelengths[self._grid_order]
+        return self._retrieval['retrieval']
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state['_retrieval'] = None
+        state['_retrieval_pid'] = None
+        return state
+
+    @property
+    def grid_wavelengths(self):
+        """Wavelengths of BeAR's model grid (micron, ascending)."""
+        self.retrieval
+        return self._grid_wavelengths
+
+    # ------------------------------------------------------------------------------------------------ models
+    def _stellar_parameters(self, pv):
+        ## Stellar contamination parameters (arguments of stellar_contamination.StellarContamination.check).
+        names = self.stellar_names
+        value = lambda key: None if names[key] is None else float(pv[names[key]])
+        t_phot = float(self.star_temperature) if names['Tphot'] is None else value('Tphot')
+        return {'T_phot': t_phot, 'f_spot': value('fspot'), 'T_spot': value('Tspot'), 'f_fac': value('ffac'),
+                'T_fac': value('Tfac')}
+
+    def _term(self, kind, args, pv):
+        ## Value of one parameter of BeAR's vector from chatak's parameter values pv.
+        if kind == 'value':
+            return float(pv[args[0]])
+        if kind == 'pow10':
+            return 10.**float(pv[args[0]])
+        if kind == 'log10':
+            return np.log10(float(pv[args[0]]))
+        if kind == 'scaled':
+            return float(pv[args[0]]) * args[1]
+        if kind == 'inverse':
+            return 1. / float(pv[args[0]])
+        if kind == 'constant':
+            return args[0]
+        if kind == 'planet_radius':
+            return float(pv['rprs']) * float(pv['rst']) * RSUN_CM
+        if kind == 'log_g_mass':
+            rp = float(pv['rprs']) * float(pv['rst']) * RSUN_CM
+            return np.log10(GM_EARTH_CGS * float(pv['mp']) / rp**2)
+        if kind == 'cloud_top':
+            ## chatak's deck is opaque at the levels with P > ctp. BeAR makes the layer that contains its cloud top
+            ## cloudy (and all layers below), so its cloud top is set just below the first level with P > ctp: the deck
+            ## is then the same as chatak's (within 1 ppm at R = 20000). A deck below the atmosphere has no cloud.
+            ctp = float(pv[args[0]])
+            k = int(np.searchsorted(self.pressures, ctp, side='right'))
+            return ctp if k >= self.pressures.size else float(self.pressures[k]) * ( 1. + CLOUD_LEVEL_OFFSET )
+        if kind == 'stellar':
+            p = self._stellar_parameters(pv)
+            if args[0] == 'T_phot':
+                return p['T_phot']
+            if args[0] == 'dT_fac':
+                return 0. if p['T_fac'] is None else p['T_fac'] - p['T_phot']
+            if args[0] == 'dT_spot':
+                return 0. if p['T_spot'] is None else p['T_phot'] - p['T_spot']
+            return 0. if p[args[0]] is None else p[args[0]]
+        if kind == 'shift':
+            return 0. if args[0] is None else float(pv[args[0]])
+        if kind == 'log10_square':
+            with np.errstate(divide='ignore'):
+                return float(np.log10(float(pv[args[0]])**2))
+        raise ValueError(f'Unknown parameter kind {kind!r}.')
+
+    def parameter_vector(self, parameter_values, shifts=True):
+        """BeAR's physical parameter vector for chatak's parameter values, or (None, reason) if they are invalid. With
+        shifts=False, the observation shifts (route 'bear') are zero (chatak adds the offsets itself)."""
+        if self.stellar_check is not None:
+            reason = self.stellar_check.check(**{k: v for k, v in self._stellar_parameters(parameter_values).items()
+                                                 if v is not None or k == 'T_phot'})
+            if reason is not None:
+                return None, f'invalid stellar contamination parameters ({reason})'
+        vector = []
+        for name, kind, args in self.terms:
+            if not shifts and kind == 'shift':
+                vector.append(0.)
+            else:
+                vector.append(float(self._term(kind, args, parameter_values)))
+        return vector, None
+
+    def model(self, parameter_values, high_resolution=False):
+        """Binned spectra (ppm) of the instruments, {ins: array in the data order}, and, with high_resolution, the
+        spectrum (ppm) on BeAR's model grid (ascending wavelengths, see grid_wavelengths), as (spectra, high-resolution
+        spectrum or None, reason): spectra is None (with the reason) for an invalid model."""
+        vector, reason = self.parameter_vector(parameter_values, shifts=False)
+        if vector is None:
+            return None, None, reason
+        output = self.retrieval.computeModel(vector, bool(high_resolution))
+        if output.neglect_model:
+            return None, None, 'BeAR rejects the model (e.g., FastChem did not converge, abundances sum to more than 1, ' \
+                               'or temperatures below 50 K)'
+        spectra = { ins: np.asarray(output.spectrum_obs[k], dtype=float) for k, ins in enumerate(self.instruments) }
+        high = None
+        if high_resolution:
+            high = np.asarray(output.spectrum, dtype=float)[self._grid_order]
+        return spectra, high, None
+
+    def loglike(self, parameter_values):
+        """BeAR's log-likelihood (route 'bear'), or None for invalid parameters."""
+        vector, _ = self.parameter_vector(parameter_values, shifts=True)
+        if vector is None:
+            return None
+        log_like = self.retrieval.computeLikelihood(vector)
+        ## BeAR returns -1e30 for the models it rejects
+        return None if log_like <= -1e30 else float(log_like)
+
+    def atmosphere(self, parameter_values, species):
+        """Atmospheric structure of BeAR's model: {'pressures' [bar], 'temperatures' [K], 'vmr': {species: VMR}} over
+        the levels (ascending pressures), or None for invalid parameters."""
+        vector, _ = self.parameter_vector(parameter_values, shifts=False)
+        if vector is None:
+            return None
+        out = self.retrieval.computeAtmosphereStructure(vector, list(species))
+        if out.neglect_model:
+            return None
+        pressures = np.asarray(out.pressure, dtype=float)
+        order = np.argsort(pressures)
+        mixing = np.asarray(out.mixing_ratios, dtype=float)
+        if mixing.shape[0] != len(species):
+            mixing = mixing.T
+        return {'pressures': pressures[order], 'temperatures': np.asarray(out.temperature, dtype=float)[order],
+                'vmr': { sp: mixing[k][order] for k, sp in enumerate(species) }}

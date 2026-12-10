@@ -43,6 +43,7 @@ from . import chemistry as chem
 from . import stellar_contamination as tlse
 from . import bear_utils as bu
 from . import bear_model
+from . import bear_native
 
 log2pi = np.log(2. * np.pi)  # ln(2*pi)
 
@@ -134,8 +135,10 @@ def multinest_equal_weighted(equal_weighted_posterior):
 RETRIEVAL_MODES = ['transmission', 'occultations']
 FORWARD_MODES = ['forward-transmission', 'forward-occultations']
 OCCULTATION_MODES = ['occultations', 'forward-occultations']
-## Forward-model codes: 'petit' (petitRADTRANS) and 'bear' (BeAR, see bear_model.py).
-SUPPORTED_CODES = ('petit', 'bear')
+## Forward-model codes: 'petit' (petitRADTRANS), 'bear' (BeAR's radiative transfer with chatak's atmosphere, see
+## bear_model.py), and 'bear-native' (BeAR's own retrieval models, see bear_native.py).
+SUPPORTED_CODES = ('petit', 'bear', 'bear-native')
+BEAR_CODES = ('bear', 'bear-native')
 
 class load(object):
     ## Model settings that are saved in (and restored from) setup.txt. A value of None means "use the default".
@@ -220,6 +223,15 @@ class load(object):
         #         spectra: 'auto' (default; chatak's compiled BeAR extension if it is built, see bear_ext/build.sh,
         #         otherwise BeAR's Python module), 'extension', or 'python'. Both give the same spectra; the extension
         #         is faster with clouds or haze (no cloud optical-depth array is passed to BeAR's Python module).
+        #       code='bear-native': BeAR's own retrieval models (bear.Retrieval; see bear_native.py): BeAR computes the
+        #       atmosphere, the spectrum, the stellar contamination, and the binning to the data, for all instruments at
+        #       once (one atmosphere: no instrument-specific atmosphere priors). The same settings as code='bear', and
+        #       bear_settings['likelihood']: 'chatak' (default; BeAR's binned spectra with chatak's likelihood and noise
+        #       models) or 'bear' (BeAR's likelihood: offsets, and sigma_w only with one instrument). Transmission only,
+        #       with a fixed refP, isothermal, tcs, or tls temperature profiles, free chemistry with H2 and He in BeAR's
+        #       solar ratio (filling_species = {'H2': 0.5, 'He': 0.085114}) or FastChem (direct mode, gas phase, no
+        #       quenching or free species), a grey cloud deck (ctp), and stellar contamination priors without instrument
+        #       suffixes; no haze, response functions, photometry, or convolution yet.
         # share_spectra: if True (default), instruments with the same atmosphere and model settings share one forward
         #                model spectrum, computed once per likelihood evaluation; each instrument then convolves,
         #                contaminates (stellar contamination), and bins its part of it. Instruments share a spectrum when
@@ -257,9 +269,9 @@ class load(object):
             'share_spectra': share_spectra,
         }
         ## BeAR uses volume mixing ratios only (petit_vmr is always True with code='bear').
-        if code == 'bear' and petit_vmr is False:
-            raise ValueError("code='bear' uses volume mixing ratios only; do not pass petit_vmr=False (all abundances "
-                             "are VMRs with code='bear').")
+        if code in BEAR_CODES and petit_vmr is False:
+            raise ValueError(f"code='{code}' uses volume mixing ratios only; do not pass petit_vmr=False (all abundances "
+                             f"are VMRs with code='{code}').")
 
         self.wavelength = wavelength
         self.depth = depth
@@ -411,13 +423,18 @@ class load(object):
         ## Validate the forward-model code and its settings.
         if self.code not in SUPPORTED_CODES:
             raise ValueError(f"Unknown code {self.code!r}; must be one of {SUPPORTED_CODES}.")
-        if self.code != 'bear':
+        if self.code not in BEAR_CODES:
             return
         self.bear_settings = bear_model.normalize_settings(self.bear_settings)
         self.petit_vmr = True
         if self.chemistry == 'easychem':
-            raise ValueError("chemistry='easychem' (pRT's equilibrium chemistry table) is not available with code='bear'; "
-                             "use chemistry='fastchem'.")
+            raise ValueError(f"chemistry='easychem' (pRT's equilibrium chemistry table) is not available with "
+                             f"code='{self.code}'; use chemistry='fastchem'.")
+        likelihood = self.bear_settings['likelihood']
+        if likelihood not in bear_native.LIKELIHOODS:
+            raise ValueError(f"bear_settings['likelihood'] must be one of {bear_native.LIKELIHOODS}, not {likelihood!r}.")
+        if self.code == 'bear' and likelihood != 'chatak':
+            raise ValueError("bear_settings['likelihood'] = 'bear' (BeAR's likelihood) needs code='bear-native'.")
 
     def bear_stellar_spectra(self):
         ## Stellar spectra of bear_settings['stellar_grid'] (code='bear'), at the grid's log g and [M/H].
@@ -717,7 +734,7 @@ class load(object):
     def band_integrated(self, ins):
         # True if the forward model of this instrument is integrated with our own band integration (instead of pRT rebinning).
         # BeAR models are always integrated over the data bins (as in BeAR), with a top-hat without response function.
-        if self.code == 'bear' and isinstance(self.mode, dict) and self.mode.get(ins, None) in RETRIEVAL_MODES:
+        if self.code in BEAR_CODES and isinstance(self.mode, dict) and self.mode.get(ins, None) in RETRIEVAL_MODES:
             return True
         has_response = isinstance(self.wav_band, dict) and ( ins in self.wav_band )
         return has_response or self._instrument_flag('photometric', ins) or self._instrument_flag('stellar_weighting', ins)
@@ -726,7 +743,7 @@ class load(object):
         # PHOENIX stellar spectrum (wavelength [micron], F_lambda [erg/s/cm^2/cm]) at star_effective_temperature.
         # It is computed only once and cached (the PHOENIX table is read/downloaded only at the first call). With
         # code='bear', the spectrum comes from the stellar grid of bear_settings.
-        if getattr(self, '_stellar_spectrum', None) is None and self.code == 'bear':
+        if getattr(self, '_stellar_spectrum', None) is None and self.code in BEAR_CODES:
             spectra = self.bear_stellar_spectra()
             lo, hi = spectra.teff_range
             if not lo <= self.star_effective_temperature <= hi:
@@ -1221,11 +1238,11 @@ class load(object):
         # Going through the instruments and checking the priors to set the fitting type, line and cloud species.
         for i in range( len(self.instruments) ):
 
-            if self.code == 'bear':
+            if self.code in BEAR_CODES:
                 ## BeAR: constant resolving power of the model (opacity sampling), and BeAR species names (no suffix).
                 value = self.resolution[self.instruments[i]]
                 if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)) or value <= 0:
-                    raise ValueError(f"With code='bear', resolution must be a positive integer (the constant resolving "
+                    raise ValueError(f"With code='{self.code}', resolution must be a positive integer (the constant resolving "
                                      f"power of the BeAR model), not {value!r} for instrument {self.instruments[i]}.")
                 resolution = ''
                 self.data_dict[ self.instruments[i] ]['opacity_mode'] = None
@@ -1496,7 +1513,7 @@ class load(object):
         ## Covering fractions must stay in [0, 1]; the temperatures must be in the range of the PHOENIX table (pRT clamps
         ## them otherwise), (T_min, T_max], or of the stellar grid with code='bear', [T_min, T_max]. Priors without bounds
         ## (e.g., normal) are checked for each model instead.
-        if self.code == 'bear':
+        if self.code in BEAR_CODES:
             t_min, t_max = self.bear_stellar_spectra().teff_range
             label = f"the stellar grid [{t_min:.0f}, {t_max:.0f}] K"
             outside = lambda lo, hi: lo < t_min or hi > t_max
@@ -1601,7 +1618,7 @@ class load(object):
         for ins in self.instruments:
             if self.data_dict[ins]['temperature_profile'] is None:
                 continue
-            if not self.share_spectra:
+            if not self.share_spectra and self.code != 'bear-native':
                 key = ins
             else:
                 key = (tuple(repr(self.data_dict[ins].get(name, None)) for name in self._SPECTRUM_SETTINGS),
@@ -1609,7 +1626,7 @@ class load(object):
             keyed.setdefault(key, []).append(ins)
 
         for members in keyed.values():
-            if self.code == 'bear':
+            if self.code in BEAR_CODES:
                 ## One BeAR spectrum: a call costs nearly the same whatever its wavelength range at low resolution, and
                 ## the extension leaves the gaps between the ranges out of the grid.
                 groups = [members]
@@ -1635,13 +1652,18 @@ class load(object):
         self.models = {}
         self.chemistry_backend = None
         self.chemistry_adapters = {}
+        self.native = None
         self._spectrum_groups()
         pressures = np.logspace(self.pressure_range[0], self.pressure_range[1], self.pressure_points)
+        if self.code == 'bear-native':
+            ## BeAR's retrieval object computes the atmosphere, the spectra, and their binning (see bear_native.py).
+            self.native = bear_native.NativeRetrieval(self, pressures)
+            return
         if self.chemistry != 'free':
             work_dir = os.path.join(self.pout, 'fastchem') if self.pout is not None else None
             self.chemistry_backend = chem.make_backend(self.chemistry, self.chemistry_settings, work_dir=work_dir,
                                                        verbose=self.verbose,
-                                                       molar_mass=bu.species_molar_mass if self.code == 'bear' else None)
+                                                       molar_mass=bu.species_molar_mass if self.code in BEAR_CODES else None)
             if self.element_ratios:
                 self.chemistry_backend.check_element_ratios(self.element_ratios)
 
@@ -1802,7 +1824,7 @@ class fit(object):
         ## Worker processes are forked by default. With BeAR on the GPU, they are started with spawn instead (a forked
         ## process cannot use CUDA safely), and all of them share the GPU, which needs MPS or the shared compute mode.
         self.pool_start_method = None
-        if data.code == 'bear' and data.bear_settings.get('use_gpu', False) and nthreads is not None and nthreads > 1:
+        if data.code in BEAR_CODES and data.bear_settings.get('use_gpu', False) and nthreads is not None and nthreads > 1:
             problem = bu.gpu_sharing_problem()
             if problem is not None:
                 raise ValueError(f'With BeAR on the GPU (use_gpu) and nthreads = {nthreads}, all sampler processes '
@@ -2155,7 +2177,13 @@ class fit(object):
         log_likelihood = 0.0
 
         # Evaluate the model first:
-        if self.data.wavelength is not None:
+        if self.data.wavelength is not None and self.model.native_likelihood:
+            ## code='bear-native' with bear_settings['likelihood'] = 'bear': BeAR computes the likelihood.
+            native = self.model.native_loglike(self.posteriors)
+            if native is None:
+                return -1e101
+            log_likelihood += native
+        elif self.data.wavelength is not None:
             self.model.generate(self.posteriors, True)
             if self.model.modelOK:
                 log_likelihood += self.model.get_loglikelihood(self.posteriors)
@@ -2219,7 +2247,7 @@ class fit(object):
         theta = composition.theta_from_parameters(parameter_values, self.composition)
         X, _ = composition.params_to_vmr(theta, self.composition)
         return composition.derived_quantities(X, self.composition['X_min'], background=self.composition['background'],
-                                              molar_mass=bu.species_molar_mass if self.data.code == 'bear' else None)
+                                              molar_mass=bu.species_molar_mass if self.data.code in BEAR_CODES else None)
 
 class model(object):
     def __init__(self, data, convolve=False, resolving_power=None):
@@ -2243,6 +2271,14 @@ class model(object):
         self.convolve = convolve
         self.resolving_power = resolving_power
 
+        ## code='bear-native': BeAR's retrieval object computes the binned spectra (bear_settings['likelihood'] = 'chatak')
+        ## or the likelihood itself ('bear'); see bear_native.py.
+        self.native = getattr(self.data, 'native', None)
+        self.native_likelihood = self.native is not None and self.native.likelihood == 'bear'
+        if self.native is not None and self.convolve:
+            raise NotImplementedError("Convolving the models (convolve=True) is not implemented for code='bear-native' "
+                                      "yet; use code='bear'.")
+
         ## Band-integration kernels (one per band-integrated instrument), built at the first model evaluation on the
         ## native model wavelength grid and then reused.
         self._band_kernels = {}
@@ -2251,6 +2287,7 @@ class model(object):
         ## current model evaluation; and the part of that grid of each instrument (see native_indices).
         self._native = {}
         self._native_slices = {}
+        self._native_parameters = None          # parameter values of the last model (code='bear-native')
 
         ## Instrumental dependence of various parameters
         self.line_inames = {}
@@ -2265,7 +2302,7 @@ class model(object):
 
         ## Stellar contamination (transit light source effect) factors, computed from PHOENIX spectra.
         self.stellar_contamination = None
-        if any(self.data_dict[ins].get('stellar_contamination', False) for ins in self.instruments):
+        if self.native is None and any(self.data_dict[ins].get('stellar_contamination', False) for ins in self.instruments):
             self.stellar_contamination = tlse.StellarContamination(
                 stellar_spectra=self.data.bear_stellar_spectra() if self.data.code == 'bear' else None)
         ## Prior-name prefixes (lower case) and the dictionary saving their instrument suffixes.
@@ -2703,12 +2740,17 @@ class model(object):
         if not self._set_composition(parameter_values):
             return
 
+        ## code='bear-native': the spectra of all instruments from BeAR's retrieval object.
+        if self.native is not None:
+            self._bear_native_spectra(parameter_values, rebin)
+
         for ins in self.instruments:
 
             ## We do the calculation ONLY is there is temperature profile available for this instrument. Otherwise the spectrum is simply zeros
             if self.data_dict[ins]['temperature_profile'] is not None:
 
-                self._instrument_spectrum(ins, parameter_values, rebin)
+                if self.native is None:
+                    self._instrument_spectrum(ins, parameter_values, rebin)
 
             else:
                 ## Okay so temperature profile is None, i.e., no planetary model, but we are still fitting a line or a non-linear func, or a GP func
@@ -2753,6 +2795,45 @@ class model(object):
             if 'FORWARD' not in self.data.mode.keys():
                 self.model_spec[ins]['variances'] = self.data.depth_err[ins] ** 2 + parameter_values['sigma_w_' + ins ] ** 2
 
+
+    def _bear_native_spectra(self, parameter_values, rebin):
+        ## code='bear-native': spectra (model_spec[ins]['wavelength'], ['spectrum']) of all instruments from BeAR's
+        ## retrieval object; with rebin, BeAR's binned spectra (at the data wavelengths), otherwise the instrument's part
+        ## of BeAR's model grid (see native_indices).
+        self._native_parameters = dict(parameter_values)
+        spectra, high, reason = self.native.model(parameter_values, high_resolution=not rebin)
+        if spectra is None:
+            self._set_invalid(reason)
+            for ins in self.native.instruments:
+                self._invalid_model_spectrum(ins)
+            return
+        for ins in self.native.instruments:
+            if rebin:
+                wavelength, spectrum = np.copy(self.data.wavelength[ins]), spectra[ins]
+            else:
+                grid = self.native.grid_wavelengths
+                part = bear_native.grid_slice(grid, self.data_dict[ins]['wav_min'], self.data_dict[ins]['wav_max'])
+                self._native_slices[ins] = part
+                wavelength, spectrum = grid[part], high[part]
+            self.model_spec[ins]['wavelength'] = wavelength
+            self.model_spec[ins]['spectrum'] = spectrum
+
+    def _bear_native_atmosphere(self, parameter_values):
+        ## code='bear-native': BeAR's atmosphere (the same for all instruments) at its levels (see get_atmosphere), or
+        ## None. The mean molar mass is that of the returned species: exact with free chemistry, while FastChem's full
+        ## network has more species than BeAR's.
+        species = set(self.data_dict[self.native.leader]['line_species']) | set(self.data.rayleigh_species) | {'H2', 'He'}
+        if self.data.chemistry != 'free':
+            species |= set(bu.BEAR_SPECIES)
+        species = sorted(species)
+        atmosphere = self.native.atmosphere(parameter_values, species)
+        if atmosphere is not None:
+            atmosphere['mmw'] = sum(atmosphere['vmr'][sp] * bu.species_molar_mass(sp) for sp in species)
+        return atmosphere
+
+    def native_loglike(self, parameter_values):
+        ## code='bear-native' with bear_settings['likelihood'] = 'bear': BeAR's log-likelihood, or None (invalid model).
+        return self.native.loglike(parameter_values)
 
     def _native_spectrum(self, leader, parameter_values):
         ## Spectrum on the model wavelength grid of the group of instruments whose model is that of instrument leader
@@ -2949,6 +3030,11 @@ class model(object):
         self.modelOK = True
         self.invalid_reason = None
         out = { ins: None for ins in instruments }
+        if self.native is not None:
+            atmosphere = self._bear_native_atmosphere(parameter_values) if instruments else None
+            out = { ins: atmosphere for ins in instruments }
+            self.modelOK = all(value is not None for value in out.values())
+            return out if instrument is None else out.get(instrument, None)
         if self._set_composition(parameter_values):
             for ins in instruments:
                 self.modelOK = True
@@ -2967,6 +3053,8 @@ class model(object):
 
     def current_atmosphere(self, ins):
         ## Atmospheric structure (see get_atmosphere) of the last model computed for instrument ins.
+        if self.native is not None:
+            return self._bear_native_atmosphere(self._native_parameters)
         m = self.models[ins]
         if self.data.code == 'bear':
             return m.atmosphere()
