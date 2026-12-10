@@ -24,11 +24,13 @@ set -eo pipefail
 source /work2/lbuc/japa/Codes/chatak/tests/cluster/bear_env.sh
 
 # ---- Configurations (LSB_JOBINDEX = 1, 2, ...) ----
+# Synthetic data and retrieval at R = 2000 (output folders BeARInjection_<case>_truth-<code>_R2000-2000...; the folders of
+# earlier runs, without the resolutions in their names, are not resumed). High resolution: submit_bear_highres_injection_gpu.lsf.
 CONFIGS=(
-    "--case free"
-    "--case eq"
-    "--case eq-high"
-    "--case free --truth-code petit"
+    "--case free --resolution 2000 --truth-resolution 2000"
+    "--case eq --resolution 2000 --truth-resolution 2000"
+    "--case eq-high --resolution 2000 --truth-resolution 2000"
+    "--case free --truth-code petit --resolution 2000 --truth-resolution 2000"
 )
 INDEX="${LSB_JOBINDEX:-1}"
 CONFIG="${CONFIGS[$((INDEX - 1))]}"

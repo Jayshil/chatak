@@ -1,0 +1,55 @@
+#!/bin/bash
+# Injection-recovery retrievals with high-resolution synthetic data (tests/Retrieval_bear_injection.py --gpu): the data
+# are computed at R = 100,000 (--truth-resolution) and retrieved at R = 20,000 or 50,000 (--resolution), so that the
+# retrieval's model samples the opacities on a coarser grid than the data, as for real data. One sampler process per
+# core (-n); all of them share the GPU through MPS (mps=yes). Single process instead (any GPU mode): -n 1.
+#
+# Expected (forward models at the injected values, before running this job): the binned R = 20,000 model differs from
+# the R = 100,000 one by 10-20 ppm rms (opacity sampling noise, mean ~0), against 5.5-7 ppm uncertainties in F322W2 and
+# F444W: delta chi^2 ~ 2100 (free) and ~ 940 (eq) over 553 bins; at R = 50,000: ~ 310 and ~ 170.
+#
+# Configurations:
+#   1 free, code=bear,        R 100,000 -> 20,000      2 eq, code=bear,        R 100,000 -> 20,000
+#   3 free, code=bear,        R 100,000 -> 50,000      4 eq, code=bear,        R 100,000 -> 50,000
+#   5 free, code=bear-native, R 100,000 -> 20,000      6 eq, code=bear-native, R 100,000 -> 20,000
+#   (bear-native: data from code='bear-native', its setup: refP fixed, rprs fitted, BeAR's H2/He, no response functions;
+#    route M, chatak's likelihood)
+# Output folders: tests/Analysis/BeARInjection_<case>_truth-<code>_R100000-<R>[_native]_gpu.
+#
+# Submit from the repository's tests/ folder (edit the queue here, and the environment in cluster/bear_env.sh):
+#     bsub < cluster/submit_bear_highres_injection_gpu.lsf
+#     bsub -J "chatak-bear-highres[1,2]" < cluster/submit_bear_highres_injection_gpu.lsf
+# A job resumes from its checkpoint if one exists; to start from scratch: RESTART=1 bsub < ...
+#
+#BSUB -J "chatak-bear-highres[1-6]"
+#BSUB -q gpudtuspace
+#BSUB -gpu "num=1:mode=exclusive_process:mps=yes"
+#BSUB -n 4
+#BSUB -R "span[hosts=1]"
+#BSUB -R "rusage[mem=4GB]"
+#BSUB -W 24:00
+#BSUB -o chatak-bear-highres_%J_%I.out
+#BSUB -e chatak-bear-highres_%J_%I.err
+
+set -eo pipefail
+
+# Environment (modules, conda, BeAR/opacity/stellar grid/FastChem locations): edit cluster/bear_env.sh
+source /work2/lbuc/japa/Codes/chatak/tests/cluster/bear_env.sh
+
+CONFIGS=(
+    "--case free --gpu --truth-resolution 100000 --resolution 20000"
+    "--case eq --gpu --truth-resolution 100000 --resolution 20000"
+    "--case free --gpu --truth-resolution 100000 --resolution 50000"
+    "--case eq --gpu --truth-resolution 100000 --resolution 50000"
+    "--case free --code bear-native --truth-code bear-native --likelihood chatak --gpu --truth-resolution 100000 --resolution 20000"
+    "--case eq --code bear-native --truth-code bear-native --likelihood chatak --gpu --truth-resolution 100000 --resolution 20000"
+)
+INDEX="${LSB_JOBINDEX:-1}"
+CONFIG="${CONFIGS[$((INDEX - 1))]}"
+EXTRA=""
+if [ "${RESTART:-0}" = "1" ]; then EXTRA="--restart"; fi
+
+echo "Host: $(hostname); GPU: $(nvidia-smi --query-gpu=name --format=csv,noheader); configuration $INDEX: $CONFIG"
+CMD="python -u /work2/lbuc/japa/Codes/chatak/tests/Retrieval_bear_injection.py $CONFIG $EXTRA"
+echo "Running: $CMD"
+$CMD

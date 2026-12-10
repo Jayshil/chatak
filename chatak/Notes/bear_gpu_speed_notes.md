@@ -411,6 +411,27 @@ spectra); optionally sending BeAR's stdout to a log file, since it prints every 
   never reached. (This also confirms the open point of section 6: BeAR makes the layer containing the cloud top cloudy.)
 - Plots: the atmosphere plots shade the cloud between top and bottom.
 
+## 8d. High-resolution injection test (written 2026-12-10, not run yet)
+
+- tests/Retrieval_bear_injection.py: `--truth-resolution` (synthetic data, default R = 100,000) and `--resolution`
+  (retrieval, default now R = 20,000, was 2000). Both are in the output folder's name
+  (BeARInjection_<case>_truth-<code>_R<truth>-<retrieval>[_native][_gpu]; 'ck' for --truth-code petit), so earlier
+  folders are not resumed. The earlier LSF scripts now pass `--resolution 2000 --truth-resolution 2000`.
+- Job: tests/cluster/submit_bear_highres_injection_gpu.lsf (6 configurations: free/eq with code='bear' at R = 20,000
+  and 50,000, and free/eq with code='bear-native' at 20,000; all with R = 100,000 data).
+- Expected from forward models at the injected values (code='bear', CPU): the binned model at lower R differs from the
+  R = 100,000 model by opacity-sampling noise (mean ~0), against uncertainties of 5.5 / 7.0 / 16 / 12.5 ppm (median;
+  F322W2, F444W, F150W2 x2):
+
+  | R | rms difference (ppm), free | delta chi^2, free / eq (553 bins) |
+  |---|---|---|
+  | 50,000 | 7 / 7 / 5 / 5 | 307 / 166 |
+  | 20,000 | 18 / 20 / 12 / 12 | 2079 / 936 |
+  | 2,000 | 66 / 81 / 39 / 39 | 28030 / 10661 |
+
+  So at R = 20,000 the retrieval must absorb delta chi^2 ~ 1000-2000 (biases and too-narrow posteriors likely; the
+  R = 100,000 data are themselves ~4 ppm from the converged spectrum, which does not matter here).
+
 ## 9. Planned: ground-based high resolution
 
 - In bear-native first (BeAR has high-resolution observations, model transforms, GPU likelihood kernels, velocity and
@@ -465,4 +486,5 @@ BeAR), the user builds the extension with one command. To be implemented after t
 - chatak/bear_native.py (code='bear-native').
 - tests/cluster/check_bear_native.py + submit_bear_native_check.lsf, submit_bear_native_retrievals_gpu.lsf.
 - chatak/clouds.py (finite gray cloud deck, section 8c).
-- tests/Retrieval_bear_injection.py (`--backend`, `--code`, `--likelihood`; `--truth-code bear-native`).
+- tests/cluster/submit_bear_highres_injection_gpu.lsf (section 8d).
+- tests/Retrieval_bear_injection.py (`--truth-resolution`, `--backend`, `--code`, `--likelihood`; `--truth-code bear-native`).

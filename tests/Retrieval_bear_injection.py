@@ -22,17 +22,26 @@ He are in BeAR's solar ratio, and no response functions are used (code='bear-nat
 opacities at other wavelengths (BeAR's retrieval grid includes the bin edges), which differs by much more than the
 noise at R = 2000.
 
+Resolution: the synthetic data are computed at --truth-resolution (default R = 100,000) and retrieved at --resolution
+(default R = 20,000), so that the opacity sampling of the retrieval's model is tested as for real data (the M1 bins are
+at R ~ 250). Both appear in the output folder's name (e.g. BeARInjection_free_truth-bear_R100000-20000_gpu); with
+--truth-code petit, the synthetic data are from petitRADTRANS's correlated-k opacities ('ck' in the name). Use
+--truth-resolution equal to --resolution for a test without the sampling difference (as in the earlier runs at
+R = 2000: --resolution 2000 --truth-resolution 2000).
+
 Examples:
     python Retrieval_bear_injection.py --case free
     python Retrieval_bear_injection.py --case eq --gpu
     python Retrieval_bear_injection.py --case free --truth-code petit
     python Retrieval_bear_injection.py --case free --code bear-native --truth-code bear-native --gpu
     python Retrieval_bear_injection.py --case free --code bear-native --likelihood bear --truth-code bear-native --gpu
+    python Retrieval_bear_injection.py --case free --resolution 2000 --truth-resolution 2000
 
 Environment: BEAR_PATH (BeAR folder), BEAR_OPACITY_PATH (or BEAR_MOLECULE_PATH, BEAR_ATOM_PATH, BEAR_CIA_PATH),
 FASTCHEM_INPUT_PATH (eq cases).
 """
 import argparse
+import gc
 import os
 import sys
 import time
@@ -65,7 +74,10 @@ def parse_args():
     parser.add_argument('--backend', choices=['auto', 'extension', 'python'], default='auto',
                         help="bear_settings['backend']: chatak's BeAR extension or BeAR's Python module (auto: the "
                              "extension if it is built)")
-    parser.add_argument('--resolution', type=int, default=2000, help='BeAR resolving power (data bins: R ~ 250)')
+    parser.add_argument('--resolution', type=int, default=20000,
+                        help='BeAR resolving power of the retrieval (data bins: R ~ 250)')
+    parser.add_argument('--truth-resolution', type=int, default=100000,
+                        help='BeAR resolving power of the synthetic data (not used with --truth-code petit)')
     parser.add_argument('--sampler', default='dynamic_dynesty')
     parser.add_argument('--nlive', type=int, default=500)
     parser.add_argument('--nthreads', type=int, default=int(os.environ.get('SLURM_CPUS_PER_TASK', os.environ.get('LSB_DJOB_NUMPROC', 1))),
@@ -81,7 +93,8 @@ def parse_args():
 
 
 def configuration_tag(args):
-    tag = f'{args.case}_truth-{args.truth_code}'
+    truth_resolution = 'ck' if args.truth_code == 'petit' else args.truth_resolution
+    tag = f'{args.case}_truth-{args.truth_code}_R{truth_resolution}-{args.resolution}'
     if args.code == 'bear-native':
         tag += '_native' + ( '-bearlike' if args.likelihood == 'bear' else '' )
     return tag + ( '_gpu' if args.gpu else '' )
@@ -166,7 +179,9 @@ def opacity_settings():
     return settings, cia_path is not None and os.path.isdir(os.path.join(cia_path, 'H2-H2'))
 
 
-def model_settings(args, code):
+def model_settings(args, code, resolution=None):
+    ## resolution: BeAR resolving power (default: args.resolution, the retrieval's)
+    resolution = args.resolution if resolution is None else resolution
     opacities, has_cia = opacity_settings()
     cia = ['H2--H2', 'H2--He'] if ( code == 'petit' or has_cia ) else []
     settings = dict(mode='transmission', pressure_range=[-6, 2], rayleigh_species=['H2', 'He'], cia=cia)
@@ -177,10 +192,10 @@ def model_settings(args, code):
         settings.update(chemistry='fastchem', line_species=['H2O', 'CO2', 'CH4', 'CO'],
                         chemistry_settings={'input_path': os.environ.get('FASTCHEM_INPUT_PATH')})
     if code == 'bear':
-        settings.update(code='bear', resolution=args.resolution,
+        settings.update(code='bear', resolution=resolution,
                         bear_settings=dict(opacities, use_gpu=args.gpu, backend=args.backend))
     elif code == 'bear-native':
-        settings.update(code='bear-native', resolution=args.resolution,
+        settings.update(code='bear-native', resolution=resolution,
                         bear_settings=dict(opacities, use_gpu=args.gpu, likelihood=args.likelihood))
     else:
         settings.update(code='petit', petit_vmr=True, resolution='c-k')
@@ -198,7 +213,7 @@ def synthetic_data(args, out):
     priors, _, _ = build_priors(args.case, fixed=True, native=native_setup(args))
     data = load(wavelength=wav, depth={ins: np.zeros_like(wav[ins]) for ins in INSTRUMENTS}, depth_err=err,
                 wav_band=wav_band, res_func=res_func, priors=priors, pout=os.path.join(out, 'truth_model'),
-                **model_settings(args, args.truth_code))
+                **model_settings(args, args.truth_code, resolution=args.truth_resolution))
     truth_model = model(data)
     truth_model.generate_forward_models({p: v['hyperparameters'] for p, v in priors.items()}, rebin=True)
     if not truth_model.modelOK:
@@ -211,6 +226,9 @@ def synthetic_data(args, out):
         dep[ins] = clean + rng.normal(0., err[ins])
         np.savetxt(files[ins], np.column_stack([wav[ins], dep[ins], err[ins], clean]),
                    header='wavelength_micron depth_ppm depth_err_ppm noiseless_model_ppm')
+    ## Frees the injected model's BeAR objects (and their GPU memory) before the retrieval
+    del truth_model, data
+    gc.collect()
     return wav, dep, err, wav_band, res_func
 
 

@@ -27,11 +27,13 @@ set -eo pipefail
 # Environment (modules, conda, BeAR/opacity/stellar grid/FastChem locations): edit cluster/bear_env.sh
 source /work2/lbuc/japa/Codes/chatak/tests/cluster/bear_env.sh
 
+# Synthetic data and retrieval at R = 2000 (output folders BeARInjection_<case>_truth-<code>_R2000-2000...; the folders of
+# earlier runs, without the resolutions in their names, are not resumed). High resolution: submit_bear_highres_injection_gpu.lsf.
 CONFIGS=(
-    "--case free --code bear-native --truth-code bear-native --likelihood chatak --gpu"
-    "--case free --code bear-native --truth-code bear-native --likelihood bear --gpu"
-    "--case eq --code bear-native --truth-code bear-native --likelihood chatak --gpu"
-    "--case eq --code bear-native --truth-code bear-native --likelihood bear --gpu"
+    "--case free --code bear-native --truth-code bear-native --likelihood chatak --gpu --resolution 2000 --truth-resolution 2000"
+    "--case free --code bear-native --truth-code bear-native --likelihood bear --gpu --resolution 2000 --truth-resolution 2000"
+    "--case eq --code bear-native --truth-code bear-native --likelihood chatak --gpu --resolution 2000 --truth-resolution 2000"
+    "--case eq --code bear-native --truth-code bear-native --likelihood bear --gpu --resolution 2000 --truth-resolution 2000"
 )
 INDEX="${LSB_JOBINDEX:-1}"
 CONFIG="${CONFIGS[$((INDEX - 1))]}"
