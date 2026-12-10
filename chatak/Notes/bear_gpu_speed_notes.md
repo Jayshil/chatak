@@ -336,6 +336,20 @@ routes; lnZ -2146.66 (route M) and -2146.64 (route L). Run time with 8 processes
 took 1.56 h for 1.48M calls. Route L shows the known second mode of the discrete deck
 (log ctp ~ -2.9, here with rprs shifted instead of refP, since refP is fixed).
 
+**Injection retrievals, eq case** (GPU, R = 2000, logZ = 2, C/O = 0.45, 900 K; finished 2026-12-10):
+
+| run | logZ | C/O | T (K) | refP or rprs | lnZ | max lnL | calls |
+|---|---|---|---|---|---|---|---|
+| bear (truth bear, rerun with shared spectra) | 2.009 +- 0.013 (0.68 sigma) | 0.457 +- 0.009 (0.71) | 904.5 +- 4.4 (1.01) | log refP -1.999 +- 0.010 (0.10) | -2128.62 | -2105.61 | 659k |
+| bear-native, route M | 1.998 +- 0.010 (-0.21) | 0.448 +- 0.008 (-0.23) | 900.9 +- 3.7 (0.24) | rprs 0.099995 +- 6e-6 (-0.85) | -2131.00 | -2105.61 | 700k |
+| bear-native, route L | 1.998 +- 0.011 (-0.21) | 0.448 +- 0.008 (-0.21) | 900.9 +- 3.6 (0.24) | rprs 0.099995 +- 6e-6 (-0.83) | -2130.76 | -2105.60 | 689k |
+
+All within ~1 sigma, single-mode posteriors (no cloud deck in this case). The injected model has lnL = -2106.92 on these
+data (chi^2 = 517.5 over 553 bins), so the best fits improve on it by 1.3, as expected for 4 parameters: no model
+mismatch. Routes M and L agree (lnZ within 1.1 lnZerr ~ 0.21; posteriors identical). The bear and bear-native lnZ are
+not comparable (different parameters and priors: refP fitted vs rprs fitted, response functions vs none). Run times
+not recorded here (logs not copied); with FastChem at ~127 ms per call and 8 processes, ~3 h expected.
+
 **Feature inventory against BeAR's modules** (updated):
 
 | chatak feature | bear-native |
@@ -411,7 +425,7 @@ spectra); optionally sending BeAR's stdout to a log file, since it prints every 
   never reached. (This also confirms the open point of section 6: BeAR makes the layer containing the cloud top cloudy.)
 - Plots: the atmosphere plots shade the cloud between top and bottom.
 
-## 8d. High-resolution injection test (written 2026-12-10, not run yet)
+## 8d. High-resolution injection test (written 2026-12-10; free runs done, eq running)
 
 - tests/Retrieval_bear_injection.py: `--truth-resolution` (synthetic data, default R = 100,000) and `--resolution`
   (retrieval, default now R = 20,000, was 2000). Both are in the output folder's name
@@ -431,6 +445,39 @@ spectra); optionally sending BeAR's stdout to a log file, since it prints every 
 
   So at R = 20,000 the retrieval must absorb delta chi^2 ~ 1000-2000 (biases and too-narrow posteriors likely; the
   R = 100,000 data are themselves ~4 ppm from the converged spectrum, which does not matter here).
+  Correction (checked against R = 200,000): R = 100,000 is 1.9 / 3.9 / 1.0 ppm rms from it (delta chi^2 38 over 553
+  bins, free), R = 50,000 is 6.5 / 7.6 / 5.4 ppm (287): the noise falls faster than R^-1/2 above 50,000.
+
+**Results, free case** (same noise realization as the R = 2000 runs; (median - injected) / sigma):
+
+| run | H2O | CO2 | CH4 | CO | T | ctp | refP / rprs | best-fit chi^2 |
+|---|---|---|---|---|---|---|---|---|
+| bear, 100k -> 20k | +8.9 | +10.3 | +11.7 | +13.3 | -11.3 (833 K) | -1.4 | +2.8 | 2414 |
+| bear-native, 100k -> 20k | +8.5 | +10.6 | +11.0 | +12.9 | -12.9 (826 K) | +0.9 | +10.7 | 2389 |
+| bear, 100k -> 50k | +2.4 | +2.5 | +2.2 | +2.8 | -3.2 (883 K) | -0.4 | -1.1 | 776 |
+| bear-native, 2k -> 2k (section 8) | +0.5 | +0.3 | -0.5 | +0.3 | -0.2 | +1.1 | +0.1 | 515 |
+
+(The injected model has chi^2 = 517.5 on these data.) At R = 20,000 the abundances are 0.3-1.1 dex too high and T
+70 K too low, in both codes (they sample the same opacities on nearly the same grid, so their sampling noise is
+nearly the same). At R = 50,000 the posterior has three modes from the deck's level snapping (log ctp ~ -2.98,
+-3.06, -3.14, with refP), all with T ~ 883 K.
+
+Diagnostic (forward models, chi^2 against the R = 100,000 data; truth / R = 20k medians / R = 50k medians):
+
+| model grid R | truth | med 20k | med 50k |
+|---|---|---|---|
+| 19,000 | 3264 | 3064 | 3067 |
+| 20,000 | 2644 | 2417 | 2616 |
+| 21,000 | 2523 | 2632 | 2452 |
+| 50,000 | 791 | 1002 | 799 |
+| 100,000 | 517 | 806 | 561 |
+
+The R = 20k medians beat the truth on the 20,000 and 19,000 grids but not on 21,000, and are worse by delta chi^2 289 on
+the converged spectrum: the retrieval fits the sampling noise of its particular grid (deterministic, so it behaves like
+a systematic error, not like white noise). Conclusion: with these uncertainties (M1 x 0.5: 5.5-7 ppm), BeAR's opacity
+sampling needs R ~ 100,000. Next: configurations 7 and 8 (R 200,000 -> 100,000). Alternatives for lower R: a
+per-instrument jitter (sigma_w free) to absorb the sampling noise (inflates the posteriors), or larger uncertainties
+(real M1 errors: chi^2 excess / 4).
 
 ## 9. Planned: ground-based high resolution
 
@@ -448,8 +495,8 @@ spectra); optionally sending BeAR's stdout to a log file, since it prints every 
 2. Done: extension GPU check (passed). Done: shared spectra (cluster check pending). Next: rerun the GPU retrievals
    with the v2 extension, shared spectra and several workers.
 3. Occultations in the extension (subclass of EmissionModel), after transmission is validated.
-4. Done (CPU): bear-native for low resolution (both routes), compared against code='bear'. GPU check and
-   retrievals written (section 8), not run yet.
+4. Done: bear-native for low resolution (both routes), compared against code='bear'; GPU check and the free and eq
+   injection retrievals passed (section 8).
 5. High-resolution data format and front end; high resolution in bear-native.
 6. Code-independent high-resolution module for petit and bear.
 

@@ -6,12 +6,15 @@
 #
 # Expected (forward models at the injected values, before running this job): the binned R = 20,000 model differs from
 # the R = 100,000 one by 10-20 ppm rms (opacity sampling noise, mean ~0), against 5.5-7 ppm uncertainties in F322W2 and
-# F444W: delta chi^2 ~ 2100 (free) and ~ 940 (eq) over 553 bins; at R = 50,000: ~ 310 and ~ 170.
+# F444W: delta chi^2 ~ 2100 (free) and ~ 940 (eq) over 553 bins; at R = 50,000: ~ 310 and ~ 170. Results of 1, 3, 5
+# (free): 9-13 sigma biases at R = 20,000, 2-3 sigma at 50,000. R = 100,000 differs from R = 200,000 by delta chi^2 ~ 38
+# (free), hence configurations 7 and 8 (submit them alone: bsub -J "chatak-bear-highres[7-8]" < ...).
 #
 # Configurations:
 #   1 free, code=bear,        R 100,000 -> 20,000      2 eq, code=bear,        R 100,000 -> 20,000
 #   3 free, code=bear,        R 100,000 -> 50,000      4 eq, code=bear,        R 100,000 -> 50,000
 #   5 free, code=bear-native, R 100,000 -> 20,000      6 eq, code=bear-native, R 100,000 -> 20,000
+#   7 free, code=bear,        R 200,000 -> 100,000     8 eq, code=bear,        R 200,000 -> 100,000
 #   (bear-native: data from code='bear-native', its setup: refP fixed, rprs fitted, BeAR's H2/He, no response functions;
 #    route M, chatak's likelihood)
 # Output folders: tests/Analysis/BeARInjection_<case>_truth-<code>_R100000-<R>[_native]_gpu.
@@ -21,7 +24,7 @@
 #     bsub -J "chatak-bear-highres[1,2]" < cluster/submit_bear_highres_injection_gpu.lsf
 # A job resumes from its checkpoint if one exists; to start from scratch: RESTART=1 bsub < ...
 #
-#BSUB -J "chatak-bear-highres[1-6]"
+#BSUB -J "chatak-bear-highres[1-8]"
 #BSUB -q gpudtuspace
 #BSUB -gpu "num=1:mode=exclusive_process:mps=yes"
 #BSUB -n 4
@@ -43,6 +46,8 @@ CONFIGS=(
     "--case eq --gpu --truth-resolution 100000 --resolution 50000"
     "--case free --code bear-native --truth-code bear-native --likelihood chatak --gpu --truth-resolution 100000 --resolution 20000"
     "--case eq --code bear-native --truth-code bear-native --likelihood chatak --gpu --truth-resolution 100000 --resolution 20000"
+    "--case free --gpu --truth-resolution 200000 --resolution 100000"
+    "--case eq --gpu --truth-resolution 200000 --resolution 100000"
 )
 INDEX="${LSB_JOBINDEX:-1}"
 CONFIG="${CONFIGS[$((INDEX - 1))]}"
