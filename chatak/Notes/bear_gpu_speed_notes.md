@@ -197,7 +197,24 @@ building BeAR. Rebuild the extension after every rebuild of BeAR.
   75 ppm rms). For real data, use a higher model resolution. Cluster check:
   tests/cluster/check_shared_spectra.py + submit_shared_spectra_check.lsf (rebuilds the extension; times both
   settings on the GPU at R = 2000 and 20,000 and compares them with R = 100,000; summary in
-  tests/Analysis/SharedSpectraCheck/summary.txt). Results pending.
+  tests/Analysis/SharedSpectraCheck/summary.txt).
+- Cluster results (2026-12-10, V100, one process, time per likelihood of the 4 instruments):
+
+  | case, R | per instrument | shared | rms error vs R = 100,000 |
+  |---|---|---|---|
+  | free, 2000 | 3.84 ms | 1.19 ms (x3.2) | 40-81 ppm |
+  | free, 20000 | 4.43 ms | 1.65 ms (x2.7) | 12-20 ppm |
+  | eq, 2000 | 130 ms | 128 ms | 38-43 ppm |
+  | eq, 20000 | 133 ms | 128 ms | 10-12 ppm |
+
+  Only F322W2 and F150W2-F444 change: their grid start moves. Sharing is as accurate or slightly better there
+  (F322W2 at R = 2000: 66 against 74 ppm). With eq, FastChem (~125 ms) dominates. On the GPU, R = 20000 costs only
+  ~40% more than R = 2000 and cuts the sampling noise ~4x, close to the data errors (7-25 ppm after ERROR_SCALE).
+- Caution: a checkpoint or synthetic data made before shared spectra existed (per-instrument grids) doesn't match the
+  shared model. The eq GPU retrieval (job 30686109) resumed such a checkpoint and failed at its first new iteration:
+  the live points' stored lnL were from the old model, so the slice sampler couldn't find any point above loglstar,
+  even the starting one ("Slice sampler has failed to find a valid point"). Delete the output folder before
+  rerunning; RESTART=1 alone keeps the old synthetic data.
 - NIRCam ranges, for reference: F150W2-F322 and F150W2-F444 are both short-wavelength data at ~0.99-2.02 um,
   F322W2 is 2.39-4.09 um, F444W 3.82-5.02 um. pRT makes two groups; BeAR one spectrum with a 2.02-2.39 um gap.
 
@@ -274,6 +291,32 @@ the retrieval against a higher-resolution model.
   extension), routes L vs M, and timings, for free and eq at R = 2000 and 20000, against an R = 100000 reference.
 - `submit_bear_native_retrievals_gpu.lsf`: injection retrievals (truth bear-native), free and eq, routes M and L,
   using MPS with `-n 8`.
+
+**GPU check results** (job 30686801, V100; data injected with code='bear' at R = 100000):
+
+| | free, R=2000 | free, R=20000 | eq, R=2000 | eq, R=20000 |
+|---|---|---|---|---|
+| Spectra, GPU - CPU, at the truth | 0.003 ppm rms | 0.009 | 0.002 | 0.006 |
+| Spectra, native - bear | 54-112 ppm rms | 0.9-1.5 (F3/F4), 20 (F150W2) | 54-68 | 0.7 (F3/F4), 18 (F150W2) |
+| lnL, route L - route M | 7e-12 | 4e-12 | 7e-12 | 7e-12 |
+| lnL, GPU - CPU (20 points) | max 82 | max 79 | max 120 | max 127 |
+| ms per likelihood: bear / native M / native L | 1.19 / 0.60 / 0.33 | 1.64 / 0.83 / 0.56 | 129 / 127 / 127 | 129 / 127 / 127 |
+| ms, native M on the CPU | 106 | 1002 | 238 | 1171 |
+| chi2/N at the truth (native M) | 50 | 4.8 | 23.6 | 2.7 |
+
+- Native and bear are equally accurate against R = 100000; they differ by the sampling noise of their different
+  grids (largest in the F150W2 range).
+- On the GPU, bear-native is about 2x (route M) to 3.6x (route L) faster than code='bear' with shared spectra.
+- eq: FastChem dominates (~125 ms, in BeAR's own FastChem with the full 539-species network as well).
+- Even R = 20000 leaves chi2/N = 2.7-4.8 against R = 100000 data with the scaled errors.
+- **GPU vs CPU between temperature nodes:** the spectra agree at the truth (900 K, a node of the opacity grid), but
+  the lnL differ by up to ~100 at perturbed values. Likely cause, from BeAR's source: the CPU interpolates each
+  bracketing temperature in pressure with that temperature's own nodes (calcAbsorptionCrossSections), whereas the GPU
+  applies one pressure factor computed from the lower temperature's nodes to both (prepareCrossSectionMetadata). The
+  two agree only if every temperature of a species has the same pressure nodes. The local DACE CO (Li2015) tables
+  don't (20-30 of 34 pressures per temperature, 263 holes); H2O, CO2 and CH4 do. This affects code='bear' on the GPU
+  as well (same BeAR opacity code). Check job: tests/cluster/check_gpu_opacity_interpolation.py +
+  submit_gpu_opacity_interpolation_check.lsf.
 
 **Feature inventory against BeAR's modules** (updated):
 

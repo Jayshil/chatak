@@ -1,0 +1,26 @@
+#!/bin/bash
+# BeAR's GPU vs CPU opacity interpolation between temperature nodes (tests/cluster/check_gpu_opacity_interpolation.py):
+# lists opacity folders with different pressure nodes per temperature, and compares GPU and CPU spectra
+# (code='bear-native') on and between the nodes, with and without CO. Short job, no retrieval.
+# Results: tests/Analysis/GPUOpacityInterpolationCheck/summary.txt.
+#
+# Submit from the repository's tests/ folder (edit the queue here, and the environment in cluster/bear_env.sh):
+#     bsub < cluster/submit_gpu_opacity_interpolation_check.lsf
+#
+#BSUB -J chatak-gpu-opacity-check
+#BSUB -q gpudtuspace
+#BSUB -gpu "num=1:mode=exclusive_process"
+#BSUB -n 4
+#BSUB -R "span[hosts=1]"
+#BSUB -R "rusage[mem=8GB]"
+#BSUB -W 0:30
+#BSUB -o chatak-gpu-opacity-check_%J.out
+#BSUB -e chatak-gpu-opacity-check_%J.err
+
+set -eo pipefail
+
+# Environment (modules, conda, BeAR/opacity locations): edit cluster/bear_env.sh
+source /work2/lbuc/japa/Codes/chatak/tests/cluster/bear_env.sh
+
+echo "Host: $(hostname); GPU: $(nvidia-smi --query-gpu=name --format=csv,noheader)"
+python -u /work2/lbuc/japa/Codes/chatak/tests/cluster/check_gpu_opacity_interpolation.py
