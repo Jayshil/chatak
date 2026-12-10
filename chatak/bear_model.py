@@ -141,6 +141,7 @@ def normalize_settings(settings):
 
 
 _EXT_COMMIT_WARNED = False
+_IRREGULAR_WARNED = set()        # opacity folders already warned about (different pressure nodes per temperature)
 
 
 def select_backend(settings, mode):
@@ -313,8 +314,9 @@ def find_cia_folder(name, settings):
 
 
 def read_filelist(path):
-    """Temperatures and pressures of an opacity folder's filelist.dat, and its wavenumber range (from the file names,
-    e.g., Out_00000_42000_...), or None if it cannot be read."""
+    """Temperatures and pressures of an opacity folder's filelist.dat, its wavenumber range (from the file names,
+    e.g., Out_00000_42000_...), and whether all its temperatures have the same pressure nodes ('regular'), or None if
+    it cannot be read."""
     temperatures, pressures, numin, numax = [], [], [], []
     with open(path, 'r') as f:
         lines = f.read().splitlines()
@@ -333,8 +335,12 @@ def read_filelist(path):
             numax.append(float(match.group(2)))
     if len(temperatures) == 0:
         return None
+    nodes = {}
+    for p, t in zip(pressures, temperatures):
+        nodes.setdefault(t, set()).add(float('%.5e' % p))
     return {'T': (min(temperatures), max(temperatures)), 'P': (min(pressures), max(pressures)),
-            'wavenumber': (max(numin), min(numax)) if numin else None}
+            'wavenumber': (max(numin), min(numax)) if numin else None,
+            'regular': len({ frozenset(v) for v in nodes.values() }) == 1}
 
 
 class BeARSpectralModel(object):
@@ -459,6 +465,16 @@ class BeARSpectralModel(object):
             if info is None:
                 continue
             self.opacity_ranges[symbol] = info
+            if self.settings.get('use_gpu') and not info['regular'] and folder not in _IRREGULAR_WARNED:
+                ## BeAR's GPU interpolation (OpacitySpecies::prepareCrossSectionMetadata) interpolates both bracketing
+                ## temperatures in pressure with the lower temperature's pressure nodes; the CPU uses each
+                ## temperature's own nodes. They agree only if all temperatures have the same pressure nodes.
+                _IRREGULAR_WARNED.add(folder)
+                warnings.warn(f'The opacity data of {symbol} ({folder}) do not have the same pressure nodes at all '
+                              'temperatures. On the GPU, BeAR then interpolates its cross sections between the '
+                              'tabulated temperatures with the wrong pressure nodes (errors of a few ppm were seen for '
+                              'CO Li2015 in NIRCam spectra); the CPU is not affected. Use a line list with a complete '
+                              'pressure-temperature grid if possible (bear_settings[\'opacity_folders\']).')
             if info['wavenumber'] is not None and ( nu_lo < info['wavenumber'][0] or nu_hi > info['wavenumber'][1] ):
                 warnings.warn(f'The opacity data of {symbol} ({info["wavenumber"][0]:.0f}-{info["wavenumber"][1]:.0f} '
                               f'cm^-1) do not cover the model range {nu_lo:.0f}-{nu_hi:.0f} cm^-1 '

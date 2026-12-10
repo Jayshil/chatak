@@ -15,6 +15,8 @@ import os
 import re
 import sys
 import importlib.util
+import bisect
+import collections
 import urllib.request
 import warnings
 
@@ -577,9 +579,10 @@ STELLAR_GRID_PARAMETER_FILE = 'grid_parameters.dat'
 
 class StellarGrid(object):
     """Stellar spectrum grid in BeAR's format; spectra are read when first needed and interpolated linearly in Teff
-    (and log g and [M/H] if the grid has several values)."""
+    (and log g and [M/H] if the grid has several values). At most max_loaded spectra are kept in memory (a
+    high-resolution grid has several MB per spectrum)."""
 
-    def __init__(self, folder):
+    def __init__(self, folder, max_loaded=4):
         self.folder = os.path.abspath(os.path.expanduser(folder))
         path = os.path.join(self.folder, STELLAR_GRID_PARAMETER_FILE)
         if not os.path.exists(path):
@@ -602,50 +605,72 @@ class StellarGrid(object):
                         raise ValueError(f'Stellar grid {self.folder} has no spectrum for Teff = {t}, log g = {g}, '
                                          f'[M/H] = {m}.')
         self.wavelength = np.fromfile(os.path.join(self.folder, wavelength_file), dtype=np.float32).astype(float)
-        self._spectra = {}
+        self.max_loaded = max_loaded
+        self._axes = [ sorted(float(a) for a in axis) for axis in (self.teff, self.logg, self.metallicity) ]
+        self._spectra = collections.OrderedDict()           # least recently used first
 
     @property
     def teff_range(self):
         return float(np.min(self.teff)), float(np.max(self.teff))
 
     def _load(self, key):
-        if key not in self._spectra:
-            flux = np.fromfile(self.files[key], dtype=np.float32).astype(float)
-            if flux.size != self.wavelength.size:
-                raise ValueError(f'Stellar spectrum {self.files[key]} has {flux.size} points; the wavelength grid has '
-                                 f'{self.wavelength.size}.')
-            self._spectra[key] = flux
-        return self._spectra[key]
+        if key in self._spectra:
+            self._spectra.move_to_end(key)
+            return self._spectra[key]
+        flux = np.fromfile(self.files[key], dtype=np.float32).astype(float)
+        if flux.size != self.wavelength.size:
+            raise ValueError(f'Stellar spectrum {self.files[key]} has {flux.size} points; the wavelength grid has '
+                             f'{self.wavelength.size}.')
+        self._spectra[key] = flux
+        while len(self._spectra) > self.max_loaded:
+            self._spectra.popitem(last=False)
+        return flux
 
     @staticmethod
     def _bracket(axis, value, name):
-        axis = np.sort(axis)
-        if axis.size == 1:
-            if not np.isclose(value, axis[0]):
+        ## Grid values around value and their linear-interpolation weights (plain Python: called in every likelihood
+        ## evaluation with stellar contamination).
+        axis = sorted(float(a) for a in axis) if not isinstance(axis, list) else axis
+        if len(axis) == 1:
+            if abs(value - axis[0]) > 1e-8 * max(1., abs(axis[0])):
                 raise ValueError(f'The stellar grid only has {name} = {axis[0]} (requested {value}).')
             return [(axis[0], 1.)]
-        if value < axis[0] or value > axis[-1]:
+        if not axis[0] <= value <= axis[-1]:
             raise ValueError(f'{name} = {value} is outside the stellar grid range [{axis[0]}, {axis[-1]}].')
-        i = min(np.searchsorted(axis, value, side='right') - 1, axis.size - 2)
+        i = min(bisect.bisect_right(axis, value) - 1, len(axis) - 2)
         w = ( value - axis[i] ) / ( axis[i + 1] - axis[i] )
         return [(axis[i], 1. - w), (axis[i + 1], w)]
 
-    def spectrum(self, teff, logg=None, metallicity=None):
-        """Surface flux (W m^-2 micron^-1) on self.wavelength [micron]."""
+    def weights(self, teff, logg=None, metallicity=None):
+        """Grid spectra ((Teff, log g, [M/H]) keys) and their weights in the linear interpolation at teff, logg, and
+        metallicity (the grid's first log g and [M/H] if None)."""
         logg = self.logg[0] if logg is None else logg
         metallicity = self.metallicity[0] if metallicity is None else metallicity
-        flux = 0.
-        for t, wt in self._bracket(self.teff, float(teff), 'Teff'):
-            for g, wg in self._bracket(self.logg, float(logg), 'log g'):
-                for m, wm in self._bracket(self.metallicity, float(metallicity), '[M/H]'):
+        out = []
+        for t, wt in self._bracket(self._axes[0], float(teff), 'Teff'):
+            for g, wg in self._bracket(self._axes[1], float(logg), 'log g'):
+                for m, wm in self._bracket(self._axes[2], float(metallicity), '[M/H]'):
                     if wt * wg * wm > 0:
-                        flux = flux + wt * wg * wm * self._load((t, g, m))
+                        out.append(((t, g, m), wt * wg * wm))
+        return out
+
+    def spectrum(self, teff, logg=None, metallicity=None):
+        """Surface flux (W m^-2 micron^-1) on self.wavelength [micron]."""
+        flux = 0.
+        for key, weight in self.weights(teff, logg, metallicity):
+            flux = flux + weight * self._load(key)
         return flux
 
     def __getstate__(self):
         state = self.__dict__.copy()
-        state['_spectra'] = {}
+        state['_spectra'] = collections.OrderedDict()
         return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self.__dict__.setdefault('max_loaded', 4)
+        self._spectra = collections.OrderedDict()
+        self._axes = [ sorted(float(a) for a in axis) for axis in (self.teff, self.logg, self.metallicity) ]
 
 
 _GRID_CACHE = {}
@@ -659,11 +684,14 @@ def stellar_grid(folder):
 
 
 class StellarSpectra(object):
-    """Stellar spectra for a BeAR model: a StellarGrid at fixed log g and [M/H]; cached by temperature."""
+    """Stellar spectra for a BeAR model: a StellarGrid at fixed log g and [M/H]. Full spectra (flux) are cached by
+    temperature; bin-averaged spectra (binned) are computed from the grid spectra averaged once per set of bins."""
 
-    def __init__(self, folder, logg=None, metallicity=None, max_cache=8):
+    def __init__(self, folder, logg=None, metallicity=None, max_cache=2, max_bin_sets=32):
         self.folder, self.logg, self.metallicity, self.max_cache = folder, logg, metallicity, max_cache
+        self.max_bin_sets = max_bin_sets
         self._cache = {}
+        self._binned = {}               # bin edges (bytes) -> {grid spectrum key: bin-averaged grid spectrum}
 
     @property
     def grid(self):
@@ -682,14 +710,37 @@ class StellarSpectra(object):
         return self.grid.wavelength, self._cache[teff]
 
     def binned(self, teff, edges):
-        """Surface flux averaged over the bins given by edges [micron]."""
-        wavelength, flux = self.flux(teff)
-        return bin_average(wavelength, flux, edges)
+        """Surface flux averaged over the bins given by edges [micron, ascending].
+
+        Each grid spectrum is averaged over the bins once (and cached for this set of bins); the averaged grid spectra
+        are then interpolated in Teff. Averaging and interpolating are both linear, so this equals averaging the
+        interpolated spectrum (to rounding), but each call only costs a few operations per bin, however fine the
+        stellar grid is (stellar contamination evaluates this at new Tspot/Tfac values in every likelihood call)."""
+        edges = np.ascontiguousarray(edges, dtype=float)
+        key = edges.tobytes()
+        nodes = self._binned.get(key)
+        if nodes is None:
+            if len(self._binned) >= self.max_bin_sets:
+                self._binned.clear()
+            nodes = self._binned[key] = {}
+        grid = self.grid
+        flux = 0.
+        for node, weight in grid.weights(teff, self.logg, self.metallicity):
+            if node not in nodes:
+                nodes[node] = bin_average(grid.wavelength, grid._load(node), edges)
+            flux = flux + weight * nodes[node]
+        return flux
 
     def __getstate__(self):
         state = self.__dict__.copy()
         state['_cache'] = {}
+        state['_binned'] = {}
         return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self.__dict__.setdefault('max_bin_sets', 32)
+        self._cache, self._binned = {}, {}
 
 
 def contamination_factor(stellar_spectra, wavelength, T_phot, f_spot=None, T_spot=None, f_fac=None, T_fac=None):
@@ -732,15 +783,45 @@ def _download(url, path, verbose=True):
     return path
 
 
+def phoenix_resolving_power(wavelength):
+    """Resolving power of the PHOENIX HiRes spectra (Husser et al. 2013) at wavelength [micron]: a step of 0.1 Angstrom
+    below 0.3 micron, R = 500,000 at 0.3-2.5 micron, and R = 100,000 at 2.5-5.5 micron. (Their wavelength points are
+    about twice as dense: R ~ 500,000-1,000,000 below 2.5 micron and ~200,000 beyond.)"""
+    wavelength = np.asarray(wavelength, dtype=float)
+    return np.where(wavelength < 0.3, wavelength / 1e-5, np.where(wavelength < 2.5, 5e5, 1e5))
+
+
+def _resolution_ranges(wavelength, mask):
+    ## Contiguous wavelength ranges [(min, max), ...] where mask is True.
+    ranges, start = [], None
+    for w, m in zip(wavelength, mask):
+        if m and start is None:
+            start = w
+        if not m and start is not None:
+            ranges.append((start, previous))
+            start = None
+        previous = w
+    if start is not None:
+        ranges.append((start, previous))
+    return ranges
+
+
 def build_phoenix_grid(out_dir, teff=None, teff_range=(2300., 7000.), logg=(4.5,), metallicity=(0.0,),
-                       resolution=10000., wavelength_range=(0.1, 30.), raw_dir=None, keep_raw=True, verbose=True):
+                       resolution=1e5, wavelength_range=(0.3, 30.), raw_dir=None, keep_raw=True, verbose=True):
     """Build a stellar spectrum grid in BeAR's format from PHOENIX-ACES-AGSS-COND spectra (Husser et al. 2013),
     downloaded from the Goettingen PHOENIX library (about 6 MB per spectrum).
 
-    The spectra are averaged (flux-conserving) onto a grid of constant resolution `resolution` (lambda / delta lambda)
-    over wavelength_range [micron]. PHOENIX spectra cover 0.05-5.5 micron; beyond 5.5 micron the flux is extended with a
-    blackbody at Teff scaled to the average flux over 5.0-5.5 micron (an approximation). Temperatures: `teff` (a list)
-    or all PHOENIX temperatures in teff_range (2300-12000 K are available). Returns the StellarGrid."""
+    resolution: the spectra are averaged (flux-conserving) onto a grid of constant resolution (lambda / delta lambda)
+    over wavelength_range [micron]; None keeps PHOENIX's own wavelength points (for high-resolution models; about
+    1.7 million points, 6.9 MB per spectrum over 0.3-30 micron). PHOENIX's resolving power (phoenix_resolving_power) is
+    R = 5000-30000 at 0.05-0.3 micron (a step of 0.1 Angstrom), 500,000 at 0.3-2.5 micron, and 100,000 at 2.5-5.5
+    micron; where `resolution` is higher, the grid only interpolates PHOENIX (more points, no more detail), and a
+    warning says where. The default, R = 100,000 over 0.3-30 micron, is the highest constant resolution with PHOENIX
+    detail everywhere up to 5.5 micron (1.8 MB per spectrum). Beyond 5.5 micron, where PHOENIX ends, the flux is a
+    blackbody at Teff scaled to the average PHOENIX flux over 5.0-5.5 micron (an approximation), at `resolution`
+    (with None: at R = 100,000).
+    Temperatures: `teff` (a list) or all PHOENIX temperatures in teff_range (2300-12000 K are available).
+    Returns the StellarGrid."""
     from astropy.io import fits
 
     teffs = sorted(float(t) for t in teff) if teff is not None else \
@@ -752,17 +833,16 @@ def build_phoenix_grid(out_dir, teff=None, teff_range=(2300., 7000.), logg=(4.5,
         raise ValueError(f'No PHOENIX spectra for Teff = {unknown}; available: 2300-7000 K in steps of 100 K, '
                          '7000-12000 K in steps of 200 K.')
     loggs, metallicities = [float(g) for g in np.atleast_1d(logg)], [float(m) for m in np.atleast_1d(metallicity)]
+    lo, hi = wavelength_range
+    if not 0 < lo < hi:
+        raise ValueError(f'wavelength_range must be (min, max) with 0 < min < max, not {wavelength_range}.')
+    if resolution is not None and not resolution > 0:
+        raise ValueError(f'resolution must be positive (or None for PHOENIX\'s own wavelengths), not {resolution}.')
 
     out_dir = os.path.abspath(os.path.expanduser(out_dir))
     raw_dir = os.path.join(out_dir, 'raw') if raw_dir is None else os.path.abspath(os.path.expanduser(raw_dir))
     os.makedirs(out_dir, exist_ok=True)
     os.makedirs(raw_dir, exist_ok=True)
-
-    ## Output wavelength grid: bin centres of constant resolution
-    lo, hi = wavelength_range
-    n = int(np.ceil(np.log(hi / lo) * resolution))
-    edges = lo * np.exp(np.arange(n + 1) / resolution)
-    centres = np.sqrt(edges[1:] * edges[:-1])
 
     wave_path = _download(PHOENIX_URL + PHOENIX_WAVELENGTH_FILE, os.path.join(raw_dir, PHOENIX_WAVELENGTH_FILE), verbose)
     with fits.open(wave_path) as hdul:
@@ -770,11 +850,39 @@ def build_phoenix_grid(out_dir, teff=None, teff_range=(2300., 7000.), logg=(4.5,
     if lo < phoenix_wavelength[0]:
         raise ValueError(f'PHOENIX spectra start at {phoenix_wavelength[0]:.3f} micron; increase wavelength_range[0].')
     w_end = phoenix_wavelength[-1]
-    inside = edges[1:] <= w_end
-    tail = ~inside
+
+    ## Output wavelength grid: PHOENIX's points (resolution None) or bin centres of constant resolution, and the bins
+    ## beyond PHOENIX's end (blackbody tail)
+    if resolution is None:
+        keep = ( phoenix_wavelength >= lo ) & ( phoenix_wavelength <= hi )
+        native = phoenix_wavelength[keep]
+        tail_resolution = float(phoenix_resolving_power(w_end))
+        start = w_end
+    else:
+        tail_resolution = resolution
+        start = lo
+    n = max(int(np.ceil(np.log(hi / start) * tail_resolution)), 0) if hi > start else 0
+    edges = start * np.exp(np.arange(n + 1) / tail_resolution)
+    centres = np.sqrt(edges[1:] * edges[:-1])
+    if resolution is None:
+        inside = np.zeros(centres.size, dtype=bool)
+        centres, edges = centres[centres > w_end], edges[np.concatenate([[True], centres > w_end])]
+        wavelength = np.concatenate([native, centres])
+        tail = np.concatenate([np.zeros(native.size, dtype=bool), np.ones(centres.size, dtype=bool)])
+    else:
+        inside = edges[1:] <= w_end
+        tail = ~inside
+        wavelength = centres
+        ## Where the requested resolution is above PHOENIX's own, the grid only interpolates PHOENIX
+        too_fine = inside & ( resolution > 1.01 * phoenix_resolving_power(centres) )
+        if np.any(too_fine):
+            ranges = ', '.join(f'{a:.3g}-{b:.3g}' for a, b in _resolution_ranges(centres, too_fine))
+            warnings.warn(f'R = {resolution:g} is above the resolution of the PHOENIX spectra at {ranges} micron: '
+                          'there the grid only interpolates them (more points, no more detail). Use a lower '
+                          'resolution, wavelength_range, or resolution=None (PHOENIX\'s own wavelengths).')
 
     wavelength_file = 'wavelengths.bin'
-    centres.astype(np.float32).tofile(os.path.join(out_dir, wavelength_file))
+    wavelength.astype(np.float32).tofile(os.path.join(out_dir, wavelength_file))
     lines = []
     for t in teffs:
         for g in loggs:
@@ -784,15 +892,18 @@ def build_phoenix_grid(out_dir, teff=None, teff_range=(2300., 7000.), logg=(4.5,
                 _download(PHOENIX_URL + name, raw, verbose)
                 with fits.open(raw) as hdul:
                     flux = np.asarray(hdul[0].data, dtype=float) * 1e-7      # erg/s/cm^2/cm -> W/m^2/micron
-                binned = np.zeros(centres.size)
-                binned[inside] = bin_average(phoenix_wavelength, flux, edges[:np.count_nonzero(inside) + 1])
+                out = np.zeros(wavelength.size)
+                if resolution is None:
+                    out[~tail] = flux[keep]
+                else:
+                    out[inside] = bin_average(phoenix_wavelength, flux, edges[:np.count_nonzero(inside) + 1])
                 if np.any(tail):
                     ## Blackbody tail scaled to the PHOENIX flux over the last 0.5 micron
                     reference = ( phoenix_wavelength > w_end - 0.5 )
                     scale = np.mean(flux[reference]) / np.mean(np.pi * planck_lambda(phoenix_wavelength[reference], t) * 1e-7)
-                    binned[tail] = scale * np.pi * planck_lambda(centres[tail], t) * 1e-7
+                    out[tail] = scale * np.pi * planck_lambda(wavelength[tail], t) * 1e-7
                 file_name = f'spectrum_{int(t):05d}_{g:.2f}_{m:+.2f}.bin'
-                binned.astype(np.float32).tofile(os.path.join(out_dir, file_name))
+                out.astype(np.float32).tofile(os.path.join(out_dir, file_name))
                 lines.append(f'{t:g} {g:g} {m:g} {file_name}')
                 if not keep_raw:
                     os.remove(raw)
@@ -805,8 +916,10 @@ def build_phoenix_grid(out_dir, teff=None, teff_range=(2300., 7000.), logg=(4.5,
         f.write('\n'.join(lines) + '\n')
     with open(os.path.join(out_dir, 'README.txt'), 'w') as f:
         f.write('Stellar spectrum grid in BeAR\'s format, built by chatak.bear_utils.build_phoenix_grid from\n'
-                'PHOENIX-ACES-AGSS-COND-2011 spectra (Husser et al. 2013, A&A 553, A6), averaged to R = '
-                f'{resolution:g} over {lo:g}-{hi:g} micron.\nBeyond {w_end:.2f} micron: blackbody at Teff scaled to the '
+                'PHOENIX-ACES-AGSS-COND-2011 spectra (Husser et al. 2013, A&A 553, A6), '
+                + ( f'at their own wavelengths over {lo:g}-{min(hi, w_end):.2f} micron'
+                    if resolution is None else f'averaged to R = {resolution:g} over {lo:g}-{hi:g} micron' )
+                + f'.\nBeyond {w_end:.2f} micron: blackbody at Teff scaled to the '
                 'PHOENIX flux over the last 0.5 micron.\nWavelengths: micron (float32); fluxes: surface flux in '
                 'W m^-2 micron^-1 (float32).\n')
     _GRID_CACHE.pop(out_dir, None)

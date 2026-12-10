@@ -82,7 +82,9 @@ python -c "import sys; sys.path.insert(0, '$SCRIPT_DIR/../..'); from chatak impo
 # Rebuild it after every rebuild of BeAR: BEAR_PATH=$BEAR_DIR bash bear_ext/build.sh
 BEAR_PATH="$BEAR_DIR" bash "$SCRIPT_DIR/../../bear_ext/build.sh"
 
-# PHOENIX grid (Husser et al. 2013) at log g = 4.5, [M/H] = 0, 2300-7000 K, R = 10000 (about 300 MB of downloads).
+# PHOENIX grid (Husser et al. 2013) at log g = 4.5, [M/H] = 0, 2300-7000 K, R = 100000 over 0.3-30 micron
+# (build_phoenix_grid's default; about 300 MB of downloads, 90 MB written). For high-resolution models, PHOENIX's own
+# wavelengths instead: resolution=None (about 330 MB written).
 python -c "
 import sys; sys.path.insert(0, '$SCRIPT_DIR/../..')
 from chatak import bear_utils as bu

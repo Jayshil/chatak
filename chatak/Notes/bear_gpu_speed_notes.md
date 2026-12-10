@@ -215,6 +215,10 @@ building BeAR. Rebuild the extension after every rebuild of BeAR.
   the live points' stored lnL were from the old model, so the slice sampler couldn't find any point above loglstar,
   even the starting one ("Slice sampler has failed to find a valid point"). Delete the output folder before
   rerunning; RESTART=1 alone keeps the old synthetic data.
+- Without the extension (backend 'python'), sharing still works: BeAR's Python module gets one continuous range
+  (shortest to longest wavelength, gap included), so it is slower (CPU, R = 2000: 20 ms shared, 29 ms per instrument;
+  extension 9 and 14 ms). Its grid differs from the extension's where ranges are joined (F150W2: 64 ppm rms,
+  sampling noise); per instrument the two backends are identical.
 - NIRCam ranges, for reference: F150W2-F322 and F150W2-F444 are both short-wavelength data at ~0.99-2.02 um,
   F322W2 is 2.39-4.09 um, F444W 3.82-5.02 um. pRT makes two groups; BeAR one spectrum with a 2.02-2.39 um gap.
 
@@ -317,6 +321,20 @@ the retrieval against a higher-resolution model.
   don't (20-30 of 34 pressures per temperature, 263 holes); H2O, CO2 and CH4 do. This affects code='bear' on the GPU
   as well (same BeAR opacity code). Check job: tests/cluster/check_gpu_opacity_interpolation.py +
   submit_gpu_opacity_interpolation_check.lsf.
+- **Confirmed** (job 2026-12-10): GPU - CPU is <= 0.02 ppm at the nodes (900, 1000 K) and without CO at all
+  temperatures; with CO between nodes it grows towards the upper node: F444W rms 0.9 / 2.2 / 3.8 ppm (max 2.9 / 6.9
+  / 12.6) at 925 / 950 / 975 K, 0.13 ppm rms at 1050 K. Irregular folders on the cluster: 12C-16O_Li2015,
+  14N2-16O_HITEMP2019, 16O2_HITRAN2020, 1H2-32S_AYT2. Not a chatak bug; fixes: complete-grid line lists, a load-time
+  check, or a filled copy of the folder; report upstream.
+- Implemented (2026-12-10, user's choice: a warning, not an error): bear_model.read_filelist returns 'regular' (same
+  pressure nodes at all temperatures); with use_gpu, BeARSpectralModel._check_opacity_data warns once per irregular
+  folder (code='bear' and 'bear-native').
+
+**Injection retrievals, free case** (GPU, truth bear-native, R = 2000): all parameters within 1.2 sigma for both
+routes; lnZ -2146.66 (route M) and -2146.64 (route L). Run time with 8 processes on one V100 (MPS): 314 s (route M) and
+285 s (route L) for ~1.5M likelihood calls; the free code='bear' GPU run before the v2 extension and shared spectra
+took 1.56 h for 1.48M calls. Route L shows the known second mode of the discrete deck
+(log ctp ~ -2.9, here with rprs shifted instead of refP, since refP is fixed).
 
 **Feature inventory against BeAR's modules** (updated):
 
@@ -340,6 +358,28 @@ the retrieval against a higher-resolution model.
 
 Later: extensions (response functions, convolution, Guillot/Madhusudhan profiles, occultations, contribution
 spectra); optionally sending BeAR's stdout to a log file, since it prints every data point at set-up.
+
+## 8b. Stellar spectrum grid: resolution and speed (implemented 2026-12-10)
+
+- PHOENIX HiRes (Husser et al. 2013): resolving power R = 5000-30000 at 0.05-0.3 micron (0.1 Angstrom steps),
+  500,000 at 0.3-2.5 micron, 100,000 at 2.5-5.5 micron. The wavelength points are about twice as dense (R ~ 0.5-1
+  million below 2.5 micron, ~200,000 beyond).
+- `bear_utils.build_phoenix_grid`: default now R = 100,000 over 0.3-30 micron (was R = 10,000 over 0.1-30;
+  1.8 MB per spectrum). `resolution=None` keeps PHOENIX's own points (1.7 million, 6.9 MB per spectrum over 0.3-30
+  micron; for high resolution). A warning names the ranges where the requested R exceeds PHOENIX's resolving power
+  (`phoenix_resolving_power`). Checked with downloaded spectra: the band-averaged flux is conserved to <= 2.4e-6, and
+  the native grid reproduces PHOENIX exactly (float32).
+- Speed: stellar contamination needs the stellar flux, averaged over the model bins, at new Tspot/Tfac in every
+  likelihood call. Before, each call interpolated the full stellar spectrum in Teff and averaged it (0.3 / 2.6 /
+  10 ms per temperature for grids at R = 1e4 / 1e5 / native). Now `StellarSpectra.binned` averages each grid
+  spectrum once per set of bins (cached) and interpolates the averaged spectra: ~12 us per call at any grid
+  resolution, equal to the old result to 5e-11 (both operations are linear). `StellarGrid` keeps at most 4 full
+  spectra in memory (`max_loaded`), and bracketing uses bisect on pre-sorted axes.
+- Regression: the stellar contamination comparison (bear vs bear-native) and an occultation forward model give the
+  same results as before.
+- BeAR itself (bear-native, BeAR's grid module) samples each grid spectrum at the model points once, so its cost does
+  not depend on the grid's resolution either; but it samples instead of averaging (fine when the model is at least as
+  fine as the stellar grid, as in high resolution).
 
 ## 9. Planned: ground-based high resolution
 
