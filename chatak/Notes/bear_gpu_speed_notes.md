@@ -455,9 +455,10 @@ spectra); optionally sending BeAR's stdout to a log file, since it prints every 
 | bear, 100k -> 20k | +8.9 | +10.3 | +11.7 | +13.3 | -11.3 (833 K) | -1.4 | +2.8 | 2414 |
 | bear-native, 100k -> 20k | +8.5 | +10.6 | +11.0 | +12.9 | -12.9 (826 K) | +0.9 | +10.7 | 2389 |
 | bear, 100k -> 50k | +2.4 | +2.5 | +2.2 | +2.8 | -3.2 (883 K) | -0.4 | -1.1 | 776 |
+| bear, 200k -> 100k | -0.5 | -0.3 | -1.1 | +0.9 | -1.2 (893 K) | +1.35 | +1.75 | 555.5 |
 | bear-native, 2k -> 2k (section 8) | +0.5 | +0.3 | -0.5 | +0.3 | -0.2 | +1.1 | +0.1 | 515 |
 
-(The injected model has chi^2 = 517.5 on these data.) At R = 20,000 the abundances are 0.3-1.1 dex too high and T
+(The injected model has chi^2 = 517.5 on these data. 200k -> 100k: its own data, same noise; best fit 555.5 ~ the truth on the R = 100k grid (517.5 + ~38), i.e. the retrieval found nothing to exploit; four modes from the deck's level snapping (log ctp -3.06 / -2.98 / -2.89 / -2.81 with refP -2.08 / -2.00 / -1.92 / -1.84), the truth in the second strongest; 1.48M calls in 0.86 h with 4 processes on a V100-SXM2-32GB, i.e. ~8 ms per call per process.) At R = 20,000 the abundances are 0.3-1.1 dex too high and T
 70 K too low, in both codes (they sample the same opacities on nearly the same grid, so their sampling noise is
 nearly the same). At R = 50,000 the posterior has three modes from the deck's level snapping (log ctp ~ -2.98,
 -3.06, -3.14, with refP), all with T ~ 883 K.
@@ -478,6 +479,26 @@ a systematic error, not like white noise). Conclusion: with these uncertainties 
 sampling needs R ~ 100,000. Next: configurations 7 and 8 (R 200,000 -> 100,000). Alternatives for lower R: a
 per-instrument jitter (sigma_w free) to absorb the sampling noise (inflates the posteriors), or larger uncertainties
 (real M1 errors: chi^2 excess / 4).
+
+## 8e. Opacity-sampling check (implemented 2026-12-11)
+
+- chatak/sampling.py, `model.check_sampling(parameter_values, resolutions=None, reference_resolution=None, ...)`
+  (code='bear' and 'bear-native'): the binned model (spectrum + offsets + LM/NLM) at R against a reference (default:
+  the table limit, R = 1e6 / lambda_min[micron], where BeAR takes every point of its 0.01 cm^-1 tables), at one or
+  several parameter sets. Reports per instrument: model points per bin, mean/rms/max difference (ppm), rms / sigma,
+  delta chi^2; the bound sqrt(delta chi^2) on any bias; and the linear bias estimate (J^T W J)^-1 J^T W e with J by
+  central differences at R, in units of the Fisher sigma. The cloud deck pressures (ctp, cbp, cth) are differentiated
+  over one pressure-level spacing (+- half a level); with them the abundances' Fisher sigma match the posteriors (within
+  10 % at R = 50k and 100k). Warns above 0.5 sigma. Report in <pout>/sampling_check.txt. Copies of the data object with
+  another resolution (`model_at_resolution`, own pout under <pout>/sampling_check/).
+- Validation (free case, predicted vs actual (median - injected)/sigma): 50k vs 100k data: H2O/CO2/CH4/CO/T
+  +2.3/+2.5/+2.4/+1.3/-1.9 vs +2.4/+2.5/+2.2/+2.8/-3.2; 100k vs 200k: <= 0.4 (actual <= 1.75, noise); 20k vs 100k:
+  +5 to +9 / -8 vs +9 to +13 / -11 (nonlinear regime, underestimated ~1.5x).
+- Cost on the laptop (M4 Pro, CPU): 20 s and 5.2 GB peak for R = 20k, 50k, 100k against the table limit (R = 1.01e6),
+  four NIRCam instruments, four species. R = 100k against the table: delta chi^2 37.6 (= against R = 200k).
+- Predictions for the eq runs still running (reference R = 100k, as their data): bear R = 20k: logZ +2.65, C/O +2.77,
+  T +1.74, refP +3.82 sigma (delta chi^2 936); bear R = 50k: -0.70, -1.00, -0.88, -0.47 (166); bear-native R = 20k:
+  +3.10, +3.38, +2.04, rprs +4.26 (919).
 
 ## 9. Planned: ground-based high resolution
 
@@ -533,5 +554,6 @@ BeAR), the user builds the extension with one command. To be implemented after t
 - chatak/bear_native.py (code='bear-native').
 - tests/cluster/check_bear_native.py + submit_bear_native_check.lsf, submit_bear_native_retrievals_gpu.lsf.
 - chatak/clouds.py (finite gray cloud deck, section 8c).
+- chatak/sampling.py (opacity-sampling check, section 8e).
 - tests/cluster/submit_bear_highres_injection_gpu.lsf (section 8d).
 - tests/Retrieval_bear_injection.py (`--truth-resolution`, `--backend`, `--code`, `--likelihood`; `--truth-code bear-native`).

@@ -45,6 +45,7 @@ from . import bear_utils as bu
 from . import bear_model
 from . import bear_native
 from . import clouds
+from . import sampling
 
 log2pi = np.log(2. * np.pi)  # ln(2*pi)
 
@@ -2494,6 +2495,12 @@ class model(object):
             print(
                 'Warning: model evaluated at the posterior median did not compute properly.'
             )
+
+    def check_sampling(self, parameter_values, **kwargs):
+        """Opacity-sampling convergence of the binned model (code='bear', 'bear-native'): compares it with a model at a
+        higher resolving power at the parameter values, and estimates the parameter biases the difference causes. See
+        sampling.check_sampling (resolutions, reference_resolution, exclude, steps, bias, warn_sigma, output)."""
+        return sampling.check_sampling(self, parameter_values, **kwargs)
 
     def get_GP_plus_deterministic_model(self, parameter_values, instrument=None, Xpred=None):
         if self.data_dict[instrument]['has_GP']:
