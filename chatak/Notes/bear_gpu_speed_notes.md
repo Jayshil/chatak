@@ -81,7 +81,7 @@ Results: tests/Analysis/BeARInjection_free_truth-bear_gpu/recovery_summary.txt.
 | Own C++/CUDA extension ("Level 2") | Approved and implemented (section 5). |
 | BeAR's own retrieval path (`bear.Retrieval(...).computeLikelihood`) | Planned as a new code mode (section 8). |
 
-## 5. chatak's BeAR extension (implemented, transmission only)
+## 5. chatak's BeAR extension (implemented; occultations added in version 3, section 8f)
 
 ### Design
 
@@ -222,7 +222,7 @@ building BeAR. Rebuild the extension after every rebuild of BeAR.
 - NIRCam ranges, for reference: F150W2-F322 and F150W2-F444 are both short-wavelength data at ~0.99-2.02 um,
   F322W2 is 2.39-4.09 um, F444W 3.82-5.02 um. pRT makes two groups; BeAR one spectrum with a 2.02-2.39 um gap.
 
-## 8. `code='bear-native'` (BeAR's own retrieval path; implemented, transmission only)
+## 8. `code='bear-native'` (BeAR's own retrieval path; implemented; occultations in section 8f)
 
 Implemented on 2026-12-10, in chatak/bear_native.py. It uses BeAR's `Retrieval` built without a config folder,
 with chatak's front end, priors and sampler: chatak passes only physical values. Every BeAR prior is
@@ -500,6 +500,60 @@ per-instrument jitter (sigma_w free) to absorb the sampling noise (inflates the 
   T +1.74, refP +3.82 sigma (delta chi^2 936); bear R = 50k: -0.70, -1.00, -0.88, -0.47 (166); bear-native R = 20k:
   +3.10, +3.38, +2.04, rprs +4.26 (919).
 
+## 8f. Occultations: bear-native and the extension (implemented 2026-12-11)
+
+bear-native (chatak/bear_native.py):
+- BeAR's `OccultationModel` inside its retrieval (`forward_model_type = 'secondary_eclipse'`, `bear.OccultationConfig`,
+  radiative transfer `scm`). All instruments must be transmission or all occultation (one BeAR model).
+- Parameters: log_g, radius_ratio, the stellar model `grid` (star_t_eff, star_log_g, star_metallicity, as constant
+  terms) from bear_settings['stellar_grid'] (Teff, log g, [M/H] are checked against the grid: BeAR clamps silently);
+  refP must be fixed or absent; no stellar contamination.
+- Temperature profiles: isothermal, guillot (BeAR's isotropic Guillot with f = 0.25 and temp_irr = sqrt(2) Teq, which is
+  chatak's global average), madhu (BeAR's madhusudhan_seager with beta = 0.5 only: b1 and b2 must be fixed at 0.5;
+  temp_t0 is chatak's temperature at the top, so log10Pset works), tcs and tls as before. Checked against chatak's
+  profiles: max |dT| <= 7e-13 K.
+- BeAR returns no temperatures or mixing ratios for occultations (`atmosphere()` handles it).
+- Flux ratio convention: BeAR bins both fluxes and then divides; chatak (code='bear') divides at each model point and
+  then bins. Measured difference < 0.2 ppm at R = 400k; no change.
+- bear-native vs code='bear' (CPU, R1e5 stellar grid, Teff 3050 K, binned, rms ppm per instrument F322W2 / F444W /
+  F150W2-F322 / F150W2-F444): Guillot clear 100k 0.20 / 0.23 / 0.48 / 0.48 (20k: 9-12, sampling); madhu 0.41 / 0.37 /
+  0.35 / 0.34; opaque deck 0.18 / 0.21 / 0.09; finite deck 0.18 / 0.20 / 0.05; eq clear 0.19 / 0.22 / 0.40; guillot at
+  400k 0.06 / 0.16 / 0.01. FastChem grid mode is not possible in bear-native (BeAR runs FastChem, direct mode).
+
+Extension (bear_ext/bear_ext.cpp, version 3; `EXT_VERSION = 3` in bear_model.py):
+- `ChatakEmissionModel` (subclass of BeAR's EmissionModel, standalone constructor, `scm`): atmosphere, opacities, and
+  radiative transfer are BeAR's; the gray deck is written per layer into BeAR's cloud buffer (GPU: our
+  cloudOpticalDepthGPU kernel into `cloud_optical_depths_dev`, the layout the SCM kernel reads; CPU:
+  `cloud_optical_depths[w][l]`). Output: planet surface flux in W m^-2 micron^-1 (changeSpectrumUnits), constant
+  gravity, radius = distance = 1, as bear.EmissionModel.calcSpectrum. `EmissionEngine` (pybind) shares the grid code
+  with `TransmissionEngine` (class GridEngine).
+- bear_model.py: occultations use the extension when it is available ('auto'); 'python' stays as fallback. With gaps in
+  the grid (instruments sharing one model), the stellar flux is binned per contiguous part.
+- Checks (laptop, CPU): extension vs Python module 0 ppm (exact) for clear, opaque deck, finite deck, FastChem
+  (tests/cluster/check_bear_ext.py; transmission cases unchanged, also exact). In chatak's injection setup the
+  shared model has a gap at 2.02-2.39 micron: F322W2 and F444W are identical to the Python module; the F150W2 part
+  differs by sampling noise (0.09 ppm rms at 100k), since BeAR's gapped grid puts the short segment's points elsewhere.
+  Time per spectrum at R = 100k: extension 0.4 s, Python module 1.2 s with a cloud deck (CPU).
+
+Injection cases (tests/Retrieval_bear_injection.py):
+- `free-occ`: free chemistry as `free`, no clouds, Guillot (Teq = 1400 K, kappaIR = 0.01, gamma = 0.4 fitted; Tint =
+  200 K fixed), rprs and refP fixed, star Teff = 4500 K (a grid node; `--star-teff`). Depths 76-500 ppm (F150W2) and
+  0.8-2.4 x 10^3 ppm (F322W2, F444W) at Teff 3000 K locally.
+- `eq-occ`: FastChem at logZ = 2, C/O = 0.45 in grid mode, with fixed grid axes (logZ -1..3 in 21, C/O 0.1..1.5 in 29;
+  EQ_OCC_GRID) so the injected values are nodes; the retrieval copies the synthetic-data step's grid
+  (`share_fastchem_grid`). code='bear' only. Checked: at the injected values the retrieval model equals the synthetic
+  data (0 ppm).
+- Sampling-check predictions (laptop, Teff 3000 K): free-occ R = 100k vs 200k: delta chi^2 2.5 over 553 bins, all
+  biases <= 0.05 sigma; R = 20k vs 100k: delta chi^2 467, biases up to 3.1 sigma (H2O -3.1, kappaIR -2.5, CH4 -1.8).
+  eq-occ R = 100k vs 200k: delta chi^2 0.9, biases <= 0.08 sigma. (check_sampling's resolution copies now reuse the
+  FastChem grid of the model, instead of computing it again in their own folders.)
+- FastChem grid cost: about 4.4 s per (logZ, C/O) node on the laptop (50 T x 100 P), so the eq-occ grid (609 nodes)
+  takes about 45 min on one core, 10-20 min with -n 4.
+- Jobs: tests/cluster/submit_bear_occ_check.lsf (builds the v3 extension; extension vs Python module CPU/GPU at R = 2000
+  and 100k; bear-native free-occ GPU vs CPU and vs code='bear' at 20k and 100k against a 200k reference), then
+  tests/cluster/submit_bear_occ_injection_gpu.lsf (1 free-occ bear, 2 eq-occ bear, 3 free-occ bear-native; all
+  200k -> 100k).
+
 ## 9. Planned: ground-based high resolution
 
 - In bear-native first (BeAR has high-resolution observations, model transforms, GPU likelihood kernels, velocity and
@@ -515,7 +569,8 @@ per-instrument jitter (sigma_w free) to absorb the sampling noise (inflates the 
 1. Done: GPU sharing test (MPS works); nthreads > 1 with use_gpu implemented.
 2. Done: extension GPU check (passed). Done: shared spectra (cluster check pending). Next: rerun the GPU retrievals
    with the v2 extension, shared spectra and several workers.
-3. Occultations in the extension (subclass of EmissionModel), after transmission is validated.
+3. Done locally (CPU): occultations in the extension and in bear-native (section 8f). Next: the GPU check and the
+   occultation injection retrievals (submit_bear_occ_check.lsf, then submit_bear_occ_injection_gpu.lsf).
 4. Done: bear-native for low resolution (both routes), compared against code='bear'; GPU check and the free and eq
    injection retrievals passed (section 8).
 5. High-resolution data format and front end; high resolution in bear-native.
@@ -556,4 +611,6 @@ BeAR), the user builds the extension with one command. To be implemented after t
 - chatak/clouds.py (finite gray cloud deck, section 8c).
 - chatak/sampling.py (opacity-sampling check, section 8e).
 - tests/cluster/submit_bear_highres_injection_gpu.lsf (section 8d).
+- tests/cluster/submit_bear_occ_check.lsf and submit_bear_occ_injection_gpu.lsf (section 8f); occultation cases in
+  check_bear_ext.py and check_bear_native.py (`--star-teff`).
 - tests/Retrieval_bear_injection.py (`--truth-resolution`, `--backend`, `--code`, `--likelihood`; `--truth-code bear-native`).

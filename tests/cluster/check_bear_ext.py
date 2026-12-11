@@ -1,9 +1,11 @@
 """chatak's BeAR extension (bear_settings['backend'] = 'extension') against BeAR's Python module ('python'), through
 chatak (forward transmission models of chatak.load / chatak.model). No retrievals.
 
-For each case (clear, gray cloud deck, haze, deck + haze, FastChem with a deck) and each device (CPU; GPU unless
---no-gpu), it computes the spectrum with both backends and reports the maximum difference and the time per spectrum.
-The backends should agree to rounding (CPU: ~1e-12 ppm; GPU: float32, well below 1 ppm).
+For each case (transmission: clear, gray cloud deck, haze, deck + haze, FastChem with a deck; occultation, with a
+Guillot profile: clear, opaque deck, finite gray deck, FastChem) and each device (CPU; GPU unless --no-gpu), it computes
+the spectrum with both backends and reports the maximum difference and the time per spectrum. The backends should agree
+to rounding (CPU: ~1e-12 ppm; GPU: float32, well below 1 ppm). The occultation cases need a stellar grid
+(BEAR_STELLAR_GRID, containing --star-teff); they are skipped without one.
 
 Build the extension first (bear_ext/build.sh). Run on a GPU node:
     source tests/cluster/bear_env.sh
@@ -27,6 +29,7 @@ def parse_args():
     parser.add_argument('--wavelength-range', type=float, nargs=2, default=[1.0, 5.0])
     parser.add_argument('--no-gpu', action='store_true', help='CPU only (e.g., a CPU-only build)')
     parser.add_argument('--repeat', type=int, default=20, help='spectra per timing')
+    parser.add_argument('--star-teff', type=float, default=4500., help='stellar Teff [K] of the occultation cases')
     parser.add_argument('--out', default=os.path.join(HERE, '..', 'Analysis', 'BeARExtCheck'))
     return parser.parse_args()
 
@@ -47,17 +50,37 @@ def cases():
     }
 
 
+def occultation_cases():
+    from Check_bear import fixed
+    guillot = {'rst': fixed(0.75), 'rprs': fixed(0.1), 'surfgrav': fixed(1000.), 'refP': fixed(0.01),
+               'Teq': fixed(1400.), 'Tint': fixed(200.), 'kappaIR': fixed(0.01), 'gamma': fixed(0.4)}
+    free = dict(guillot, **{'line-logH2O': fixed(-3.), 'line-logCO2': fixed(-4.5), 'line-logCO': fixed(-3.5),
+                            'line-logCH4': fixed(-5.)})
+    return {
+        'occ_free_clear': dict(priors=free, chemistry='free', occultation=True),
+        'occ_free_deck': dict(priors=dict(free, ctp=fixed(1e-2)), chemistry='free', occultation=True),
+        'occ_free_finite_deck': dict(priors=dict(free, ctp=fixed(3e-3), tauc=fixed(2.)), chemistry='free',
+                                     occultation=True),
+        'occ_fastchem_logZ2': dict(priors=dict(guillot, logZ=fixed(2.), CtoO=fixed(0.45)), chemistry='fastchem',
+                                   occultation=True),
+    }
+
+
 def load_model(name, case, backend, use_gpu, args, cia):
     from chatak import load
     from Check_bear import opacity_settings
-    settings = dict(mode='forward-transmission', rayleigh_species=['H2', 'He'], cia=cia,
-                    wavelength_range=list(args.wavelength_range), chemistry=case['chemistry'])
+    occultation = case.get('occultation', False)
+    settings = dict(mode='forward-occultations' if occultation else 'forward-transmission', rayleigh_species=['H2', 'He'],
+                    cia=cia, wavelength_range=list(args.wavelength_range), chemistry=case['chemistry'])
     if case['chemistry'] == 'fastchem':
         settings['line_species'] = ['H2O', 'CO2', 'CO', 'CH4']
         settings['chemistry_settings'] = {'input_path': os.environ.get('FASTCHEM_INPUT_PATH')}
     else:
         settings['filling_species'] = {'H2': 0.85, 'He': 0.15}
     settings['bear_settings'] = dict(opacity_settings()[0], use_gpu=use_gpu, backend=backend)
+    if occultation:
+        settings['star_effective_temperature'] = args.star_teff
+        settings['bear_settings']['stellar_grid'] = os.environ.get('BEAR_STELLAR_GRID')
     pout = os.path.join(args.out, f'{name}_{backend}' + ('_gpu' if use_gpu else ''))
     return load(priors=case['priors'], pout=pout, code='bear', resolution=args.resolution, **settings)
 
@@ -90,7 +113,12 @@ def main():
              f'module: R = {args.resolution}, {args.wavelength_range} micron, CIA = {cia}']
     devices = [False] if args.no_gpu else [False, True]
     failed = False
-    for name, case in cases().items():
+    all_cases = cases()
+    if os.environ.get('BEAR_STELLAR_GRID'):
+        all_cases.update(occultation_cases())
+    else:
+        lines.append('(occultation cases skipped: BEAR_STELLAR_GRID is not set)')
+    for name, case in all_cases.items():
         for use_gpu in devices:
             device = 'GPU' if use_gpu else 'CPU'
             print(f'--- {name} ({device})', flush=True)

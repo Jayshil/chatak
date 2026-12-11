@@ -1,14 +1,20 @@
 """Injection-recovery tests of retrievals with code='bear' (meant to run on a cluster; see
 cluster/submit_bear_retrievals.lsf and cluster/submit_bear_retrievals_gpu.lsf).
 
-A synthetic transmission spectrum is generated on the wavelengths, uncertainties, and NIRCam response functions of the
-M1 data set (noise added), and retrieved with BeAR. The posteriors are compared with the injected values
+A synthetic transmission (or occultation) spectrum is generated on the wavelengths, uncertainties, and NIRCam response
+functions of the M1 data set (noise added), and retrieved with BeAR. The posteriors are compared with the injected values
 (recovery_summary.txt, corner.png).
 
 Cases (--case):
     free      free chemistry (H2O, CO2, CH4, CO), isothermal, gray cloud deck
     eq        FastChem equilibrium chemistry at 100x solar (logZ = 2): tests the mean molecular weight (carrier species)
     eq-high   FastChem at 1000x solar (logZ = 3)
+    free-occ  occultation (secondary eclipse) spectrum: free chemistry as in 'free', no clouds, Guillot profile
+              (Teq = 1400 K, kappaIR, gamma fitted; Tint = 200 K fixed), star at Teff = --star-teff (stellar grid
+              BEAR_STELLAR_GRID); rprs and refP are fixed (rprs is degenerate with the temperatures)
+    eq-occ    as free-occ with FastChem at 100x solar (logZ = 2, C/O = 0.45) in grid mode (the grid of logZ, C/O, T,
+              and P is computed once from the priors and cached in the output folders; the injected values are grid
+              nodes). code='bear' only: code='bear-native' runs FastChem itself, in direct mode.
 The synthetic data are computed with BeAR (self-consistent test), or with petitRADTRANS (--truth-code petit; a
 cross-check of the two codes, needs petitRADTRANS and its opacities; differences of line lists bias the result).
 --gpu runs BeAR on the GPU. With --nthreads > 1, the sampler processes share the GPU, which needs MPS or the shared
@@ -38,7 +44,7 @@ Examples:
     python Retrieval_bear_injection.py --case free --resolution 2000 --truth-resolution 2000
 
 Environment: BEAR_PATH (BeAR folder), BEAR_OPACITY_PATH (or BEAR_MOLECULE_PATH, BEAR_ATOM_PATH, BEAR_CIA_PATH),
-FASTCHEM_INPUT_PATH (eq cases).
+FASTCHEM_INPUT_PATH (eq cases), BEAR_STELLAR_GRID (occultation cases).
 """
 import argparse
 import gc
@@ -57,7 +63,16 @@ TRUTHS = {
              'refP': 1e-2, 'ctp': 1e-3},
     'eq': {'logZ': 2.0, 'CtoO': 0.45, 'isotemp': 900., 'refP': 1e-2},
     'eq-high': {'logZ': 3.0, 'CtoO': 0.45, 'isotemp': 900., 'refP': 1e-2},
+    'free-occ': {'line-logH2O': -3.0, 'line-logCO2': -4.5, 'line-logCH4': -5.0, 'line-logCO': -3.5, 'Teq': 1400.,
+                 'kappaIR': 1e-2, 'gamma': 0.4, 'refP': 1e-2},
+    'eq-occ': {'logZ': 2.0, 'CtoO': 0.45, 'Teq': 1400., 'kappaIR': 1e-2, 'gamma': 0.4, 'refP': 1e-2},
 }
+OCCULTATION_CASES = ('free-occ', 'eq-occ')
+TINT = 200.                  # internal temperature of the occultation cases (fixed)
+## FastChem grid of eq-occ (the same for the synthetic data and the retrieval; the logZ and CtoO axes are those of the
+## priors in steps of 0.2 dex and 0.05, so that the injected values are nodes): [min, max, n]
+EQ_OCC_GRID = {'grid_logZ': [-1., 3., 21], 'grid_CtoO': [0.1, 1.5, 29]}
+STAR_TEFF = 4500.            # K dwarf (a node of the PHOENIX grid of setup_bear.sh, 2300-7000 K in steps of 100 K)
 RPRS, RST, MP = 0.10, 0.75, 60.0
 INSTRUMENTS = ['F322W2', 'F444W', 'F150W2-F322', 'F150W2-F444']
 ERROR_SCALE = 0.5            # the M1 uncertainties (~15-50 ppm per bin) are scaled by this factor
@@ -82,6 +97,8 @@ def parse_args():
     parser.add_argument('--nlive', type=int, default=500)
     parser.add_argument('--nthreads', type=int, default=int(os.environ.get('SLURM_CPUS_PER_TASK', os.environ.get('LSB_DJOB_NUMPROC', 1))),
                         help='sampler processes (default: the cores of the SLURM/LSF job)')
+    parser.add_argument('--star-teff', type=float, default=STAR_TEFF,
+                        help='stellar effective temperature [K] of the occultation cases (must be in the stellar grid)')
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--out', default=None, help='output folder (default: Analysis/BeARInjection_<configuration>)')
     parser.add_argument('--restart', action='store_true',
@@ -89,6 +106,9 @@ def parse_args():
     args = parser.parse_args()
     if args.code != 'bear-native' and ( args.truth_code == 'bear-native' or args.likelihood != 'chatak' ):
         parser.error("--truth-code bear-native and --likelihood need --code bear-native.")
+    if args.case == 'eq-occ' and 'bear-native' in ( args.code, args.truth_code ):
+        parser.error("--case eq-occ uses FastChem's grid mode, which code='bear-native' does not have (BeAR runs "
+                     "FastChem itself, in direct mode).")
     return args
 
 
@@ -103,6 +123,10 @@ def configuration_tag(args):
 def native_setup(args):
     ## True for the bear-native configurations (fixed refP, fitted rprs, BeAR's H2/He ratio, no response functions).
     return args.code == 'bear-native'
+
+
+def occultation(case):
+    return case in OCCULTATION_CASES
 
 
 def checkpoint_file(args, out):
@@ -128,13 +152,14 @@ def load_observations(response=True):
 def truth_values(case, native=False):
     ## Injected values of the parameters (with code='bear-native', rprs is fitted).
     truths = dict(TRUTHS[case])
-    if native:
+    if native and not occultation(case):
         truths['rprs'] = RPRS
     return truths
 
 
 def build_priors(case, fixed, native=False):
     ## native: refP fixed at its injected value and rprs fitted (code='bear-native' needs a fixed reference pressure).
+    ## Occultation cases: refP and rprs fixed for all codes.
     from chatak import utils
     truths = truth_values(case, native)
     names, dists, hypers = [], [], []
@@ -143,15 +168,25 @@ def build_priors(case, fixed, native=False):
         dists.append('fixed' if fixed and name in truths else dist)
         hypers.append(truths[name] if fixed and name in truths else hyper)
 
-    if case == 'free':
+    if case.startswith('free'):
         for species in ('H2O', 'CO2', 'CH4', 'CO'):
             add('line-log' + species, 'uniform', [-10., -0.5])
-        add('ctp', 'loguniform', [1e-6, 1e2])
+        if not occultation(case):
+            add('ctp', 'loguniform', [1e-6, 1e2])
     else:
         add('logZ', 'uniform', [-1., 3.])
         add('CtoO', 'uniform', [0.1, 1.5])
-    add('isotemp', 'uniform', [400., 1600.])
-    if native:
+    if not occultation(case):
+        add('isotemp', 'uniform', [400., 1600.])
+    if occultation(case):
+        ## Guillot profile; rprs and refP fixed (an occultation depth does not depend on refP)
+        add('Teq', 'uniform', [800., 2000.])
+        add('kappaIR', 'loguniform', [1e-4, 1.])
+        add('gamma', 'loguniform', [1e-2, 10.])
+        add('Tint', 'fixed', TINT)
+        add('refP', 'fixed', TRUTHS[case]['refP'])
+        add('rprs', 'fixed', RPRS)
+    elif native:
         names.append('refP'); dists.append('fixed'); hypers.append(TRUTHS[case]['refP'])
         add('rprs', 'uniform', [0.08, 0.12])
     else:
@@ -185,12 +220,17 @@ def model_settings(args, code, resolution=None):
     opacities, has_cia = opacity_settings()
     cia = ['H2--H2', 'H2--He'] if ( code == 'petit' or has_cia ) else []
     settings = dict(mode='transmission', pressure_range=[-6, 2], rayleigh_species=['H2', 'He'], cia=cia)
-    if args.case == 'free':
+    if occultation(args.case):
+        settings.update(mode='occultations', star_effective_temperature=getattr(args, 'star_teff', STAR_TEFF))
+        opacities = dict(opacities, stellar_grid=os.environ.get('BEAR_STELLAR_GRID'))
+    if args.case.startswith('free'):
         ## (code='bear-native' needs BeAR's solar H2/He ratio; the bear-native configurations use it for all codes)
         settings['filling_species'] = {'H2': 0.5, 'He': 0.085114} if native_setup(args) else {'H2': 0.85, 'He': 0.15}
     else:
         settings.update(chemistry='fastchem', line_species=['H2O', 'CO2', 'CH4', 'CO'],
                         chemistry_settings={'input_path': os.environ.get('FASTCHEM_INPUT_PATH')})
+        if args.case == 'eq-occ':
+            settings['chemistry_settings'].update(mode='grid', grid_nthreads=max(getattr(args, 'nthreads', 1), 1), **EQ_OCC_GRID)
     if code == 'bear':
         settings.update(code='bear', resolution=resolution,
                         bear_settings=dict(opacities, use_gpu=args.gpu, backend=args.backend))
@@ -230,6 +270,17 @@ def synthetic_data(args, out):
     del truth_model, data
     gc.collect()
     return wav, dep, err, wav_band, res_func
+
+
+def share_fastchem_grid(out):
+    ## The retrieval uses the FastChem grid of the synthetic data (eq-occ: same axes, so the same cache key; see
+    ## chatak/chemistry.py) instead of computing it again.
+    import shutil
+    target = os.path.join(out, 'retrieval', 'fastchem')
+    for grid in glob(os.path.join(out, 'truth_model', 'fastchem', 'fastchem_grid_*.npz')):
+        if not os.path.exists(os.path.join(target, os.path.basename(grid))):
+            os.makedirs(target, exist_ok=True)
+            shutil.copy2(grid, target)
 
 
 def summarize(res, names, dists, args, out):
@@ -284,6 +335,7 @@ def main():
 
     from chatak import load
     wav, dep, err, wav_band, res_func = synthetic_data(args, out)
+    share_fastchem_grid(out)
 
     priors, names, dists = build_priors(args.case, fixed=False, native=native_setup(args))
     data = load(wavelength=wav, depth=dep, depth_err=err, wav_band=wav_band, res_func=res_func, priors=priors,

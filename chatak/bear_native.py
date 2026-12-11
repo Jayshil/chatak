@@ -13,11 +13,20 @@ Two routes, chosen with bear_settings['likelihood']:
       instrument (BeAR's shift_const) and one error inflation for all data (10^x added to the variances), so sigma_w is
       only possible with one instrument, and linear models, non-linear models, and GPs are not.
 
-The atmosphere is the same for all instruments (one BeAR model): instrument-specific atmosphere priors are not possible.
+The atmosphere is the same for all instruments (one BeAR model): instrument-specific atmosphere priors are not possible,
+and the instruments are all transmission or all occultation spectra.
 
 Translation of chatak's model (what is not listed raises an error when the data are loaded):
     - Planet: log g from surfgrav, or from mp with the radius rprs x rst; reference radius rprs x rst at the reference
       pressure refP, which must be fixed (BeAR's reference pressure is part of its model configuration).
+    - Occultations: BeAR's secondary-eclipse model (OccultationModel): planet surface flux with the short-characteristics
+      radiative transfer (no scattering) at constant gravity log g; depth = F_planet / F_star x rprs^2, with both fluxes
+      integrated over the data bins first (chatak's code='bear' divides on the model grid and then bins; the difference
+      is below 0.2 ppm at R = 400,000). refP has no effect (a free refP prior is an error). The star is BeAR's stellar
+      grid model with the grid of bear_settings['stellar_grid'] at star_effective_temperature and the grid's (or
+      bear_settings') log g and [M/H]; BeAR interpolates the grid spectra at the model wavelengths. Agreement with
+      code='bear' at R = 100,000 (four NIRCam instruments, depths 560-1290 ppm): 0.2-0.5 ppm rms, free and eq, clear,
+      opaque and finite decks, isothermal, Guillot and Madhusudhan & Seager profiles.
     - Free chemistry: the line species (line-* priors, VMRs) are BeAR's isoprofiles, and the filling species must be H2
       and He in BeAR's solar ratio (BeAR's H2He background: H2/He = 0.5/0.085114).
     - Equilibrium chemistry (chemistry='fastchem', direct mode, gas phase): BeAR's FastChem module with the same input
@@ -25,8 +34,11 @@ Translation of chatak's model (what is not listed raises an error when the data 
       ratio 1/CtoO; element ratios XtoY -> BeAR's X/Y ratios (BeAR gives X/H relative to the solar value). BeAR rejects
       models for which FastChem does not converge (chatak keeps them).
     - Temperature profiles: isothermal (BeAR's const), tcs (BeAR's cubic B-spline through the points, at least 5; its
-      end conditions differ from chatak's cubic spline), and tls (BeAR's piecewise linear polynomial, the same as
-      chatak's).
+      end conditions differ from chatak's cubic spline), tls (BeAR's piecewise linear polynomial, the same as
+      chatak's), guillot (BeAR's isotropic Guillot profile with f = 1/4 and T_irr = sqrt(2) Teq: chatak's global
+      average), and madhu (BeAR's Madhusudhan & Seager profile, which has b1 = b2 = 0.5 and its temperature T0 at the
+      top of the atmosphere; T0 is chatak's temperature at the top level for Tref at log10Pset). The guillot, madhu,
+      and tls profiles are the same as chatak's to 1e-12 K.
     - Grey cloud deck (ctp): BeAR's grey cloud, opaque, from just below the first model level with P > ctp to below the
       bottom of the atmosphere. BeAR places its cloud on whole layers (the layer that contains its cloud top is cloudy);
       this choice gives the same deck as chatak's own (opaque at the levels with P > ctp), so ctp has the same meaning
@@ -57,6 +69,12 @@ LIKELIHOODS = ('chatak', 'bear')
 ## BeAR's H2He background (background_chemistry.cpp): H2 and He in the solar ratio 0.5 : 0.085114.
 BEAR_H2_HE = {'H2': 0.5, 'He': 0.085114}
 H2_HE_TOLERANCE = 1e-3
+
+## Guillot profile: chatak's (petitRADTRANS') global average, i.e. BeAR's isotropic source with f = 1/4
+GUILLOT_REDISTRIBUTION = 0.25
+## Madhusudhan & Seager (2009) profile: BeAR's exponents beta1 = beta2, and chatak's default log10 P_set [bar]
+MADHU_SEAGER_BETA = 0.5
+MADHU_SEAGER_LOG10PSET = 1.
 
 ## Grey cloud: total optical depth of the deck (finite, for the GPU's float32), and the cloud bottom as a multiple of the
 ## cloud top pressure (far below the bottom of any atmosphere: the deck extends to the bottom).
@@ -178,6 +196,12 @@ class NativeRetrieval(object):
         if missing:
             raise BeARNativeError(f"code='bear-native' needs a planet model for every instrument, but instruments "
                                   f"{missing} have no temperature profile prior.")
+        modes = { ins: 'transmission' if data.data_dict[ins]['petitTrans'] else 'occultation' for ins in self.instruments }
+        if len(set(modes.values())) > 1:
+            raise BeARNativeError("code='bear-native' computes one BeAR model for all instruments, so they must all be "
+                                  f"transmission or all occultation spectra (modes: {modes}); use code='bear' to fit "
+                                  "both together.")
+        self.mode = modes[self.instruments[0]]
         if len(data.spectrum_members) != 1:
             groups = '; '.join(', '.join(members) for members in data.spectrum_members.values())
             raise BeARNativeError("code='bear-native' computes one atmosphere for all instruments (one BeAR model), but "
@@ -186,9 +210,6 @@ class NativeRetrieval(object):
                                   "or code='bear'.")
         for ins in self.instruments:
             dd = data.data_dict[ins]
-            if not dd['petitTrans']:
-                raise NotImplementedError(f"code='bear-native' is only implemented for transmission spectra (instrument "
-                                          f"{ins} is in {data.mode[ins]} mode); use code='bear' for occultations.")
             if dd['photometric'] or dd['stellar_weighting'] or ( isinstance(data.wav_band, dict) and ins in data.wav_band ):
                 raise NotImplementedError(f"code='bear-native' does not support response functions (wav_band, "
                                           f"res_func), photometric data, or stellar_weighting yet (instrument {ins}); "
@@ -218,6 +239,9 @@ class NativeRetrieval(object):
 
     # ------------------------------------------------------------------------------------------------ plan
     def _plan_planet(self, data):
+        if self.mode == 'occultation':
+            self._plan_occultation(data)
+            return
         refP = _fixed_value(data.priors, 'refP')
         if refP is None:
             raise BeARNativeError("code='bear-native' needs a fixed reference pressure (a 'fixed' refP prior): BeAR's "
@@ -230,6 +254,38 @@ class NativeRetrieval(object):
         self.terms.append(('log_g', 'log_g_mass' if data.data_dict['mass_fit'] else 'log10', ('surfgrav',)))
         self.terms.append(('reference_radius', 'planet_radius', ()))
         self.terms.append(('star_radius', 'scaled', ('rst', RSUN_CM)))
+
+    def _plan_occultation(self, data):
+        ## BeAR's OccultationModel: [log_g, radius_ratio | stellar spectrum | ...]. The planet's flux is computed at
+        ## constant gravity without a radius, so refP has no effect; the star is BeAR's stellar grid model at fixed
+        ## T_eff, log g, and [M/H] (the grid of bear_settings['stellar_grid'], as for code='bear').
+        self.reference_pressure = None
+        refP = data.priors.get('refP', None)
+        if refP is not None and str(refP['distribution']).lower() != 'fixed':
+            raise BeARNativeError("The reference pressure (refP) has no effect on occultation spectra (BeAR computes the "
+                                  "planet's flux at constant gravity): fix it or remove the prior.")
+        self.terms.append(('log_g', 'log_g_mass' if data.data_dict['mass_fit'] else 'log10', ('surfgrav',)))
+        self.terms.append(('radius_ratio', 'value', ('rprs',)))
+
+        folder = self.settings['stellar_grid']
+        teff = data.star_effective_temperature
+        if folder is None or teff is None:
+            raise BeARNativeError("Occultations with code='bear-native' need the stellar grid (bear_settings"
+                                  "['stellar_grid']) and star_effective_temperature.")
+        grid = data.bear_stellar_spectra().grid
+        logg = float(grid.logg[0] if self.settings['star_logg'] is None else self.settings['star_logg'])
+        metallicity = float(grid.metallicity[0] if self.settings['star_metallicity'] is None
+                            else self.settings['star_metallicity'])
+        for name, value, axis in (('T_eff', teff, grid.teff), ('log g', logg, grid.logg),
+                                  ('[M/H]', metallicity, grid.metallicity)):
+            if not np.min(axis) <= value <= np.max(axis):
+                raise BeARNativeError(f'The stellar {name} = {value} is outside the stellar grid ({np.min(axis)} to '
+                                      f'{np.max(axis)}; BeAR would clamp it).')
+        ## (BeAR's grid model appends '+' instead of '/' to a folder without a trailing '/'.)
+        self.stellar_model = ('grid', [folder.rstrip('/') + '/'])
+        self.terms.append(('star_t_eff', 'constant', (float(teff),)))
+        self.terms.append(('star_log_g', 'constant', (logg,)))
+        self.terms.append(('star_metallicity', 'constant', (metallicity,)))
 
     def _plan_chemistry(self, data):
         dd = self.dd
@@ -321,8 +377,35 @@ class NativeRetrieval(object):
             for k, name in enumerate(names):
                 self.terms.append((f'temp_t{k}', 'value', (name,)))
             return
+        if profile == 'guillot':
+            ## chatak's (pRT's) global average = BeAR's isotropic source with f = 1/4 and T_irr = sqrt(2) T_eq; both use
+            ## tau = kappa_IR P / g with BeAR's surface gravity (log_g).
+            self.temperature_model = ('guillot', ['isotropic'])
+            self.terms.append(('temp_kappa_ir', 'value', (self._prior_name(data, 'kappaIR'),)))
+            self.terms.append(('temp_irr', 'scaled', (self._prior_name(data, 'Teq'), np.sqrt(2.))))
+            self.terms.append(('temp_int', 'value', (self._prior_name(data, 'Tint'),)))
+            self.terms.append(('temp_gamma', 'value', (self._prior_name(data, 'gamma'),)))
+            self.terms.append(('temp_f', 'constant', (GUILLOT_REDISTRIBUTION,)))
+            return
+        if profile == 'madhu':
+            ## BeAR's Madhusudhan & Seager (2009) profile has beta1 = beta2 = 1/2 and its temperature T0 at the top of
+            ## the atmosphere; chatak's has T = Tref at P_set (log10Pset, 10 bar by default). With beta = 1/2 both are
+            ## the same profile, and T0 is chatak's temperature at the top level.
+            for name in ('b1', 'b2'):
+                prior = self._prior_name(data, name)
+                if prior is not None and _fixed_value(data.priors, prior) != MADHU_SEAGER_BETA:
+                    raise BeARNativeError(f"BeAR's Madhusudhan & Seager profile has beta1 = beta2 = {MADHU_SEAGER_BETA}: "
+                                          f"fix {prior} at {MADHU_SEAGER_BETA} or remove it (or use code='bear').")
+            names = { key: self._prior_name(data, key) for key in ('a1', 'a2', 'log10P1', 'log10P2', 'log10P3', 'Tref',
+                                                                   'log10Pset') }
+            self.temperature_model = ('madhusudhan_seager', [])
+            self.terms.append(('temp_t0', 'madhu_t0', (names,)))
+            for bear_name, key in (('temp_log_p1', 'log10P1'), ('temp_log_p2', 'log10P2'), ('temp_log_p3', 'log10P3'),
+                                   ('temp_alpha1', 'a1'), ('temp_alpha2', 'a2')):
+                self.terms.append((bear_name, 'value', (names[key],)))
+            return
         raise BeARNativeError(f"The {profile} temperature profile is not available with code='bear-native' (available: "
-                              "isothermal, tcs, and tls); use code='bear'.")
+                              "isothermal, guillot, madhu, tcs, and tls); use code='bear'.")
 
     def _plan_clouds(self, data):
         self.cloud_models = []
@@ -352,6 +435,8 @@ class NativeRetrieval(object):
         flags = [data.data_dict[ins]['stellar_contamination'] for ins in self.instruments]
         if not any(flags):
             return
+        if self.mode == 'occultation':
+            raise BeARNativeError("Stellar contamination applies to transmission spectra, not to occultations.")
         specific = [pri for pri in data.priors if pri.split('_')[0] in tlse.STELLAR_CONTAMINATION_PRIORS
                     and len(pri.split('_')) > 1]
         if specific or not all(flags):
@@ -441,7 +526,7 @@ class NativeRetrieval(object):
         bear = bu.import_bear(self.settings['bear_path'])
         config = bear.Config()
         config.use_gpu = self.use_gpu
-        config.forward_model_type = 'transmission'
+        config.forward_model_type = 'transmission' if self.mode == 'transmission' else 'secondary_eclipse'
         ## The opacity folders and the FastChem parameter file are absolute paths.
         config.cross_section_file_path = ''
         config.wavenumber_file_path = ''
@@ -461,15 +546,24 @@ class NativeRetrieval(object):
             observations.append(o)
 
         symbols, folders = [s for s, _ in self.opacity], [f for _, f in self.opacity]
-        model = bear.TransmissionModelConfig(int(self.pressures.size), float(self.pressures[-1]),
-                                             float(self.pressures[0]), self.temperature_model[0],
-                                             list(self.temperature_model[1]), [m for m, _ in self.chemistry_models],
-                                             [list(p) for _, p in self.chemistry_models], symbols, folders)
-        model.reference_pressure = float(self.reference_pressure)
-        model.cloud_model = [m for m, _ in self.cloud_models]
-        model.cloud_model_parameters = [list(p) for _, p in self.cloud_models]
-        model.modules = [m for m, _ in self.modules]
-        model.modules_parameters = [list(p) for _, p in self.modules]
+        if self.mode == 'transmission':
+            model = bear.TransmissionModelConfig(int(self.pressures.size), float(self.pressures[-1]),
+                                                 float(self.pressures[0]), self.temperature_model[0],
+                                                 list(self.temperature_model[1]), [m for m, _ in self.chemistry_models],
+                                                 [list(p) for _, p in self.chemistry_models], symbols, folders)
+            model.reference_pressure = float(self.reference_pressure)
+            model.cloud_model = [m for m, _ in self.cloud_models]
+            model.cloud_model_parameters = [list(p) for _, p in self.cloud_models]
+            model.modules = [m for m, _ in self.modules]
+            model.modules_parameters = [list(p) for _, p in self.modules]
+        else:
+            ## Secondary eclipse: short-characteristics radiative transfer (as code='bear'), BeAR's stellar grid model
+            model = bear.OccultationConfig(int(self.pressures.size), float(self.pressures[-1]), float(self.pressures[0]),
+                                           self.temperature_model[0], list(self.temperature_model[1]), 'scm', [],
+                                           [m for m, _ in self.chemistry_models],
+                                           [list(p) for _, p in self.chemistry_models], symbols, folders,
+                                           self.stellar_model[0], list(self.stellar_model[1]),
+                                           [m for m, _ in self.cloud_models], [list(p) for _, p in self.cloud_models])
 
         priors = [bear.Prior('uniform', name, list(BEAR_PRIOR_BOUNDS)) for name in self.parameter_names]
         retrieval = bear.Retrieval(config, model, observations, priors)
@@ -531,6 +625,14 @@ class NativeRetrieval(object):
         if kind == 'log_g_mass':
             rp = float(pv['rprs']) * float(pv['rst']) * RSUN_CM
             return np.log10(GM_EARTH_CGS * float(pv['mp']) / rp**2)
+        if kind == 'madhu_t0':
+            names = args[0]
+            value = lambda key, default=None: default if names[key] is None else float(pv[names[key]])
+            temperatures = bu.madhu_seager_2009(
+                self.pressures, [np.log10(self.pressures[0]), value('log10P1'), value('log10P2'), value('log10P3'),
+                                 value('log10Pset', MADHU_SEAGER_LOG10PSET)],
+                value('Tref'), [value('a1'), value('a2')], [MADHU_SEAGER_BETA, MADHU_SEAGER_BETA])
+            return float(temperatures[0])
         if kind == 'finite_cloud':
             top, bottom = self._finite_cloud(pv)
             return top if args[0] == 'top' else bottom / top
@@ -626,7 +728,12 @@ class NativeRetrieval(object):
         pressures = np.asarray(out.pressure, dtype=float)
         order = np.argsort(pressures)
         mixing = np.asarray(out.mixing_ratios, dtype=float)
-        if mixing.shape[0] != len(species):
-            mixing = mixing.T
+        if mixing.size == 0:
+            ## (BeAR's occultation model returns the temperatures, but no mixing ratios)
+            vmr = {}
+        else:
+            if mixing.shape[0] != len(species):
+                mixing = mixing.T
+            vmr = { sp: mixing[k][order] for k, sp in enumerate(species) }
         return {'pressures': pressures[order], 'temperatures': np.asarray(out.temperature, dtype=float)[order],
-                'vmr': { sp: mixing[k][order] for k, sp in enumerate(species) }}
+                'vmr': vmr}

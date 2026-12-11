@@ -1,11 +1,12 @@
-// chatak's BeAR extension (chatak._bear_ext): BeAR's transmission model with numpy arrays in and out, and the grey
-// cloud deck and the haze computed in place (on the GPU with a CUDA build), instead of a cloud optical-depth array
-// passed through BeAR's Python module (which pybind11 converts element by element).
+// chatak's BeAR extension (chatak._bear_ext): BeAR's transmission and emission models with numpy arrays in and out,
+// and the grey cloud deck and the haze computed in place (on the GPU with a CUDA build), instead of a cloud
+// optical-depth array passed through BeAR's Python module (which pybind11 converts element by element).
 //
 // It is compiled against an unmodified BeAR (its headers and the static libraries of its Python build) and uses
-// BeAR's TransmissionModel through a subclass: the atmosphere, the gas opacities, and the transit depth are BeAR's;
-// only the cloud optical depths are set here. BeAR's own calcSpectrum does the same with a FixedCloudModel built from
-// the array (see src/forward_model/transmission/transmission.cpp), so the spectra are the same.
+// BeAR's TransmissionModel and EmissionModel through subclasses: the atmosphere, the gas opacities, the transit depth,
+// and the radiative transfer are BeAR's; only the cloud optical depths are set here. BeAR's own calcSpectrum does the
+// same with a FixedCloudModel built from the array (see src/forward_model/transmission/transmission.cpp and
+// src/forward_model/emission/emission.cpp), so the spectra are the same.
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <memory>
@@ -21,6 +22,7 @@
 #include "spectral_grid/spectral_grid.h"
 #include "observations/observations.h"
 #include "forward_model/transmission/transmission.h"
+#include "forward_model/emission/emission.h"
 #include "CUDA_kernels/data_management_kernels.h"
 
 #include "cloud_kernels.h"
@@ -227,19 +229,143 @@ class ChatakTransmissionModel : public bear::TransmissionModel {
 };
 
 
-
-// BeAR's configuration, spectral grid, and transmission model of one or several wavelength ranges (e.g., the instruments
-// that share a spectrum). Members are destroyed in reverse order: the model before the grid and the configuration it
-// points to.
-class TransmissionEngine {
+// BeAR's emission model (planet flux with the chosen radiative transfer, e.g. short characteristics as in BeAR's
+// occultation model) with a grey cloud deck set in place. Clouds are purely absorbing (single-scattering albedo and
+// asymmetry parameter zero, as BeAR's calcSpectrum without these arrays).
+class ChatakEmissionModel : public bear::EmissionModel {
   public:
-    TransmissionEngine(
+    ChatakEmissionModel(
+      bear::GlobalConfig* config_,
+      bear::SpectralGrid* spectral_grid_,
+      const size_t nb_grid_points_,
+      const std::string& radiative_transfer_desc,
+      const std::vector<std::string>& opacity_species_symbol,
+      const std::vector<std::string>& opacity_species_folder)
+      : bear::EmissionModel(
+          config_, spectral_grid_, nb_grid_points_, radiative_transfer_desc, std::vector<std::string> {},
+          opacity_species_symbol, opacity_species_folder)
+    {}
+
+    ~ChatakEmissionModel()
+    {
+      deviceFree(grey_dev);
+    }
+
+    size_t nbSpectralPoints() const { return spectral_grid->nbSpectralPoints(); }
+    size_t nbGridPoints() const { return nb_grid_points; }
+
+    // Planet surface flux [W m^-2 micron^-1, wavenumber order], as bear.EmissionModel.calcSpectrum with radius =
+    // distance = 1, with the layer cloud optical depths tau[l][w] = grey[l] (layers from the bottom up; grey may be
+    // empty, i.e., no cloud)
+    std::vector<double> spectrum(
+      const double surface_gravity,
+      const std::vector<double>& pressure,
+      const std::vector<double>& temperature,
+      const std::vector<std::string>& species_symbol,
+      const std::vector<std::vector<double>>& mixing_ratios,
+      const std::vector<double>& grey,
+      const bool use_variable_gravity)
+    {
+      const size_t nb_spectral = nbSpectralPoints();
+      const size_t nb_layers = nb_grid_points - 1;
+
+      if (pressure.size() != nb_grid_points || temperature.size() != nb_grid_points)
+        throw std::invalid_argument("pressure and temperature must have nb_grid_points values");
+      if (!grey.empty() && grey.size() != nb_layers)
+        throw std::invalid_argument("grey must have nb_grid_points - 1 values");
+
+      atmosphere.setAtmosphericStructure(
+        surface_gravity,
+        1.0,
+        use_variable_gravity,
+        pressure,
+        temperature,
+        species_symbol,
+        mixing_ratios);
+
+      cloud_models.clear();
+      std::vector<double> spectrum(nb_spectral, 0.0);
+
+      if (config->use_gpu)
+      {
+        //zeroes BeAR's cloud buffers (the standalone emission model has use_cloud = true)
+        opacity_calc.calculateGPU(cloud_models, std::vector<double> {});
+
+        if (opacity_calc.cloud_optical_depths_dev == nullptr)
+          throw std::runtime_error("BeAR has no cloud optical-depth buffer on the GPU");
+
+        if (!grey.empty())
+        {
+          if (grey_dev == nullptr)
+            grey_dev = deviceAlloc(nb_layers);
+
+          std::vector<float> values(grey.begin(), grey.end());
+          copyToDevice(grey_dev, values.data(), values.size());
+
+          cloudOpticalDepthGPU(
+            opacity_calc.cloud_optical_depths_dev, grey_dev, nullptr, nullptr, nb_layers, nb_spectral, 0);
+        }
+
+        if (model_spectrum_gpu_ == nullptr)
+          bear::allocateOnDevice(model_spectrum_gpu_, nb_spectral);
+
+        radiative_transfer->calcSpectrumGPU(
+          atmosphere,
+          opacity_calc.absorption_coeff_gpu,
+          opacity_calc.scattering_coeff_dev,
+          opacity_calc.cloud_optical_depths_dev,
+          opacity_calc.cloud_single_scattering_dev,
+          opacity_calc.cloud_asym_param_dev,
+          1.0,
+          model_spectrum_gpu_);
+
+        std::vector<float> spectrum_float(nb_spectral);
+        bear::moveToHost(model_spectrum_gpu_, spectrum_float);
+        spectrum.assign(spectrum_float.begin(), spectrum_float.end());
+      }
+      else
+      {
+        //sets BeAR's cloud arrays [spectral point][layer] to zero
+        opacity_calc.calculate(cloud_models, std::vector<double> {});
+
+        if (!grey.empty())
+          for (size_t w = 0; w < nb_spectral; ++w)
+            std::copy(grey.begin(), grey.end(), opacity_calc.cloud_optical_depths[w].begin());
+
+        radiative_transfer->calcSpectrum(
+          atmosphere,
+          opacity_calc.absorption_coeff,
+          opacity_calc.scattering_coeff,
+          opacity_calc.cloud_optical_depths,
+          opacity_calc.cloud_single_scattering,
+          opacity_calc.cloud_asym_param,
+          1.0,
+          spectrum);
+      }
+
+      //flux per wavenumber to W m^-2 micron^-1, as BeAR's calcSpectrum
+      radiative_transfer->changeSpectrumUnits(spectrum);
+
+      return spectrum;
+    }
+
+  private:
+    float* grey_dev = nullptr;
+};
+
+
+
+// BeAR's configuration and spectral grid of one or several wavelength ranges (e.g., the instruments that share a
+// spectrum). The engines below hold the model; members are destroyed in reverse order and the derived class first: the
+// model before the grid and the configuration it points to.
+class GridEngine {
+  public:
+    GridEngine(
       const bool use_gpu,
+      const std::string& forward_model_type,
       const double resolution,
       const std::vector<std::vector<double>>& wavelength_ranges,
       const size_t nb_grid_points,
-      const std::vector<std::string>& opacity_species_symbol,
-      const std::vector<std::string>& opacity_species_folder,
       const unsigned int nb_omp_processes)
     {
       if (use_gpu && !hasCuda())
@@ -249,7 +375,7 @@ class TransmissionEngine {
 
       config = std::make_unique<bear::GlobalConfig>();
       config->use_gpu = use_gpu;
-      config->forward_model_type = "transmission";
+      config->forward_model_type = forward_model_type;
       config->cross_section_file_path = "";
       config->wavenumber_file_path = "";
       config->spectral_disecretisation = 2;          //constant resolving power
@@ -278,8 +404,6 @@ class TransmissionEngine {
 
         grid->sampleSpectralGrid(observations);
       }
-      model = std::make_unique<ChatakTransmissionModel>(
-        config.get(), grid.get(), nb_grid_points, opacity_species_symbol, opacity_species_folder);
     }
 
     py::array_t<double> wavelengths() const
@@ -288,6 +412,63 @@ class TransmissionEngine {
       py::array_t<double> out(values.size());
       std::copy(values.begin(), values.end(), out.mutable_data());
       return out;
+    }
+
+    bool useGpu() const { return config->use_gpu; }
+
+  protected:
+    std::unique_ptr<bear::GlobalConfig> config;
+    std::unique_ptr<bear::SpectralGrid> grid;
+
+    static std::vector<std::vector<double>> mixingRatios(
+      py::array_t<double, py::array::c_style | py::array::forcecast>& mixing_ratios,
+      const size_t nb_levels,
+      const size_t nb_species)
+    {
+      if (mixing_ratios.ndim() != 2 || static_cast<size_t>(mixing_ratios.shape(0)) != nb_levels
+          || static_cast<size_t>(mixing_ratios.shape(1)) != nb_species)
+        throw std::invalid_argument("mixing_ratios must be an array of shape (nb_grid_points, nb_species)");
+
+      std::vector<std::vector<double>> mixing(nb_levels, std::vector<double>(nb_species));
+
+      for (size_t i = 0; i < nb_levels; ++i)
+        std::copy(mixing_ratios.data() + i * nb_species, mixing_ratios.data() + (i + 1) * nb_species, mixing[i].begin());
+
+      return mixing;
+    }
+
+    static std::vector<double> optionalArray(py::object values, const char* name)
+    {
+      std::vector<double> out;
+
+      if (!values.is_none())
+      {
+        auto a = py::array_t<double, py::array::c_style | py::array::forcecast>::ensure(values);
+        if (!a) throw std::invalid_argument(std::string(name) + " must be an array or None");
+        out.assign(a.data(), a.data() + a.size());
+      }
+
+      return out;
+    }
+};
+
+
+
+// Transmission model of a grid (see GridEngine).
+class TransmissionEngine : public GridEngine {
+  public:
+    TransmissionEngine(
+      const bool use_gpu,
+      const double resolution,
+      const std::vector<std::vector<double>>& wavelength_ranges,
+      const size_t nb_grid_points,
+      const std::vector<std::string>& opacity_species_symbol,
+      const std::vector<std::string>& opacity_species_folder,
+      const unsigned int nb_omp_processes)
+      : GridEngine(use_gpu, "transmission", resolution, wavelength_ranges, nb_grid_points, nb_omp_processes)
+    {
+      model = std::make_unique<ChatakTransmissionModel>(
+        config.get(), grid.get(), nb_grid_points, opacity_species_symbol, opacity_species_folder);
     }
 
     void setHazeCrossSections(py::array_t<double, py::array::c_style | py::array::forcecast> cross_sections)
@@ -317,31 +498,9 @@ class TransmissionEngine {
       std::vector<double> p(pressure.data(), pressure.data() + pressure.size());
       std::vector<double> t(temperature.data(), temperature.data() + temperature.size());
 
-      if (mixing_ratios.ndim() != 2 || static_cast<size_t>(mixing_ratios.shape(0)) != nb_levels
-          || static_cast<size_t>(mixing_ratios.shape(1)) != species_symbol.size())
-        throw std::invalid_argument("mixing_ratios must be an array of shape (nb_grid_points, nb_species)");
-
-      const size_t nb_species = species_symbol.size();
-      std::vector<std::vector<double>> mixing(nb_levels, std::vector<double>(nb_species));
-
-      for (size_t i = 0; i < nb_levels; ++i)
-        std::copy(mixing_ratios.data() + i * nb_species, mixing_ratios.data() + (i + 1) * nb_species, mixing[i].begin());
-
-      std::vector<double> grey_values, haze_values;
-
-      if (!grey.is_none())
-      {
-        auto a = py::array_t<double, py::array::c_style | py::array::forcecast>::ensure(grey);
-        if (!a) throw std::invalid_argument("grey must be an array or None");
-        grey_values.assign(a.data(), a.data() + a.size());
-      }
-
-      if (!haze_coeff.is_none())
-      {
-        auto a = py::array_t<double, py::array::c_style | py::array::forcecast>::ensure(haze_coeff);
-        if (!a) throw std::invalid_argument("haze_coeff must be an array or None");
-        haze_values.assign(a.data(), a.data() + a.size());
-      }
+      const std::vector<std::vector<double>> mixing = mixingRatios(mixing_ratios, nb_levels, species_symbol.size());
+      const std::vector<double> grey_values = optionalArray(grey, "grey");
+      const std::vector<double> haze_values = optionalArray(haze_coeff, "haze_coeff");
 
       std::vector<double> values;
       {
@@ -358,12 +517,67 @@ class TransmissionEngine {
 
     size_t nbSpectralPoints() const { return model->nbSpectralPoints(); }
     size_t nbGridPoints() const { return model->nbGridPoints(); }
-    bool useGpu() const { return config->use_gpu; }
 
   private:
-    std::unique_ptr<bear::GlobalConfig> config;
-    std::unique_ptr<bear::SpectralGrid> grid;
     std::unique_ptr<ChatakTransmissionModel> model;
+};
+
+
+
+// Emission model of a grid (see GridEngine), for occultation spectra: the planet flux, which chatak divides by the
+// stellar flux.
+class EmissionEngine : public GridEngine {
+  public:
+    EmissionEngine(
+      const bool use_gpu,
+      const double resolution,
+      const std::vector<std::vector<double>>& wavelength_ranges,
+      const size_t nb_grid_points,
+      const std::vector<std::string>& opacity_species_symbol,
+      const std::vector<std::string>& opacity_species_folder,
+      const std::string& radiative_transfer,
+      const unsigned int nb_omp_processes)
+      : GridEngine(use_gpu, "secondary_eclipse", resolution, wavelength_ranges, nb_grid_points, nb_omp_processes)
+    {
+      if (radiative_transfer != "scm")
+        throw std::invalid_argument("only the short-characteristics radiative transfer ('scm') is supported");
+
+      model = std::make_unique<ChatakEmissionModel>(
+        config.get(), grid.get(), nb_grid_points, radiative_transfer, opacity_species_symbol, opacity_species_folder);
+    }
+
+    py::array_t<double> spectrum(
+      const double surface_gravity,
+      py::array_t<double, py::array::c_style | py::array::forcecast> pressure,
+      py::array_t<double, py::array::c_style | py::array::forcecast> temperature,
+      const std::vector<std::string>& species_symbol,
+      py::array_t<double, py::array::c_style | py::array::forcecast> mixing_ratios,
+      py::object grey,
+      const bool use_variable_gravity)
+    {
+      const size_t nb_levels = model->nbGridPoints();
+
+      std::vector<double> p(pressure.data(), pressure.data() + pressure.size());
+      std::vector<double> t(temperature.data(), temperature.data() + temperature.size());
+      const std::vector<std::vector<double>> mixing = mixingRatios(mixing_ratios, nb_levels, species_symbol.size());
+      const std::vector<double> grey_values = optionalArray(grey, "grey");
+
+      std::vector<double> values;
+      {
+        py::gil_scoped_release release;
+        values = model->spectrum(surface_gravity, p, t, species_symbol, mixing, grey_values, use_variable_gravity);
+      }
+
+      py::array_t<double> out(values.size());
+      std::copy(values.begin(), values.end(), out.mutable_data());
+      return out;
+    }
+
+    size_t nbSpectralPoints() const { return model->nbSpectralPoints(); }
+    size_t nbGridPoints() const { return model->nbGridPoints(); }
+
+  private:
+    std::unique_ptr<ChatakEmissionModel> model;
 };
 
 }
@@ -371,8 +585,9 @@ class TransmissionEngine {
 
 
 PYBIND11_MODULE(_bear_ext, m) {
-  m.doc() = "chatak's BeAR extension: BeAR's transmission model with numpy arrays and clouds computed in place.";
-  m.attr("version") = 2;
+  m.doc() = "chatak's BeAR extension: BeAR's transmission and emission models with numpy arrays and clouds "
+            "computed in place.";
+  m.attr("version") = 3;
   m.attr("bear_commit") = CHATAK_BEAR_COMMIT;
   m.attr("cuda") = chatak_ext::hasCuda();
 
@@ -397,4 +612,22 @@ PYBIND11_MODULE(_bear_ext, m) {
     .def_property_readonly("nb_spectral_points", &chatak_ext::TransmissionEngine::nbSpectralPoints)
     .def_property_readonly("nb_grid_points", &chatak_ext::TransmissionEngine::nbGridPoints)
     .def_property_readonly("use_gpu", &chatak_ext::TransmissionEngine::useGpu);
+
+  py::class_<chatak_ext::EmissionEngine>(m, "EmissionEngine")
+    .def(py::init<bool, double, const std::vector<std::vector<double>>&, size_t, const std::vector<std::string>&,
+                  const std::vector<std::string>&, const std::string&, unsigned int>(),
+         py::arg("use_gpu"), py::arg("resolution"), py::arg("wavelength_ranges"),
+         py::arg("nb_grid_points"), py::arg("opacity_species_symbol"), py::arg("opacity_species_folder"),
+         py::arg("radiative_transfer") = "scm", py::arg("nb_omp_processes") = 1)
+    .def("wavelengths", &chatak_ext::EmissionEngine::wavelengths,
+         "BeAR's wavelengths [micron] (BeAR's order: wavenumbers ascending)")
+    .def("spectrum", &chatak_ext::EmissionEngine::spectrum,
+         py::arg("surface_gravity"), py::arg("pressure"), py::arg("temperature"), py::arg("species_symbol"),
+         py::arg("mixing_ratios"), py::arg("grey") = py::none(), py::arg("use_variable_gravity") = false,
+         "Planet surface flux [W m^-2 micron^-1, wavenumber order], as bear.EmissionModel.calcSpectrum with radius = "
+         "distance = 1. Clouds: layer optical depths tau[l, w] = grey[l] (layers bottom up, purely absorbing); grey "
+         "may be None.")
+    .def_property_readonly("nb_spectral_points", &chatak_ext::EmissionEngine::nbSpectralPoints)
+    .def_property_readonly("nb_grid_points", &chatak_ext::EmissionEngine::nbGridPoints)
+    .def_property_readonly("use_gpu", &chatak_ext::EmissionEngine::useGpu);
 }

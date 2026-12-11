@@ -1,0 +1,56 @@
+#!/bin/bash
+# Injection-recovery retrievals of occultation (secondary eclipse) spectra (tests/Retrieval_bear_injection.py, cases
+# free-occ and eq-occ; see its docstring): a hot sub-Saturn (Guillot profile, Teq = 1400 K, Tint = 200 K fixed) around a
+# K dwarf (Teff = 4500 K, a node of the stellar grid BEAR_STELLAR_GRID), on the M1 wavelengths and (scaled) errors. The
+# synthetic data are computed at R = 200,000 and retrieved at R = 100,000, as the transmission runs 7 and 8 of
+# submit_bear_highres_injection_gpu.lsf. Fitted: the abundances (free-occ) or logZ and C/O (eq-occ), Teq, kappaIR, and
+# gamma; rprs and refP are fixed. eq-occ uses FastChem's grid mode (the grid is computed once by the synthetic-data step,
+# about 10-20 min with -n 4, and reused by the retrieval). One sampler process per core (-n); all of them share the GPU
+# through MPS (mps=yes).
+#
+# Build chatak's BeAR extension version 3 first (cluster/rebuild_bear_ext.sh, interactive session): code='bear'
+# occultations need it (with an older extension, code='bear' falls back to BeAR's Python module and warns). This job can
+# then be submitted together with submit_bear_occ_check.lsf.
+#
+# Configurations:
+#   1 free-occ, code=bear,        R 200,000 -> 100,000
+#   2 eq-occ,   code=bear,        R 200,000 -> 100,000 (FastChem grid mode)
+#   3 free-occ, code=bear-native, R 200,000 -> 100,000 (data from code='bear-native'; BeAR's H2/He; no response
+#     functions; route M, chatak's likelihood). eq-occ is not available with code='bear-native' (BeAR runs FastChem in
+#     direct mode).
+# Output folders: tests/Analysis/BeARInjection_<case>_truth-<code>_R200000-100000[_native]_gpu.
+#
+# Submit from the repository's tests/ folder (edit the queue here, and the environment in cluster/bear_env.sh):
+#     bsub < cluster/submit_bear_occ_injection_gpu.lsf
+#     bsub -J "chatak-bear-occ[2]" < cluster/submit_bear_occ_injection_gpu.lsf
+# A job resumes from its checkpoint if one exists; to start from scratch: RESTART=1 bsub < ...
+#
+#BSUB -J "chatak-bear-occ[1-3]"
+#BSUB -q gpuv100
+#BSUB -gpu "num=1:mode=exclusive_process:mps=yes"
+#BSUB -n 4
+#BSUB -R "span[hosts=1]"
+#BSUB -R "rusage[mem=4GB]"
+#BSUB -W 24:00
+#BSUB -o chatak-bear-occ_%J_%I.out
+#BSUB -e chatak-bear-occ_%J_%I.err
+
+set -eo pipefail
+
+# Environment (modules, conda, BeAR/opacity/stellar grid/FastChem locations): edit cluster/bear_env.sh
+source /work2/lbuc/japa/Codes/chatak/tests/cluster/bear_env.sh
+
+CONFIGS=(
+    "--case free-occ --gpu --truth-resolution 200000 --resolution 100000"
+    "--case eq-occ --gpu --truth-resolution 200000 --resolution 100000"
+    "--case free-occ --code bear-native --truth-code bear-native --likelihood chatak --gpu --truth-resolution 200000 --resolution 100000"
+)
+INDEX="${LSB_JOBINDEX:-1}"
+CONFIG="${CONFIGS[$((INDEX - 1))]}"
+EXTRA=""
+if [ "${RESTART:-0}" = "1" ]; then EXTRA="--restart"; fi
+
+echo "Host: $(hostname); GPU: $(nvidia-smi --query-gpu=name --format=csv,noheader); configuration $INDEX: $CONFIG"
+CMD="python -u /work2/lbuc/japa/Codes/chatak/tests/Retrieval_bear_injection.py $CONFIG $EXTRA"
+echo "Running: $CMD"
+$CMD

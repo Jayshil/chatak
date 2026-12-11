@@ -39,7 +39,9 @@ reference at the table limit is the slowest and largest (several GB for several 
 """
 import copy
 import gc
+import glob
 import os
+import shutil
 import warnings
 
 import numpy as np
@@ -71,6 +73,16 @@ def model_at_resolution(m, resolution, pout=None):
         pout = os.path.join(data.pout, 'sampling_check', f'R{int(resolution)}')
     if pout is not None:
         os.makedirs(pout, exist_ok=True)
+        ## FastChem grid mode: reuse m's cached grids (the same chemistry for all resolutions) instead of computing
+        ## them again in the copy's folder (see chemistry.FastChemChemistry._prepare_grid)
+        if m.data.pout is not None:
+            grids = glob.glob(os.path.join(m.data.pout, 'fastchem', 'fastchem_grid_*.npz'))
+            if grids:
+                os.makedirs(os.path.join(pout, 'fastchem'), exist_ok=True)
+            for grid in grids:
+                target = os.path.join(pout, 'fastchem', os.path.basename(grid))
+                if not os.path.exists(target):
+                    shutil.copy2(grid, target)
     data.pout = pout
     data.init_models()
     return model(data, convolve=m.convolve, resolving_power=m.resolving_power)

@@ -1,0 +1,54 @@
+#!/bin/bash
+# Occultation spectra with BeAR on the GPU: short checks before the occultation injection retrievals
+# (submit_bear_occ_injection_gpu.lsf). No retrieval. Steps:
+#   1. Only with BUILD_EXT=1: builds chatak's BeAR extension (bear_ext/build.sh). By default the extension must
+#      already be built (version 3, which adds occultations): run cluster/rebuild_bear_ext.sh in an interactive session
+#      first, so that this job and submit_bear_occ_injection_gpu.lsf can be submitted together.
+#   2. check_bear_ext.py at R = 2000: the extension vs BeAR's Python module, CPU and GPU, transmission and occultation
+#      cases (should agree to rounding: CPU ~1e-12 ppm, GPU float32 < 0.5 ppm).
+#      Results: tests/Analysis/BeARExtCheck_occ/summary.txt.
+#   3. check_bear_ext.py at R = 100,000: the same, for the time per spectrum at the retrievals' resolution.
+#      Results: tests/Analysis/BeARExtCheck_occ_R100000/summary.txt.
+#   4. check_bear_native.py --cases free-occ at R = 20,000 and 100,000 against a code='bear' model at R = 200,000:
+#      code='bear-native' occultations on the GPU vs the CPU (BeAR's OccultationModel inside its retrieval), native vs
+#      code='bear', BeAR's likelihood vs chatak's, and the time per likelihood.
+#      Results: tests/Analysis/BeARNativeCheck_occ/summary.txt.
+# The occultation cases use the stellar grid of cluster/bear_env.sh (BEAR_STELLAR_GRID) at Teff = 4500 K.
+#
+# Submit from the repository's tests/ folder (edit the queue here, and the environment in cluster/bear_env.sh):
+#     bash cluster/rebuild_bear_ext.sh                  (interactive session, once)
+#     bsub < cluster/submit_bear_occ_check.lsf
+#     bsub < cluster/submit_bear_occ_injection_gpu.lsf
+# To build the extension in this job instead (then do not submit other jobs that use it until the build is done):
+#     BUILD_EXT=1 bsub < cluster/submit_bear_occ_check.lsf
+#
+#BSUB -J chatak-bear-occ-check
+#BSUB -q gpuv100
+#BSUB -gpu "num=1:mode=exclusive_process"
+#BSUB -n 4
+#BSUB -R "span[hosts=1]"
+#BSUB -R "rusage[mem=4GB]"
+#BSUB -W 3:00
+#BSUB -o chatak-bear-occ-check_%J.out
+#BSUB -e chatak-bear-occ-check_%J.err
+
+set -eo pipefail
+
+# Environment (modules, conda, BeAR/opacity/stellar grid/FastChem locations): edit cluster/bear_env.sh
+source /work2/lbuc/japa/Codes/chatak/tests/cluster/bear_env.sh
+
+TESTS=/work2/lbuc/japa/Codes/chatak/tests
+echo "Host: $(hostname); GPU: $(nvidia-smi --query-gpu=name --format=csv,noheader)"
+if [ "${BUILD_EXT:-0}" = "1" ]; then
+    bash /work2/lbuc/japa/Codes/chatak/bear_ext/build.sh
+fi
+
+echo "===== Extension vs BeAR's Python module, R = 2000"
+python -u $TESTS/cluster/check_bear_ext.py --resolution 2000 --out $TESTS/Analysis/BeARExtCheck_occ
+
+echo "===== Extension vs BeAR's Python module, R = 100000"
+python -u $TESTS/cluster/check_bear_ext.py --resolution 100000 --repeat 5 --out $TESTS/Analysis/BeARExtCheck_occ_R100000
+
+echo "===== code='bear-native' occultations"
+python -u $TESTS/cluster/check_bear_native.py --cases free-occ --resolutions 20000 100000 \
+    --reference-resolution 200000 --out $TESTS/Analysis/BeARNativeCheck_occ

@@ -5,26 +5,28 @@ radiative transfer to BeAR's standalone models (bear.TransmissionModel and bear.
 module). It only uses BeAR's upstream Python API, so the same code runs with a CPU or a CUDA (use_gpu) build of BeAR,
 and it does not need petitRADTRANS.
 
-Backends of transmission spectra (bear_settings['backend']):
-    - 'python': BeAR's Python module (bear.TransmissionModel.calcSpectrum). Clouds and haze are passed as an array of
-      layer optical depths, which pybind11 converts element by element and BeAR copies several times on the CPU: about
-      18 ms per spectrum on a GPU node at 3000 wavelengths, against 0.4 ms for the clear spectrum.
+Backends (bear_settings['backend']):
+    - 'python': BeAR's Python module (bear.TransmissionModel.calcSpectrum, bear.EmissionModel.calcSpectrum). Clouds and
+      haze are passed as an array of layer optical depths, which pybind11 converts element by element and BeAR copies
+      several times on the CPU: about 18 ms per transmission spectrum on a GPU node at 3000 wavelengths, against 0.4 ms
+      for the clear spectrum.
     - 'extension': chatak's compiled extension (chatak._bear_ext, sources in bear_ext/, built with bear_ext/build.sh
-      against an unmodified BeAR). It runs BeAR's own transmission model (a subclass of BeAR's TransmissionModel), but
-      takes numpy arrays and sets the cloud optical depths in place, on the GPU with a CUDA build, from the gray cloud
-      deck (one value per layer) and the haze (haze factor x number densities x layer thickness, per Rayleigh species).
-      The spectra are the same as with 'python'.
+      against an unmodified BeAR). It runs BeAR's own transmission and emission models (subclasses of BeAR's
+      TransmissionModel and EmissionModel), but takes numpy arrays and sets the cloud optical depths in place, on the
+      GPU with a CUDA build, from the gray cloud deck (one value per layer) and the haze (haze factor x number densities
+      x layer thickness, per Rayleigh species; transmission only). The spectra are the same as with 'python'.
     - 'auto' (default): 'extension' if it is built (and has CUDA when use_gpu), otherwise 'python'.
-Occultation spectra always use 'python'.
 
 A model can cover several wavelength ranges (e.g., the instruments sharing one spectrum, see chatak.load's share_spectra).
 The extension builds one spectral grid for all of them as BeAR's retrievals do (SpectralGrid::sampleSpectralGrid), which
 leaves out the gaps between the ranges; BeAR's Python module covers the full range from the shortest to the longest
 wavelength.
 
-Occultation spectra use bear.EmissionModel (short-characteristics radiative transfer, as bear.OccultationModel), and
-chatak divides the planet flux by the stellar flux: depth = F_planet / F_star * (Rp/Rs)^2 * 1e6 ppm, which is what
-bear.OccultationModel computes. bear.OccultationModel itself is not used: on the GPU, its calcSpectrum fails ("cannot
+Occultation spectra use BeAR's emission model (short-characteristics radiative transfer, as bear.OccultationModel), and
+chatak divides the planet flux by the stellar flux (averaged over the bin of each model point; with gaps in the grid,
+per contiguous part): depth = F_planet / F_star * (Rp/Rs)^2 * 1e6 ppm at each model point. bear.OccultationModel bins
+both fluxes before dividing; the two differ by less than 0.2 ppm at R = 400000 (and by much less than the opacity
+sampling error at lower resolution). bear.OccultationModel itself is not used: on the GPU, its calcSpectrum fails ("cannot
 create std::vector larger than max_size()") because the standalone constructors give ForwardModel, which keeps a
 reference to the observations, a temporary vector (the reference dangles; only the occultation GPU path reads it).
 
@@ -54,7 +56,7 @@ from . import clouds
 from .chemistry import ChemistryError
 
 ## Version of chatak's BeAR extension (bear_ext/bear_ext.cpp) that this module needs.
-EXT_VERSION = 2
+EXT_VERSION = 3
 
 ## Optical depth of an opaque cloud layer (finite, so that the GPU's float32 extinction does not overflow).
 OPAQUE_OPTICAL_DEPTH = 1e10
@@ -76,8 +78,8 @@ BEAR_DEFAULTS = {
     'stellar_grid': None,           # stellar spectrum grid in BeAR's format (bear_utils.build_phoenix_grid)
     'star_logg': None,              # log g [cgs] of the stellar spectra (default: the grid's only/first value)
     'star_metallicity': None,       # [M/H] of the stellar spectra (default: the grid's only/first value)
-    'backend': 'auto',              # transmission spectra: 'auto', 'extension' (chatak._bear_ext), or 'python' (BeAR's
-                                    # Python module); see the module docstring
+    'backend': 'auto',              # 'auto', 'extension' (chatak._bear_ext), or 'python' (BeAR's Python module); see
+                                    # the module docstring
     'likelihood': 'chatak',         # code='bear-native' only: 'chatak' (BeAR's binned models, chatak's likelihood) or
                                     # 'bear' (BeAR's likelihood); see bear_native.py
 }
@@ -152,11 +154,6 @@ def select_backend(settings, mode):
     global _EXT_COMMIT_WARNED
     requested = settings.get('backend', 'auto')
     if requested == 'python':
-        return 'python'
-    if mode != 'transmission':
-        if requested == 'extension':
-            raise ValueError("bear_settings['backend'] = 'extension' is only available for transmission spectra; use "
-                             "'auto' (occultations then use BeAR's Python module).")
         return 'python'
     ext, reason = bu.import_bear_ext()
     if ext is not None and getattr(ext, 'version', 1) < EXT_VERSION:
@@ -484,7 +481,7 @@ class BeARSpectralModel(object):
 
     def _build_engine(self, opacity):
         symbols, folders = [s for s, _ in opacity], [f for _, f in opacity]
-        if self.backend == 'extension':
+        if self.backend == 'extension' and self.mode == 'transmission':
             ext, _ = bu.import_bear_ext()
             model = ext.TransmissionEngine(bool(self.settings['use_gpu']), self.resolution, self.wavelength_ranges,
                                            self.pressures.size, symbols, folders, int(self.settings['nb_omp_processes']))
@@ -494,6 +491,14 @@ class BeARSpectralModel(object):
                 model.set_haze_cross_sections(np.array([ bu.rayleigh_cross_section(sp, wavelengths)[::-1]
                                                          for sp in self.rayleigh_species ]))
             return {'backend': 'extension', 'model': model, 'wavelengths': wavelengths}
+        if self.backend == 'extension':
+            ext, _ = bu.import_bear_ext()
+            model = ext.EmissionEngine(bool(self.settings['use_gpu']), self.resolution, self.wavelength_ranges,
+                                       self.pressures.size, symbols, folders, 'scm',
+                                       int(self.settings['nb_omp_processes']))
+            wavelengths = np.flip(model.wavelengths())
+            return {'backend': 'extension', 'model': model, 'wavelengths': wavelengths,
+                    'star_flux': self.stellar_flux(wavelengths)}
 
         bear = bu.import_bear(self.settings['bear_path'])
         config = bear.Config()
@@ -561,9 +566,13 @@ class BeARSpectralModel(object):
         return self.engine['wavelengths']
 
     def stellar_flux(self, wavelengths=None):
-        """Stellar surface flux (W m^-2 micron^-1) averaged over the bins of the model grid (occultations)."""
+        """Stellar surface flux (W m^-2 micron^-1) averaged over the bins of the model grid (occultations); the bins of
+        each contiguous part of the grid (wavelength_segments) end at its edges."""
         wavelengths = self.wavelengths if wavelengths is None else wavelengths
-        flux = self.stellar_spectra.binned(self.star_effective_temperature, bu.bin_edges(wavelengths))
+        segments = self.wavelength_segments
+        splits = [ int(np.searchsorted(wavelengths, 0.5 * ( a[1] + b[0] ))) for a, b in zip(segments[:-1], segments[1:]) ]
+        flux = np.concatenate([ self.stellar_spectra.binned(self.star_effective_temperature, bu.bin_edges(w))
+                                for w in np.split(wavelengths, splits) ])
         if np.any(~np.isfinite(flux)):
             raise ValueError('The stellar grid does not cover the model wavelength range '
                              f'{self.wavelength_boundaries[0]}-{self.wavelength_boundaries[1]} micron.')
@@ -708,9 +717,12 @@ class BeARSpectralModel(object):
         if engine['backend'] == 'python':
             cloud_tau = self._cloud_optical_depths(grey, haze_coeff, wavelengths)
         try:
-            if engine['backend'] == 'extension':
+            if engine['backend'] == 'extension' and self.mode == 'transmission':
                 spectrum = engine['model'].spectrum(gravity, planet_radius, planet_radius / star_radius, p_desc, t_desc,
                                                     species, mixing, grey, haze_coeff, True, reference_pressure)
+            elif engine['backend'] == 'extension':
+                ## constant gravity (as bear.OccultationModel); haze_coeff is None (no haze in occultations)
+                planet_flux = engine['model'].spectrum(gravity, p_desc, t_desc, species, mixing, grey, False)
             elif self.mode == 'transmission':
                 spectrum = engine['model'].calcSpectrum(gravity, planet_radius, planet_radius / star_radius, p_desc,
                                                         t_desc, species, mixing, cloud_tau, True, reference_pressure)

@@ -3,7 +3,8 @@ code='bear' (chatak's extension), the two likelihood routes, and the time per li
 submit_bear_native_check.lsf).
 
 Setup: the four NIRCam instruments of tests/Retrieval_bear_injection.py in its bear-native configuration (BeAR's
-H2/He ratio, refP fixed, rprs fitted, no response functions). Per case, the injected spectrum is a code='bear' model at
+H2/He ratio, refP fixed, rprs fitted, no response functions). Cases: free, eq, and free-occ (occultation spectrum:
+Guillot profile, rprs fixed, stellar grid BEAR_STELLAR_GRID); eq-occ is not available (FastChem grid mode). Per case, the injected spectrum is a code='bear' model at
 --reference-resolution (or the highest of --resolutions), plus noise; it also serves as the reference for the accuracy
 of the models. At each resolution, and at --points parameter values (the injected ones and random draws around them):
 
@@ -41,17 +42,19 @@ def parse_args():
     parser.add_argument('--calls', type=int, default=300, help='likelihood evaluations per GPU timing')
     parser.add_argument('--cpu-calls', type=int, default=20, help='likelihood evaluations for the CPU timing')
     parser.add_argument('--no-gpu', action='store_true', help='CPU only (to test this script on a CPU-only build)')
+    parser.add_argument('--star-teff', type=float, default=4500.,
+                        help='stellar effective temperature [K] of the occultation cases (in the stellar grid)')
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--out', default=os.path.join(HERE, '..', 'Analysis', 'BeARNativeCheck'))
     return parser.parse_args()
 
 
-def build(case, code, resolution, gpu, depth, out, likelihood='chatak'):
+def build(case, code, resolution, gpu, depth, out, likelihood='chatak', star_teff=4500.):
     ## A chatak model of the bear-native setup with code 'bear' or 'bear-native' (all parameters fixed at the truth).
     import Retrieval_bear_injection as R
     from chatak import load, model
     args = argparse.Namespace(case=case, gpu=gpu, backend='auto', resolution=resolution, code='bear-native',
-                              likelihood=likelihood)
+                              likelihood=likelihood, star_teff=star_teff, nthreads=1)
     wav, err, _, _ = R.load_observations(response=False)
     priors, _, _ = R.build_priors(case, fixed=True, native=True)
     if depth is None:
@@ -82,9 +85,15 @@ def loglike(m, values):
 
 def perturb(values, case, rng):
     p = dict(values)
-    p['isotemp'] = values['isotemp'] * ( 1. + 0.05 * rng.standard_normal() )
-    p['rprs'] = values['rprs'] * ( 1. + 0.002 * rng.standard_normal() )
-    if case == 'free':
+    if case.endswith('-occ'):
+        ## occultations: Guillot profile, rprs fixed
+        p['Teq'] = values['Teq'] * ( 1. + 0.05 * rng.standard_normal() )
+        p['kappaIR'] = values['kappaIR'] * 10**( 0.2 * rng.standard_normal() )
+        p['gamma'] = values['gamma'] * 10**( 0.1 * rng.standard_normal() )
+    else:
+        p['isotemp'] = values['isotemp'] * ( 1. + 0.05 * rng.standard_normal() )
+        p['rprs'] = values['rprs'] * ( 1. + 0.002 * rng.standard_normal() )
+    if case.startswith('free'):
         for name in values:
             if name.startswith('line-log'):
                 p[name] = values[name] + 0.3 * rng.standard_normal()
@@ -118,12 +127,13 @@ def main():
     gpu = not args.no_gpu
     lines = [f'# code=bear-native, GPU: {gpu}; 4 NIRCam instruments, bear-native setup; {args.points} parameter values '
              f'for the likelihoods; timings: median of {args.calls} (GPU) and {args.cpu_calls} (CPU) evaluations']
-    timing_lines = ['\n## Time per likelihood (ms)', f'  {"case":5s} {"R":>6s} {"bear":>8s} {"native M":>9s} '
+    timing_lines = ['\n## Time per likelihood (ms)', f'  {"case":8s} {"R":>6s} {"bear":>8s} {"native M":>9s} '
                     f'{"native L":>9s} {"native M CPU":>13s}']
     for case in args.cases:
         ## Injected spectrum and reference: code='bear' at the reference resolution.
         reference_resolution = args.reference_resolution or max(args.resolutions)
-        m, values, err, instruments = build(case, 'bear', reference_resolution, gpu, None, out)
+        m, values, err, instruments = build(case, 'bear', reference_resolution, gpu, None, out,
+                                            star_teff=args.star_teff)
         reference = binned(m, values, instruments)
         del m; gc.collect()             # frees the BeAR objects (and their GPU memory)
         rng = np.random.default_rng(args.seed)
@@ -139,7 +149,7 @@ def main():
                 runs.append(('native M CPU', 'bear-native', 'chatak', False, args.cpu_calls))
             for label, code, likelihood, on_gpu, calls in runs:
                 t0 = time.perf_counter()
-                m, values, _, _ = build(case, code, resolution, on_gpu, depth, out, likelihood)
+                m, values, _, _ = build(case, code, resolution, on_gpu, depth, out, likelihood, args.star_teff)
                 if likelihood == 'chatak':
                     spectra[label] = binned(m, values, instruments)
                 setup = time.perf_counter() - t0
@@ -171,7 +181,7 @@ def main():
                 d = lnl[a] - lnl[b]
                 lines.append(f'  lnL, {a} - {b}: max |d| {np.max(np.abs(d)):.3e}, mean {np.mean(d):+.3e} '
                              f'(lnL at the truth: {lnl[a][0]:.3f} vs {lnl[b][0]:.3f})')
-            timing_lines.append(f'  {case:5s} {resolution:6d} ' + ' '.join(
+            timing_lines.append(f'  {case:8s} {resolution:6d} ' + ' '.join(
                 f'{timing.get(label, np.nan):{width}.2f}' for label, width in
                 (('bear', 8), ('native M', 9), ('native L', 9), ('native M CPU', 13))))
             text = '\n'.join(lines + timing_lines)
