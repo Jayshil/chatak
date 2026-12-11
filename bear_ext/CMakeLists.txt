@@ -106,6 +106,12 @@ if(LAPACK_FOUND)
 endif()
 if(CHATAK_BEAR_CUDA)
   target_link_libraries(_bear_ext PRIVATE CUDA::cudart_static)
+  # BeAR's GPU radiative transfer (linked through the emission model, i.e. occultations) calls cuBLAS
+  if(TARGET CUDA::cublas)
+    target_link_libraries(_bear_ext PRIVATE CUDA::cublas)
+  else()
+    message(FATAL_ERROR "cuBLAS (CUDA::cublas) not found in the CUDA toolkit; BeAR's GPU library needs it")
+  endif()
 endif()
 
 # The module goes into the chatak package (chatak/_bear_ext*.so)

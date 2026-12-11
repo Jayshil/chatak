@@ -21,7 +21,18 @@ source "$HERE/bear_env.sh"
 
 command -v nvcc >/dev/null || { echo "ERROR: nvcc not found (is the CUDA module of bear_env.sh loaded?)" >&2; exit 1; }
 
-bash "$ROOT/bear_ext/build.sh"
+if ! bash "$ROOT/bear_ext/build.sh"; then
+    # A module that does not load usually lacks a library: list the CUDA symbols that nothing provides
+    for so in "$ROOT"/chatak/_bear_ext*.so; do
+        [ -f "$so" ] || continue
+        echo "Undefined CUDA-library symbols in $so (each prefix names a library to link, e.g. cublas -> CUDA::cublas):"
+        nm -D --undefined-only "$so" | awk '{print $NF}' | grep -E '^(cublas|cusolver|cusparse|cufft|curand|nvrtc|cuda[A-Z])' \
+            | sort -u || echo "    (none)"
+        echo "Libraries the module needs and whether they are found:"
+        ldd "$so" | grep -E 'not found|cuda|cublas|cusolver' || true
+    done
+    exit 1
+fi
 
 python - <<EOF
 import sys
