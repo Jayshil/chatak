@@ -19,7 +19,7 @@
 #     bsub < cluster/submit_bear_convolution_check.lsf
 #
 #BSUB -J chatak-bear-conv-check
-#BSUB -q gpuv100
+#BSUB -q gpudtuspace
 #BSUB -gpu "num=1:mode=exclusive_process"
 #BSUB -n 4
 #BSUB -R "span[hosts=1]"
