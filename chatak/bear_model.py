@@ -741,5 +741,12 @@ class BeARSpectralModel(object):
             raise BeARModelError('BeAR returned a non-finite spectrum (a CPU build of BeAR needs the fix for NaN '
                                  'transmission spectra, see the cpu-only branch)')
         if convolve and parameters.get('convolve_resolving_power', None) is not None:
-            spectrum = bu.convolve_constant_resolution(wavelengths, spectrum, parameters['convolve_resolving_power'])
+            resolving_power = parameters['convolve_resolving_power']
+            if self.mode == 'transmission':
+                spectrum = bu.convolve_constant_resolution(wavelengths, spectrum, resolving_power)
+            else:
+                ## the instrument convolves the planet's and the star's fluxes, not their ratio
+                star_flux = engine['star_flux']
+                spectrum = ( bu.convolve_constant_resolution(wavelengths, spectrum * star_flux, resolving_power)
+                             / bu.convolve_constant_resolution(wavelengths, star_flux, resolving_power) )
         return np.copy(wavelengths), spectrum

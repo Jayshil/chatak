@@ -5,7 +5,7 @@
 # synthetic data are computed at R = 200,000 and retrieved at R = 100,000, as the transmission runs 7 and 8 of
 # submit_bear_highres_injection_gpu.lsf. Fitted: the abundances (free-occ) or logZ and C/O (eq-occ), Teq, kappaIR, and
 # gamma; rprs and refP are fixed. eq-occ uses FastChem's grid mode (the grid is computed once by the synthetic-data step,
-# about 10-20 min with -n 4, and reused by the retrieval). One sampler process per core (-n); all of them share the GPU
+# about 1.7 h with -n 4 on the cluster, and reused by the retrieval). One sampler process per core (-n); all of them share the GPU
 # through MPS (mps=yes).
 #
 # Build chatak's BeAR extension version 3 first (cluster/rebuild_bear_ext.sh, interactive session): code='bear'

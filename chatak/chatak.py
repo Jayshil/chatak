@@ -141,6 +141,12 @@ OCCULTATION_MODES = ['occultations', 'forward-occultations']
 ## bear_model.py), and 'bear-native' (BeAR's own retrieval models, see bear_native.py).
 SUPPORTED_CODES = ('petit', 'bear', 'bear-native')
 BEAR_CODES = ('bear', 'bear-native')
+## Default resolving power of BeAR's models (resolution=None), and the one below which chatak warns: BeAR samples its
+## opacity tables at this resolving power, and the sampling error biases retrievals at lower ones (injection tests:
+## 3.7-13 sigma at R = 20,000, up to ~3 sigma at 50,000, < 1 sigma at 100,000 for NIRCam data at R ~ 250 with
+## 5-16 ppm errors). See model.check_sampling.
+BEAR_DEFAULT_RESOLUTION = 100000
+BEAR_WARN_RESOLUTION = 50000
 
 class load(object):
     ## Model settings that are saved in (and restored from) setup.txt. A value of None means "use the default".
@@ -169,7 +175,7 @@ class load(object):
 
     def __init__(self, wavelength=None, depth=None, depth_err=None, wav_band=None, res_func=None, priors=None, mode=None,\
                  pressure_range=None, pressure_points=None, wavelength_range=None, filling_species=None, filling_line=None,\
-                 cia=None, rayleigh_species=None, resolution='c-k', lbl_line_sampling=None, code=None, petit_vmr=None,\
+                 cia=None, rayleigh_species=None, resolution=None, lbl_line_sampling=None, code=None, petit_vmr=None,\
                  LM_regressors=None, GP_regressors=None, NLM=None, pout=None, pin=None, matern_eps=None, star_effective_temperature=None,\
                  photometric=None, detector_type=None, stellar_weighting=None, chemistry=None, line_species=None,\
                  chemistry_settings=None, bear_settings=None, share_spectra=None, verbose=False):
@@ -221,6 +227,8 @@ class load(object):
         #         'H2--He', 'H--He', and 'H-' (continuum), and Rayleigh species are H, H2, He, CO, CO2, CH4, H2O;
         #       - all abundances are VMRs (petit_vmr is always True);
         #       - resolution must be an integer: BeAR's constant resolving power (opacity sampling) of the model;
+        #         default (resolution=None) R = 100,000 (BEAR_DEFAULT_RESOLUTION); chatak warns below R = 50,000, where
+        #         the opacity sampling biases retrievals (check with model.check_sampling);
         #       - equilibrium chemistry is only with chemistry='fastchem';
         #       - the model is always integrated over the data bins (as BeAR does);
         #       - bear_settings (see bear_model.BEAR_DEFAULTS) gives the opacity folder ('opacity_path', or separate
@@ -308,6 +316,10 @@ class load(object):
                 value = type(value)(value) if isinstance(value, (list, dict)) else value
             setattr(self, key, value)
 
+        ## Default resolution (resolution=None): petitRADTRANS' correlated-k tables, BeAR's R = 100,000
+        if self.pin is None and self.resolution is None:
+            self.resolution = BEAR_DEFAULT_RESOLUTION if self.code in BEAR_CODES else 'c-k'
+
         self._spectrum_file = 'spectrum_data.txt'
         self._response_file = 'response_data.txt'
         self._priors_file = 'priors.txt'
@@ -332,7 +344,7 @@ class load(object):
             provided = [wavelength, depth, depth_err, wav_band, res_func, priors, pout, mode, LM_regressors, GP_regressors, NLM]
             if any(value is not None for value in provided):
                 raise ValueError('When pin is provided, do not pass wavelength, depth, depth_err, wav_band, res_func, priors, pout, mode, LM_regressors, GP_regressors, or NLM.')
-            if resolution != 'c-k' and resolution is not None:
+            if resolution is not None:
                 raise ValueError('When pin is provided, do not pass resolution explicitly; it will be restored from disk.')
             self.read(passed_setup)
             if self.pout is None:
@@ -428,6 +440,34 @@ class load(object):
                 self.data_dict[ins]['wav_min'] = np.min(self.wavelength[ins]) - ( 1.2 * np.median( np.abs( np.diff( self.wavelength[ins] ) ) ) )
                 self.data_dict[ins]['wav_max'] = np.max(self.wavelength[ins]) + ( 1.2 * np.median( np.abs( np.diff( self.wavelength[ins] ) ) ) )
 
+    def model_range(self, ins):
+        """Wavelength range (micron) of the model spectrum of instrument ins: its range (wav_min, wav_max), extended by
+        the margin needed for the convolution with its instrument profile (see extend_model_ranges)."""
+        dd = self.data_dict[ins]
+        return min(dd['wav_min'], dd.get('conv_min', np.inf)), max(dd['wav_max'], dd.get('conv_max', -np.inf))
+
+    def extend_model_ranges(self, ranges):
+        """Extend the model wavelength ranges ({ins: (lo, hi)}, micron) to cover the convolution with the instrument
+        profiles (set by model() with convolve=True: 5 sigma beyond the outer bin edges); the ranges only grow. If a
+        range grows, the models are set up again (code='petit' and 'bear'; bear-native extends its own grid).
+        Returns whether they were."""
+        if self.code == 'bear-native':
+            return False
+        changed = []
+        for ins, (lo, hi) in ranges.items():
+            old_lo, old_hi = self.model_range(ins)
+            dd = self.data_dict[ins]
+            dd['conv_min'] = min(lo, dd.get('conv_min', np.inf))
+            dd['conv_max'] = max(hi, dd.get('conv_max', -np.inf))
+            if self.model_range(ins) != ( old_lo, old_hi ):
+                changed.append(ins)
+        if changed:
+            if self.verbose:
+                print('Extending the model wavelength range of ' + ', '.join(changed) + ' by 5 sigma of the instrument '
+                      'profile for the convolution; setting up the models again.')
+            self.init_models()
+        return bool(changed)
+
     def _init_code(self):
         ## Validate the forward-model code and its settings.
         if self.code not in SUPPORTED_CODES:
@@ -444,6 +484,18 @@ class load(object):
             raise ValueError(f"bear_settings['likelihood'] must be one of {bear_native.LIKELIHOODS}, not {likelihood!r}.")
         if self.code == 'bear' and likelihood != 'chatak':
             raise ValueError("bear_settings['likelihood'] = 'bear' (BeAR's likelihood) needs code='bear-native'.")
+        self._check_bear_resolution()
+
+    def _check_bear_resolution(self):
+        ## Warns if a BeAR resolving power is below BEAR_WARN_RESOLUTION (opacity sampling, see BEAR_DEFAULT_RESOLUTION).
+        values = self.resolution.values() if isinstance(self.resolution, dict) else [self.resolution]
+        low = sorted({ int(v) for v in values if isinstance(v, (int, np.integer)) and v < BEAR_WARN_RESOLUTION })
+        if low:
+            warnings.warn(f"code='{self.code}' with resolution {low}: BeAR samples its opacity tables at this resolving "
+                          f"power, and below R ~ {BEAR_WARN_RESOLUTION} the sampling error can bias retrievals by "
+                          f"several sigma (injection tests with NIRCam data: 3.7-13 sigma at R = 20,000). The default "
+                          f"is R = {BEAR_DEFAULT_RESOLUTION}. Check your data with model(data).check_sampling(parameter_values) "
+                          "(chatak.sampling).")
 
     def bear_stellar_spectra(self):
         ## Stellar spectra of bear_settings['stellar_grid'] (code='bear'), at the grid's log g and [M/H].
@@ -1670,8 +1722,8 @@ class load(object):
             else:
                 ## pRT: a spectrum costs in proportion to its wavelength range, so only overlapping ranges are joined.
                 groups = []
-                for ins in sorted(members, key=lambda name: self.data_dict[name]['wav_min']):
-                    if groups and self.data_dict[ins]['wav_min'] <= max(self.data_dict[m]['wav_max'] for m in groups[-1]):
+                for ins in sorted(members, key=lambda name: self.model_range(name)[0]):
+                    if groups and self.model_range(ins)[0] <= max(self.model_range(m)[1] for m in groups[-1]):
                         groups[-1].append(ins)
                     else:
                         groups.append([ins])
@@ -1727,8 +1779,8 @@ class load(object):
                                                     line_species=self.data_dict[ins]['line_species'],
                                                     rayleigh_species=self.rayleigh_species,
                                                     gas_continuum_contributors=self.cia,
-                                                    wavelength_boundaries=[min(self.data_dict[m]['wav_min'] for m in group),
-                                                                           max(self.data_dict[m]['wav_max'] for m in group)],
+                                                    wavelength_boundaries=[min(self.model_range(m)[0] for m in group),
+                                                                           max(self.model_range(m)[1] for m in group)],
                                                     line_opacity_mode=self.data_dict[ins]['opacity_mode'],
                                                     line_by_line_opacity_sampling=self.lbl_line_sampling,
                                                     ## Temperature profile function (and chemistry functions)
@@ -1783,7 +1835,7 @@ class load(object):
         return bear_model.BeARSpectralModel(
             mode='transmission' if self.data_dict[ins]['petitTrans'] else 'occultation',
             pressures=pressures,
-            wavelength_boundaries=[[self.data_dict[m]['wav_min'], self.data_dict[m]['wav_max']] for m in group],
+            wavelength_boundaries=[list(self.model_range(m)) for m in group],
             resolution=self.resolution[ins],
             settings=self.bear_settings,
             line_species=self.data_dict[ins]['line_species'],
@@ -1872,6 +1924,10 @@ class fit(object):
         self.convolve = convolve
         ### This decides the resolving power of the instrument; only used if convolve is True.
         ### This needs to be a dict, with each key corresponding to an instrument and the value being the resolving power for that instrument.
+        ### The value can also be an array with one resolving power per data point of the instrument (all codes).
+        ### The profile is a Gaussian with FWHM = lambda / R (between data points, the FWHM is interpolated linearly); with
+        ### code='petit' and 'bear', chatak convolves (on any model grid) and extends the model wavelength range by 5 sigma
+        ### beyond the outer bin edges (the models are then set up again); bear-native lets BeAR convolve.
         ### Unless, the model is the forward model: in which case, if the user still requires convolution, an integer resolving power can be supplied directly.
         self.resolving_power = resolving_power
 
@@ -2295,6 +2351,18 @@ class model(object):
         self.instruments = self.data.instruments
         self.data_dict = self.data.data_dict
         self.priors = self.data.priors
+
+        ## Convolution settings (FWHM of each instrument's Gaussian profile, see _set_convolution); with code='petit'
+        ## and 'bear' this can extend the model wavelength ranges (and set up the models again) before they are used.
+        self.convolve = convolve
+        self.resolving_power = resolving_power
+        self._fwhm = {}
+        self._convolutions = {}
+        self.native = getattr(self.data, 'native', None)
+        if self.convolve:
+            self._check_resolving_power()
+            if self.native is None:
+                self._set_convolution()
         self.models = self.data.models
 
         self.modelOK = True
@@ -2304,17 +2372,13 @@ class model(object):
         self.composition = self.data.composition
         self.composition_vmr = None
 
-        ## Convolution settings
-        self.convolve = convolve
-        self.resolving_power = resolving_power
-
         ## code='bear-native': BeAR's retrieval object computes the binned spectra (bear_settings['likelihood'] = 'chatak')
         ## or the likelihood itself ('bear'); see bear_native.py.
-        self.native = getattr(self.data, 'native', None)
         self.native_likelihood = self.native is not None and self.native.likelihood == 'bear'
-        if self.native is not None and self.convolve:
-            raise NotImplementedError("Convolving the models (convolve=True) is not implemented for code='bear-native' "
-                                      "yet; use code='bear'.")
+        if self.convolve:
+            if self.native is not None:
+                ## BeAR convolves the spectra (its instrument profiles): a copy of the BeAR set-up with them
+                self.native = self.native.with_convolution(self.resolving_power)
 
         ## Band-integration kernels (one per band-integrated instrument), built at the first model evaluation on the
         ## native model wavelength grid and then reused.
@@ -2436,6 +2500,102 @@ class model(object):
         if len(vec) == 1:
             return ''
         return '_' + '_'.join(vec[1:]) if ins in vec else None
+
+    def _check_resolving_power(self):
+        ## resolving_power (convolve=True): a number for forward runs; otherwise {ins: number or array with one value
+        ## per data point} (all codes).
+        if self.resolving_power is None:
+            raise ValueError('convolve=True needs resolving_power.')
+        if 'FORWARD' in self.data.mode.keys():
+            if np.ndim(self.resolving_power) != 0:
+                raise ValueError('resolving_power of a forward run must be a number.')
+            return
+        if not isinstance(self.resolving_power, dict):
+            raise TypeError('resolving_power must be a dict with instrument names as keys.')
+        for ins in self.instruments:
+            if self.data_dict[ins]['photometric']:
+                continue
+            if ins not in self.resolving_power:
+                raise ValueError(f'resolving_power has no value for instrument {ins}.')
+            value = np.asarray(self.resolving_power[ins], dtype=float)
+            if value.ndim != 0 and value.shape != np.shape(self.data.wavelength[ins]):
+                raise ValueError(f'resolving_power of instrument {ins} must have one value per data point '
+                                 f'({np.size(self.data.wavelength[ins])}), not shape {value.shape}.')
+            if not np.all(np.isfinite(value) & ( value > 0 )):
+                raise ValueError(f'resolving_power of instrument {ins} must be positive and finite.')
+
+    def _set_convolution(self):
+        ## code='petit' and 'bear': the FWHM (micron) of each instrument's Gaussian profile as a function of wavelength
+        ## (utils.instrument_fwhm: lambda / R, or interpolated between the data points for a resolving power per data
+        ## point), and the model wavelength ranges extended to 5 sigma beyond the outer bin edges (the convolution of
+        ## the outermost bins needs the model there; see load.extend_model_ranges).
+        ranges = {}
+        for ins in self.instruments:
+            dd = self.data_dict[ins]
+            if dd['photometric'] or dd['temperature_profile'] is None:
+                continue
+            if 'FORWARD' in self.data.mode.keys():
+                self._fwhm[ins] = instrument_fwhm(self.resolving_power)
+                lo, hi = dd['wav_min'], dd['wav_max']
+            else:
+                centres = np.asarray(self.data.wavelength[ins], dtype=float)
+                self._fwhm[ins] = instrument_fwhm(self.resolving_power[ins], centres)
+                lower, upper = bin_edges_from_centres(centres)
+                lo, hi = min(np.min(lower), np.min(upper)), max(np.max(lower), np.max(upper))
+            margin = CONVOLUTION_TRUNCATE * FWHM_TO_SIGMA
+            ranges[ins] = ( lo - margin * float(self._fwhm[ins](lo)), hi + margin * float(self._fwhm[ins](hi)) )
+        self.data.extend_model_ranges(ranges)
+
+    def _convolution(self, ins, wavelength, i0, i1, segment):
+        ## Convolution of instrument ins on the model grid wavelength (ascending): the window j0:j1 of the grid it
+        ## needs (the points within 5 sigma of the instrument's points i0:i1, inside the contiguous part of the grid,
+        ## segment, that contains them), and the convolution as sparse matrices (output points i0:i1 x window), kept
+        ## if small; cached while the grid is the same. The products with the band-integration kernels are cached by
+        ## _convolved_kernel.
+        cached = self._convolutions.get(ins, None)
+        if cached is not None and cached['i0'] == i0 and cached['i1'] == i1 and \
+                cached['grid'].size == wavelength.size and np.array_equal(cached['grid'], wavelength):
+            return cached
+        fwhm = self._fwhm[ins]
+        margin = CONVOLUTION_TRUNCATE * FWHM_TO_SIGMA
+        seg_lo, seg_hi = segment
+        j0 = min(int(np.searchsorted(wavelength, max(wavelength[i0] - margin * float(fwhm(wavelength[i0])), seg_lo),
+                                     side='left')), i0)
+        j1 = max(int(np.searchsorted(wavelength, min(wavelength[i1 - 1] + margin * float(fwhm(wavelength[i1 - 1])), seg_hi),
+                                     side='right')), i1)
+        window = wavelength[j0:j1]
+        rows = slice(i0 - j0, i1 - j0)
+        ## the full matrix is kept if it has at most ~2e7 entries (~240 MB); otherwise applied block by block
+        sigma = fwhm(window[rows]) * FWHM_TO_SIGMA
+        entries = np.sum(np.searchsorted(window, window[rows] + margin * sigma, side='right')
+                         - np.searchsorted(window, window[rows] - margin * sigma, side='left'))
+        matrix = gaussian_convolution_matrix(window, fwhm, rows) if entries <= 2e7 else None
+        cached = {'grid': np.copy(wavelength), 'i0': i0, 'i1': i1, 'j0': j0, 'j1': j1, 'window': window, 'rows': rows,
+                  'fwhm': fwhm, 'matrix': matrix, 'kernels': {}}
+        self._convolutions[ins] = cached
+        return cached
+
+    def _apply_convolution(self, conv, spectrum):
+        ## The convolved spectrum at the instrument's points from the spectrum on the window (see _convolution).
+        if conv['matrix'] is not None:
+            return conv['matrix'] @ spectrum
+        return np.concatenate([block @ spectrum for _, _, block in
+                               gaussian_convolution_blocks(conv['window'], conv['fwhm'], conv['rows'])])
+
+    def _convolved_kernel(self, conv, kernel, kind):
+        ## Band-integration kernel (kind 'normalised' or 'kernel', see get_band_kernel; on the instrument's points)
+        ## times the convolution: one sparse matrix (bins x window) that convolves and band-integrates, built once.
+        if kind not in conv['kernels']:
+            from scipy import sparse
+            K = sparse.csc_matrix(kernel[kind])
+            if conv['matrix'] is not None:
+                product = K @ conv['matrix']
+            else:
+                product = sparse.csr_matrix((K.shape[0], conv['window'].size))
+                for r0, r1, block in gaussian_convolution_blocks(conv['window'], conv['fwhm'], conv['rows']):
+                    product = product + K[:, r0:r1] @ block
+            conv['kernels'][kind] = sparse.csr_matrix(product)
+        return conv['kernels'][kind]
 
     def get_band_kernel(self, ins, model_wavelength):
         ## Band-integration kernel for instrument ins on the native model wavelength grid (micron); cached, and rebuilt
@@ -2961,25 +3121,43 @@ class model(object):
             raise ValueError(f'The model wavelength grid has fewer than two points in the range of instrument {ins} '
                              f'({lo}-{hi} micron).')
         self._native_slices[ins] = slice(i0, i1)
-        resolving_power = None
-        if self.convolve and not dd['photometric']:
-            resolving_power = self.resolving_power if 'FORWARD' in self.data.mode.keys() else self.resolving_power[ins]
-        if resolving_power is None:
+        star_flux = None if transmission else native['star_flux']
+        in_ppm = not petit          # BeAR gives the depth in ppm; pRT the transit radius or the scaled planet flux
+        if not ( self.convolve and ins in self._fwhm ):
             value = value[i0:i1]
+            if star_flux is not None:
+                star_flux = star_flux[i0:i1]
         else:
-            centre = 0.5 * ( lo + hi )
-            seg_lo, seg_hi = next(( a, b ) for a, b in native['segments'] if a <= centre <= b) \
-                if any(a <= centre <= b for a, b in native['segments']) else ( wavelength[0], wavelength[-1] )
-            pad = 5. / float(resolving_power)
-            ## (the window always contains the instrument's points, which can be just outside of the segment's range)
-            j0 = min(int(np.searchsorted(wavelength, max(lo * ( 1. - pad ), seg_lo), side='left')), i0)
-            j1 = max(int(np.searchsorted(wavelength, min(hi * ( 1. + pad ), seg_hi), side='right')), i1)
+            ## Convolution with the instrument's Gaussian profile (FWHM = lambda / R, or interpolated between the data
+            ## points, see _set_convolution), of the transit depth (pRT's radius is converted first: the depth, not
+            ## the radius, is linear in the observed flux) or, for occultations, of the planet's and the star's fluxes
+            ## (as the instrument and BeAR do; not their ratio: the planet flux is proportional to depth x stellar
+            ## flux).
             if petit:
-                convolved = SpectralModel.convolve(input_wavelengths=wavelength[j0:j1] * 1e-4, input_spectrum=value[j0:j1],
-                                                   convolve_resolving_power=resolving_power)
+                value = ( value / native['rst_cm'] )**2 * 1e6 if transmission else value * 1e6
+                in_ppm = True
+            centre = 0.5 * ( lo + hi )
+            segment = next(( a, b ) for a, b in native['segments'] if a <= centre <= b) \
+                if any(a <= centre <= b for a, b in native['segments']) else ( wavelength[0], wavelength[-1] )
+            conv = self._convolution(ins, wavelength, i0, i1, segment)
+            j0, j1 = conv['j0'], conv['j1']
+            if rebin and ( not petit or dd['band_integrate'] ) and tls_parameters is None:
+                ## Convolution and band integration as one sparse matrix (built once).
+                kernel = self.get_band_kernel(ins, wavelength[i0:i1])
+                if transmission:
+                    spectrum = self._convolved_kernel(conv, kernel, 'normalised') @ value[j0:j1]
+                else:
+                    K = self._convolved_kernel(conv, kernel, 'kernel')
+                    spectrum = ( K @ ( value[j0:j1] * star_flux[j0:j1] ) ) / ( K @ star_flux[j0:j1] )
+                self.model_spec[ins]['wavelength'] = np.copy(self.data.wavelength[ins])
+                self.model_spec[ins]['spectrum'] = spectrum
+                return
+            if star_flux is None:
+                value = self._apply_convolution(conv, value[j0:j1])
             else:
-                convolved = bu.convolve_constant_resolution(wavelength[j0:j1], value[j0:j1], resolving_power)
-            value = convolved[i0 - j0:i1 - j0]
+                planet = self._apply_convolution(conv, value[j0:j1] * star_flux[j0:j1])
+                star_flux = self._apply_convolution(conv, star_flux[j0:j1])
+                value = planet / star_flux
         wavelength = wavelength[i0:i1]
 
         ## pRT rebins the spectroscopic data that are not band-integrated (response function, photometry, or stellar
@@ -2993,7 +3171,7 @@ class model(object):
 
         if transmission:
             ## pRT gives the transit radius; BeAR the transit depth (ppm)
-            spectrum = ( value / native['rst_cm'] )**2 * 1e6 if petit else value
+            spectrum = value if in_ppm else ( value / native['rst_cm'] )**2 * 1e6
             if tls_parameters is not None:
                 ## Transit light source effect, before the band integration.
                 epsilon = self.stellar_contamination.factor(wavelength, **tls_parameters)
@@ -3004,10 +3182,9 @@ class model(object):
                 spectrum = kernel['normalised'] @ spectrum
                 wavelength = np.copy(self.data.wavelength[ins])
         else:
-            spectrum = value * 1e6 if petit else value
+            spectrum = value if in_ppm else value * 1e6
             if band_integrate:
                 ## Band-integrated planet flux / band-integrated stellar flux (as in BeAR).
-                star_flux = native['star_flux'][i0:i1]
                 kernel = self.get_band_kernel(ins, wavelength)
                 spectrum = ( kernel['kernel'] @ ( spectrum * star_flux ) ) / ( kernel['kernel'] @ star_flux )
                 wavelength = np.copy(self.data.wavelength[ins])

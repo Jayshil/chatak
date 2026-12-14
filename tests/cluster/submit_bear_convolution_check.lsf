@@ -1,0 +1,40 @@
+#!/bin/bash
+# Response functions, convolution and per-point resolving power on the GPU (cluster/check_bear_convolution.py). No
+# retrieval. code='bear-native' (BeAR filters and convolves on the GPU, inside its retrieval) and code='bear'
+# (the extension's spectra, convolved by chatak with its sparse Gaussian matrices), cases free (transmission) and
+# free-occ (occultation, Teff = 3000 K from the stellar grid of cluster/bear_env.sh), BeAR R = 100,000, NIRCam:
+#   - binned spectra of bear-native on the GPU vs the CPU, and vs code='bear', for: no response/convolution, response
+#     functions, convolution (R_inst = 1000), both, a per-point R equal to 1000, a stepped per-point R (400 / 3000 /
+#     400), and constant R = 400 and 3000 (the plateaus of the stepped one);
+#   - checks (PASS/FAIL): constant per-point R = scalar R (both codes), the stepped plateaus (code='bear'), route L
+#     (BeAR's likelihood) = route M (chatak's), route L refusing transmission response functions, the response-function
+#     effect native vs bear, the flat-line normalisation on the GPU vs the CPU;
+#   - time per likelihood for each configuration, and with R_inst = 100 (wide kernels: BeAR's GPU convolution, and
+#     chatak's matrices, whose one-time set-up is ~20 s per instrument group at R_inst = 100).
+# Results: tests/Analysis/BeARConvolutionCheck/summary.txt (and the log).
+# Needs the extension (version 3) built: cluster/rebuild_bear_ext.sh. CPU test of this script on the laptop: all exact
+# checks pass at R = 100,000 (6 min with 2 parameter values and 2 timing calls).
+#
+# Submit from the repository's tests/ folder (edit the queue here, and the environment in cluster/bear_env.sh):
+#     bsub < cluster/submit_bear_convolution_check.lsf
+#
+#BSUB -J chatak-bear-conv-check
+#BSUB -q gpuv100
+#BSUB -gpu "num=1:mode=exclusive_process"
+#BSUB -n 4
+#BSUB -R "span[hosts=1]"
+#BSUB -R "rusage[mem=6GB]"
+#BSUB -W 3:00
+#BSUB -o chatak-bear-conv-check_%J.out
+#BSUB -e chatak-bear-conv-check_%J.err
+
+set -eo pipefail
+
+# Environment (modules, conda, BeAR/opacity/stellar grid/FastChem locations): edit cluster/bear_env.sh
+source /work2/lbuc/japa/Codes/chatak/tests/cluster/bear_env.sh
+
+TESTS=/work2/lbuc/japa/Codes/chatak/tests
+echo "Host: $(hostname); GPU: $(nvidia-smi --query-gpu=name --format=csv,noheader)"
+
+python -u $TESTS/cluster/check_bear_convolution.py --resolution 100000 --rinst 1000 --r-low 400 --r-high 3000 \
+    --rinst-timing 100 --points 10 --calls 100 --star-teff 3000 --out $TESTS/Analysis/BeARConvolutionCheck

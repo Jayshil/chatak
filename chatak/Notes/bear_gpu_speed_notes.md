@@ -425,7 +425,7 @@ spectra); optionally sending BeAR's stdout to a log file, since it prints every 
   never reached. (This also confirms the open point of section 6: BeAR makes the layer containing the cloud top cloudy.)
 - Plots: the atmosphere plots shade the cloud between top and bottom.
 
-## 8d. High-resolution injection test (written 2026-12-10; free runs done, eq running)
+## 8d. High-resolution injection test (written 2026-12-10; all runs done)
 
 - tests/Retrieval_bear_injection.py: `--truth-resolution` (synthetic data, default R = 100,000) and `--resolution`
   (retrieval, default now R = 20,000, was 2000). Both are in the output folder's name
@@ -480,6 +480,20 @@ sampling needs R ~ 100,000. Next: configurations 7 and 8 (R 200,000 -> 100,000).
 per-instrument jitter (sigma_w free) to absorb the sampling noise (inflates the posteriors), or larger uncertainties
 (real M1 errors: chi^2 excess / 4).
 
+**Results, eq case** ((median - injected) / sigma; excess chi^2 = best fit - injected model on the same data; the
+predicted delta chi^2 from check_sampling, section 8e):
+
+| run | logZ | C/O | T | refP / rprs | excess chi^2 | predicted delta chi^2 |
+|---|---|---|---|---|---|---|
+| bear, 100k -> 20k | +4.37 | +4.50 | +3.66 | refP +4.71 | 1043 | 936 |
+| bear-native, 100k -> 20k | +4.73 | +4.98 | +3.86 | rprs +5.16 | 926 | 919 |
+| bear, 100k -> 50k | -0.28 | -0.51 | -0.10 | refP -0.69 | 131 | 166 |
+| bear, 200k -> 100k | +0.56 | +0.64 | +0.97 | refP -0.10 | 10 | - |
+
+(Free case, the same quantity: 1896 / 1872 / 258 / 38.) check_sampling predicts the delta chi^2 well; its linear bias
+estimate is right at 50k and underestimates the bias by 1.4-1.8x at 20k (nonlinear). Consequence: R = 100,000 is now
+the default for code='bear' and 'bear-native' (section 8g).
+
 ## 8e. Opacity-sampling check (implemented 2026-12-11)
 
 - chatak/sampling.py, `model.check_sampling(parameter_values, resolutions=None, reference_resolution=None, ...)`
@@ -527,6 +541,9 @@ Extension (bear_ext/bear_ext.cpp, version 3; `EXT_VERSION = 3` in bear_model.py)
   `cloud_optical_depths[w][l]`). Output: planet surface flux in W m^-2 micron^-1 (changeSpectrumUnits), constant
   gravity, radius = distance = 1, as bear.EmissionModel.calcSpectrum. `EmissionEngine` (pybind) shares the grid code
   with `TransmissionEngine` (class GridEngine).
+- Linking: the emission model pulls in BeAR's GPU radiative transfer, which calls cuBLAS, so CUDA builds now link
+  CUDA::cublas (first cluster build failed at import: undefined symbol cublasSetStream_v2). Rebuild on the cluster with
+  tests/cluster/rebuild_bear_ext.sh (interactive; lists missing CUDA symbols if the import fails); built 2026-12-11.
 - bear_model.py: occultations use the extension when it is available ('auto'); 'python' stays as fallback. With gaps in
   the grid (instruments sharing one model), the stellar flux is binned per contiguous part.
 - Checks (laptop, CPU): extension vs Python module 0 ppm (exact) for clear, opaque deck, finite deck, FastChem
@@ -554,6 +571,118 @@ Injection cases (tests/Retrieval_bear_injection.py):
   tests/cluster/submit_bear_occ_injection_gpu.lsf (1 free-occ bear, 2 eq-occ bear, 3 free-occ bear-native; all
   200k -> 100k).
 
+### Cluster results (2026-12-12)
+
+- Extension check (submit_bear_occ_check.lsf, V100, BeAR 2ca46442): ALL OK at R = 2000 and 100k; extension vs Python
+  module exactly 0 ppm for all occultation cases on CPU and GPU (transmission: 0, GPU haze 0.002 ppm). GPU time per
+  spectrum at R = 100k: occultation clear 4.0 ms (Python module 12.3 ms), with a deck 4.4 ms (Python module 1515 ms,
+  x343); transmission 3.3-3.7 ms.
+- bear-native check (free-occ): native vs code='bear' (both GPU) 0.015 / 0.052 / 0.005 ppm rms at 100k (F322W2 /
+  F444W / F150W2); routes L and M agree to 7e-12 in lnL. Native GPU vs CPU: 0.7 ppm rms (1.9 max) in F444W, ~0.01 ppm
+  elsewhere; lnL GPU - CPU up to 568 at the perturbed points (transmission check: up to 80-127). This is bug #5 (GPU
+  opacity pressure interpolation, CO Li2015 has irregular pressure nodes), not the occultation code: the Guillot
+  profile spans more temperatures than the isothermal transmission case. GPU-only retrievals with GPU data are
+  self-consistent; for real data, use a CO line list with a full P-T grid or wait for the BeAR fix.
+  Time per likelihood (GPU): bear 5.2 ms, native M 1.8 ms, native L 1.4 ms at 100k; native CPU 5.3 s.
+- Injection retrievals (200k -> 100k, (median - injected)/sigma):
+  free-occ bear: H2O -0.85, CO2 -1.70, CH4 -0.93, CO -0.72, Teq -0.72, kappaIR -0.80, gamma +0.26 (0.90 h);
+  free-occ native: -0.83, -1.71, -0.91, -0.69, -0.71, -0.79, +0.24 (0.45 h; same noise, so the same offsets: the two
+  codes agree to 0.04 sigma);
+  eq-occ bear: logZ -0.12, C/O -0.78, Teq +1.15, kappaIR -0.20, gamma -0.82 (0.66 h).
+  The offsets are noise: the best fit beats the injected model by 2 dlnL = 5.5 (free, 7 parameters) and 3.1 (eq, 5
+  parameters), as expected from chi^2 with 7 and 5 degrees of freedom (chi^2 of the noise at the truth: 517.5 / 553).
+- The eq-occ FastChem grid (609 nodes) took about 1.7 h with 4 processes on the cluster (job 2.5 h in total), much
+  longer than the laptop estimate (10-20 min); it is cached for reruns.
+
+## 8g. Production defaults, response functions and convolution in bear-native (implemented 2026-12-14)
+
+- Default `resolution` (load): 100,000 for code='bear' and 'bear-native' (constant BEAR_DEFAULT_RESOLUTION), 'c-k' for
+  petit (the argument's default is now None). A warning for any R < 50,000 (BEAR_WARN_RESOLUTION) points to
+  `model(data).check_sampling(parameter_values)`.
+- bear-native, response functions (BeAR's filter_response, photon or energy detectors): BeAR normalises the filter
+  over the whole filter file, not over each bin, and does not divide by the bin width; for transmission its binned
+  value is (integral of R w over the bin / N) x the weighted mean (factor 0.0006-0.017 for NIRCam). chatak divides by
+  BeAR's binned value of a constant spectrum (a flat_line Retrieval with the same observations, computed once at
+  setup; its grid is checked to be identical), which gives the response-weighted mean of the bin. Occultations need
+  nothing (planet and star are filtered alike, N cancels). Route L (BeAR's likelihood) with transmission and a
+  response function raises an error (BeAR's likelihood would use the unnormalised values). Photometric data and
+  stellar_weighting: NotImplementedError in bear-native.
+- bear-native, convolution: the user gives `resolving_power` as before; chatak sets BeAR's instrument_profile_fwhm =
+  lambda / R at each bin centre (BeAR interpolates it linearly between bin centres; lambda / R is linear in lambda, so
+  this is exact for a constant R). BeAR leaves the outer half bins unconvolved (FWHM zero outside the outermost
+  centres), so chatak adds one padding bin at each end (data 0, error 1, likelihood_weight 0, which removes it exactly
+  from BeAR's likelihood) and drops it from the binned spectra. The high-resolution spectrum of bear-native is not
+  convolved (BeAR convolves only for the binning).
+- Per-point resolving power: `resolving_power = {ins: array with one value per data point}` in bear-native; petit and
+  bear raise NotImplementedError (one value per instrument).
+- Tests (CPU, free and free-occ cases, R = 100k, scratch scripts):
+  - Response functions, native vs code='bear': the effect of the response function (0.07-0.16 ppm rms in transmission,
+    0.4 in occultation) agrees to 0.002 ppm rms (transmission) and 0.012 (occultation); routes L and M agree to 1e-9
+    (occultation with response).
+  - Convolution at R_inst = 1000: native's convolution equals an exact Gaussian convolution of its own spectrum (FWHM =
+    lambda / R, normalised) binned over the bins to 0.014-0.04 ppm rms. Native vs code='bear': 0.16-0.3 ppm rms in
+    F322W2/F444W; 1.4 ppm rms (6 max) in F150W2. The F150W2 part is opacity sampling, not the convolution: BeAR's grid
+    of the 1.0-2.0 micron part starts at the first observation edge, which the 5-sigma margin of the convolution moves;
+    the shifted grid shares 173 of 74,700 points with the unconvolved one, and the binned raw spectra of the two grids
+    differ by 1.5 ppm rms without any convolution (chi^2 of the difference 1.05 over 160 bins, sigma ~16 ppm). The
+    2.4-5 micron grid is unchanged (identical spectra).
+  - Per-point R: a constant array gives exactly the scalar result; a stepped R (400 / 3000 / 400 in thirds) gives
+    exactly the constant-R models in the plateaus (F150W2 middle: 3.5 ppm, again the grid shift).
+  - Routes L and M with convolution only: 5e-7 in lnL (transmission). The flat-line division is applied only to
+    instruments with a response function (BeAR's convolution of a constant is 1 - 1e-6, which the zero test data
+    amplified to 464 in lnL when it was divided out in route M only).
+  - Response + convolution together: the response effect agrees with code='bear' to 0.03 ppm rms.
+- Fix in chatak (all codes, occultations with convolve=True): chatak convolved the occultation depth (Fp/Fs) and then
+  binned it weighted with the unconvolved stellar flux; it now convolves the planet flux (depth x Fs) and the stellar
+  flux separately, as the instrument (and BeAR) does, and bins conv(Fp) / conv(Fs). For a 3000 K star the old order
+  was off by 28 ppm rms (depth 2700 ppm, R_inst = 1000); for a 5800 K star (petit, c-k) by 0.02 ppm. Native vs
+  code='bear' occultations with convolution: 14-23 ppm rms before, 0.3-0.5 after (edges up to 3.8 ppm, see below).
+  Same fix in bear_model.calculate_spectrum(convolve=True).
+- Open items: per-point R for code='petit' and 'bear', and an exact convolution for code='bear' (done, section 8h);
+  GPU check of the bear-native filter and convolution paths (job written, section 8h).
+
+## 8h. Per-point resolving power and exact convolution for code='petit' and 'bear' (implemented 2026-12-14)
+
+- One implementation for both codes, in chatak (utils.instrument_fwhm, gaussian_convolution_blocks /
+  gaussian_convolution_matrix): a Gaussian in wavelength with FWHM = lambda / R, or, for a resolving power per data
+  point, FWHM = c / R at the bin centres c, linear in wavelength between them, and lambda / R of the end points beyond
+  the half bin outside the outermost centres (the same profile as bear-native gives BeAR). Each output point:
+  trapezoidal integral of the Gaussian-weighted spectrum over +-5 sigma, normalised by that of the Gaussian (a
+  constant is kept exactly). Exact on any grid; replaces gaussian_filter1d with one pixel sigma (bear) and pRT's
+  SpectralModel.convolve (petit) for scalar R too (decision 2026-12-14). bear_model.calculate_spectrum(convolve=True)
+  (standalone use) still uses convolve_constant_resolution.
+- Convolution and band integration are one sparse matrix per instrument (band kernel x convolution, bins x window),
+  built at the first call and cached (the model grid does not change); the full convolution matrix (output points x
+  window) is kept if it has <= 2e7 entries, otherwise applied block by block (rebin=False, pRT's rebinning, and the
+  transit light source effect, which multiplies the convolved spectrum before the binning).
+- Transit depths are convolved (petit: pRT's radius is converted to the depth first; before, pRT's radius was
+  convolved and then squared: 0.65 ppm mean, 0.74 rms, 1.8 max difference at R_inst = 1000, 3.0-3.6 micron, lbl
+  R = 1e5); occultations: planet and stellar fluxes separately (section 8g).
+- Model range: with convolve=True, model() extends each instrument's model range (load.model_range: wav_min / wav_max,
+  and conv_min / conv_max) to 5 sigma beyond the outer bin edges (load.extend_model_ranges; the ranges only grow, and
+  the models are set up again if one grows: pRT loads its opacities again, the FastChem grid comes from its cache).
+  So code='bear''s grid (and its opacity sampling) depends on the outermost FWHM, as bear-native's does.
+- resolving_power = {ins: number or array (one value per data point)} for all codes; forward runs: a number.
+- Tests (CPU, laptop; forward models):
+  - petit lbl (R = 1e5, 3.0-3.6 micron, F322W2 bins): convolved depth vs gaussian_filter1d of the depth (constant-R
+    grid): 0.004 ppm rms; occultation vs conv(d S) / conv(S): 0.008 ppm rms; constant array = scalar (1e-12); stepped
+    plateaus exact.
+  - bear (NIRCam, R = 100k, R_inst = 1000) vs bear-native: F322W2 0.044, F444W 0.10 ppm rms (before: 0.28, 0.16; F444W
+    edge 0.3 ppm, before 3.8); F150W2 1-2 ppm rms (the 1-2 micron grids of the two codes share only ~24 of 74,600
+    points: opacity sampling; 2.45-5 micron: bear's grid is a subset of native's). Occultation: 0.2 ppm rms (as
+    without convolution). R_inst = 100: 0.03-0.07 ppm rms in all instruments.
+  - bear: constant array = scalar (4e-12); stepped plateaus exact (same data object, same grid); band kernel x
+    (rebin=False convolution) = the combined matrix (4e-11).
+  - Time per model (CPU, bear, R = 100k): 0.42 s convolved vs 0.50 s without (the combined matrix is cheaper than
+    gaussian_filter1d + binning); one-time set-up 2.6 s (R_inst = 1000) and 17-18 s (R_inst = 100, ~5000 grid points
+    per kernel).
+- GPU check: tests/cluster/check_bear_convolution.py + submit_bear_convolution_check.lsf (both codes, free and
+  free-occ, R = 100k: response, convolution, both, per-point R constant and stepped; GPU vs CPU, native vs bear, routes,
+  normalisation, timing incl. R_inst = 100). CPU run on the laptop: all exact checks pass.
+- Open: petit occultations without response functions are rebinned by pRT as the ratio Fp/Fs (not Fp and Fs
+  separately, as the band integration does), and petit transmission without convolution rebins the radius before
+  squaring (both second order; not changed, to be decided).
+
 ## 9. Planned: ground-based high resolution
 
 - In bear-native first (BeAR has high-resolution observations, model transforms, GPU likelihood kernels, velocity and
@@ -569,14 +698,14 @@ Injection cases (tests/Retrieval_bear_injection.py):
 1. Done: GPU sharing test (MPS works); nthreads > 1 with use_gpu implemented.
 2. Done: extension GPU check (passed). Done: shared spectra (cluster check pending). Next: rerun the GPU retrievals
    with the v2 extension, shared spectra and several workers.
-3. Done locally (CPU): occultations in the extension and in bear-native (section 8f). Next: the GPU check and the
-   occultation injection retrievals (submit_bear_occ_check.lsf, then submit_bear_occ_injection_gpu.lsf).
+3. Done: occultations in the extension and in bear-native; GPU check and injection retrievals passed (section 8f).
 4. Done: bear-native for low resolution (both routes), compared against code='bear'; GPU check and the free and eq
    injection retrievals passed (section 8).
 5. High-resolution data format and front end; high resolution in bear-native.
 6. Code-independent high-resolution module for petit and bear.
 
-Other open items: report the BeAR bugs (sections 2, 7, 8, 8c: occultation observations reference, calcFluxGPU, sampleSpectralGrid merge, stellar grid path, GPU opacity pressure interpolation, grey cloud top above the grid) and the numpy-buffer request upstream; the 6.79 ppm GPU-CPU difference of
+Other open items: the petit rebinning questions of section 8h; the transmission stellar weighting of the
+convolution (conv(F* delta) / conv(F*), section 8g discussion, later); report the BeAR bugs (sections 2, 7, 8, 8c: occultation observations reference, calcFluxGPU, sampleSpectralGrid merge, stellar grid path, GPU opacity pressure interpolation, grey cloud top above the grid) and the numpy-buffer request upstream; the 6.79 ppm GPU-CPU difference of
 the occultation check; the pRT Chrome error in the occultation/spot comparisons of tests/Check_bear.py.
 
 ## 11. Installing with pip (question for later)
@@ -613,4 +742,8 @@ BeAR), the user builds the extension with one command. To be implemented after t
 - tests/cluster/submit_bear_highres_injection_gpu.lsf (section 8d).
 - tests/cluster/submit_bear_occ_check.lsf and submit_bear_occ_injection_gpu.lsf (section 8f); occultation cases in
   check_bear_ext.py and check_bear_native.py (`--star-teff`).
-- tests/Retrieval_bear_injection.py (`--truth-resolution`, `--backend`, `--code`, `--likelihood`; `--truth-code bear-native`).
+- chatak/bear_native.py: response functions, convolution, per-point R (section 8g).
+- chatak/utils.py (instrument_fwhm, gaussian_convolution_*), chatak/chatak.py (model._set_convolution,
+  _convolution, _convolved_kernel; load.model_range, extend_model_ranges) (section 8h).
+- tests/cluster/check_bear_convolution.py + submit_bear_convolution_check.lsf (section 8h).
+- tests/Retrieval_bear_injection.py (defaults now `--resolution 100000 --truth-resolution 200000`; `--truth-resolution`, `--backend`, `--code`, `--likelihood`; `--truth-code bear-native`).

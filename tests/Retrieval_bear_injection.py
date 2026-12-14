@@ -28,9 +28,10 @@ He are in BeAR's solar ratio, and no response functions are used (code='bear-nat
 opacities at other wavelengths (BeAR's retrieval grid includes the bin edges), which differs by much more than the
 noise at R = 2000.
 
-Resolution: the synthetic data are computed at --truth-resolution (default R = 100,000) and retrieved at --resolution
-(default R = 20,000), so that the opacity sampling of the retrieval's model is tested as for real data (the M1 bins are
-at R ~ 250). Both appear in the output folder's name (e.g. BeARInjection_free_truth-bear_R100000-20000_gpu); with
+Resolution: the synthetic data are computed at --truth-resolution (default R = 200,000) and retrieved at --resolution
+(default R = 100,000, chatak's default for BeAR), so that the opacity sampling of the retrieval's model is tested as for
+real data (the M1 bins are at R ~ 250; at R = 20,000 the sampling error biased these retrievals by 4-13 sigma). Both
+appear in the output folder's name (e.g. BeARInjection_free_truth-bear_R200000-100000_gpu); with
 --truth-code petit, the synthetic data are from petitRADTRANS's correlated-k opacities ('ck' in the name). Use
 --truth-resolution equal to --resolution for a test without the sampling difference (as in the earlier runs at
 R = 2000: --resolution 2000 --truth-resolution 2000).
@@ -89,9 +90,9 @@ def parse_args():
     parser.add_argument('--backend', choices=['auto', 'extension', 'python'], default='auto',
                         help="bear_settings['backend']: chatak's BeAR extension or BeAR's Python module (auto: the "
                              "extension if it is built)")
-    parser.add_argument('--resolution', type=int, default=20000,
+    parser.add_argument('--resolution', type=int, default=100000,
                         help='BeAR resolving power of the retrieval (data bins: R ~ 250)')
-    parser.add_argument('--truth-resolution', type=int, default=100000,
+    parser.add_argument('--truth-resolution', type=int, default=200000,
                         help='BeAR resolving power of the synthetic data (not used with --truth-code petit)')
     parser.add_argument('--sampler', default='dynamic_dynesty')
     parser.add_argument('--nlive', type=int, default=500)

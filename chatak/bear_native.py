@@ -50,7 +50,24 @@ Translation of chatak's model (what is not listed raises an error when the data 
       chatak's band integration) with the trapezoidal rule. BeAR adds the bin edges to its model grid, so its grid
       differs from that of code='bear' (and the opacities are sampled at other wavelengths); on the same grid, both
       binnings agree (0.05 ppm rms).
+    - Response functions (wav_band, res_func; spectroscopic data): BeAR's filter response of the observation, with
+      the detector type (photon-counting: weighted by the wavelength, as chatak). BeAR normalises the filter by its
+      integral over the whole filter (it is meant for photometry), not over each bin; for occultations this cancels
+      (planet and stellar fluxes are both filtered and binned before their ratio), for transmission spectra chatak
+      divides each binned depth by BeAR's binned value of a constant spectrum of 1 (computed once with BeAR's flat-line
+      model on the same grid), which gives the response-weighted mean over the bin. Route 'bear' cannot apply this
+      correction, so transmission spectra with response functions need route 'chatak'. BeAR applies the response
+      before the convolution (chatak's code='bear': after it); the difference is of second order. Photometric data and
+      stellar_weighting are not available.
+    - Convolution (model(..., convolve=True, resolving_power=...)): BeAR's Gaussian instrument profile with FWHM =
+      lambda / R at each data bin centre (BeAR interpolates the FWHM linearly onto its grid, which gives lambda / R at
+      every grid point for a constant R). R is one value per instrument or one value per data point (an array; the
+      same profile as chatak's convolution for code='petit' and 'bear'). BeAR has no profile outside the outermost bin centres, so chatak adds one bin
+      at each end of each instrument (likelihood weight 0, removed from the binned spectra). With convolution, BeAR
+      also extends its grid by 5 sigma beyond the data, so the grid differs from that of the model without convolution.
+      The high-resolution spectrum (rebin=False) is not convolved.
 """
+import copy
 import os
 
 import numpy as np
@@ -210,10 +227,15 @@ class NativeRetrieval(object):
                                   "or code='bear'.")
         for ins in self.instruments:
             dd = data.data_dict[ins]
-            if dd['photometric'] or dd['stellar_weighting'] or ( isinstance(data.wav_band, dict) and ins in data.wav_band ):
-                raise NotImplementedError(f"code='bear-native' does not support response functions (wav_band, "
-                                          f"res_func), photometric data, or stellar_weighting yet (instrument {ins}); "
-                                          "use code='bear'.")
+            if dd['photometric'] or dd['stellar_weighting']:
+                raise NotImplementedError(f"code='bear-native' does not support photometric data or stellar_weighting "
+                                          f"yet (instrument {ins}); use code='bear'.")
+            if self.likelihood == 'bear' and self.mode == 'transmission' and isinstance(data.wav_band, dict) \
+                    and ins in data.wav_band:
+                raise BeARNativeError(f"With bear_settings['likelihood'] = 'bear', BeAR computes the likelihood with its "
+                                      f"filter response normalised over the whole filter, not over each bin, which is "
+                                      f"wrong for transmission spectra with a response function (instrument {ins}); "
+                                      "use bear_settings['likelihood'] = 'chatak' (chatak corrects the normalisation).")
             if dd['haze']:
                 raise BeARNativeError("The haze factor (hazefac) is not available with code='bear-native' (BeAR's "
                                       "retrieval has no scaled Rayleigh haze); use code='bear'.")
@@ -479,8 +501,13 @@ class NativeRetrieval(object):
                 lower, upper = bin_edges_from_centres(data.wavelength[ins])
                 values = np.asarray(data.depth[ins], dtype=float)
                 errors = np.asarray(data.depth_err[ins], dtype=float)
+            response = None
+            if not self.forward and isinstance(data.wav_band, dict) and ins in data.wav_band:
+                response = (np.asarray(data.wav_band[ins], dtype=float), np.asarray(data.res_func[ins], dtype=float),
+                            data.data_dict[ins]['detector_type'])
             self.observations.append({'name': ins, 'lower': np.asarray(lower, dtype=float),
-                                      'upper': np.asarray(upper, dtype=float), 'data': values, 'error': errors})
+                                      'upper': np.asarray(upper, dtype=float), 'data': values, 'error': errors,
+                                      'response': response, 'fwhm': None, 'padded': False})
         ## Route 'bear': BeAR adds the offsets (shift_const of every observation).
         self.shift_names = []
         if self.likelihood == 'bear':
@@ -537,13 +564,7 @@ class NativeRetrieval(object):
         config.output_path = self.output_dir.rstrip('/') + '/'
         config.use_error_inflation = self.error_inflation
 
-        observations = []
-        for obs in self.observations:
-            edges = np.column_stack([obs['upper'], obs['lower']]).tolist()
-            o = bear.Observation(obs['name'], 'band-spectroscopy', edges, obs['data'].tolist(), obs['error'].tolist())
-            if self.likelihood == 'bear':
-                o.spectrum_modifier_id = 'shift_const'
-            observations.append(o)
+        observations = self._bear_observations(bear)
 
         symbols, folders = [s for s, _ in self.opacity], [f for _, f in self.opacity]
         if self.mode == 'transmission':
@@ -570,9 +591,112 @@ class NativeRetrieval(object):
         if retrieval.nbParameters() != len(self.terms):
             raise RuntimeError(f'BeAR expects {retrieval.nbParameters()} parameters, chatak gives {len(self.terms)} '
                                f'({self.parameter_names}).')
+        normalisation = self._bin_normalisation(bear, retrieval)
         ## keep the configuration objects alive with the retrieval object (it keeps pointers to them)
         return {'retrieval': retrieval, 'config': config, 'model': model, 'observations': observations,
-                'priors': priors}
+                'priors': priors, 'normalisation': normalisation}
+
+    def _bear_observations(self, bear):
+        ## BeAR's observations (bear.Observation, i.e. ObservationInput): bins, data, errors, and the filter response
+        ## and instrument profile; with padding bins (likelihood weight 0) at both ends when convolving.
+        observations = []
+        for obs in self.observations:
+            lower, upper, data, error = obs['lower'], obs['upper'], obs['data'], obs['error']
+            weight = np.ones(lower.size)
+            if obs['padded']:
+                ## one bin of the width of the outermost bin beyond each end
+                lower, upper = ( np.concatenate([[2 * lower[0] - upper[0]], lower, [upper[-1]]]),
+                                 np.concatenate([[lower[0]], upper, [2 * upper[-1] - lower[-1]]]) )
+                data, error = np.concatenate([[0.], data, [0.]]), np.concatenate([[1.], error, [1.]])
+                weight = np.concatenate([[0.], weight, [0.]])
+            edges = np.column_stack([upper, lower]).tolist()
+            o = bear.Observation(obs['name'], 'band-spectroscopy', edges, data.tolist(), error.tolist())
+            o.likelihood_weight = weight.tolist()
+            if obs['fwhm'] is not None:
+                o.instrument_profile_fwhm = np.asarray(obs['fwhm'], dtype=float).tolist()
+            if obs['response'] is not None:
+                wavelength, response, detector = obs['response']
+                o.filter_response = [wavelength.tolist(), response.tolist()]
+                o.filter_detector_type = detector
+            if self.likelihood == 'bear':
+                o.spectrum_modifier_id = 'shift_const'
+            observations.append(o)
+        return observations
+
+    def _bin_normalisation(self, bear, retrieval):
+        ## BeAR's binned values of a constant spectrum of 1, {ins: array in the data order} (None without response
+        ## functions and convolution): with BeAR's flat-line model on the same observations, hence the same grid. With a
+        ## filter response, BeAR's binned value of a constant spectrum is (integral of the filter over the bin) / (its
+        ## integral over the whole filter); transmission spectra are divided by it (see the module docstring).
+        if not any(obs['response'] is not None or obs['fwhm'] is not None for obs in self.observations):
+            return None
+        config = bear.Config()
+        config.use_gpu = self.use_gpu
+        config.forward_model_type = 'flat_line'
+        config.cross_section_file_path = ''
+        config.wavenumber_file_path = ''
+        config.retrieval_folder_path = ''
+        config.spectral_disecretisation = 2
+        config.spectral_resolution = self.resolution
+        config.nb_omp_processes = int(self.settings['nb_omp_processes'])
+        output = os.path.join(self.output_dir, 'flat_line')
+        os.makedirs(output, exist_ok=True)
+        config.output_path = output.rstrip('/') + '/'
+        observations = self._bear_observations(bear)
+        priors = [bear.Prior('uniform', 'value', list(BEAR_PRIOR_BOUNDS))]
+        flat = bear.Retrieval(config, None, observations, priors)
+        if not np.array_equal(np.asarray(flat.spectral_grid.wavelength_list),
+                              np.asarray(retrieval.spectral_grid.wavelength_list)):
+            raise RuntimeError("BeAR's flat-line model has another wavelength grid than the retrieval model, so the "
+                               "normalisation of the filter responses cannot be computed.")
+        result = flat.computeModel([1.0], False)
+        normalisation = {}
+        for k, obs in enumerate(self.observations):
+            values = np.asarray(result.spectrum_obs[k], dtype=float)
+            values = values[1:-1] if obs['padded'] else values
+            if obs['response'] is not None and np.any(~( values > 0 )):
+                bad = np.flatnonzero(~( values > 0 ))
+                raise BeARNativeError(f"The response function of instrument {obs['name']} is zero over data bins "
+                                      f"{bad.tolist()[:10]}{' ...' if bad.size > 10 else ''}: extend wav_band/res_func "
+                                      "over all data bins.")
+            normalisation[obs['name']] = values
+        del flat, observations, config
+        return normalisation
+
+    def with_convolution(self, resolving_power):
+        """A copy of this object whose spectra are convolved with Gaussian instrument profiles of resolving power
+        lambda / FWHM: resolving_power is a number (forward runs), or {ins: number or array with one value per data
+        point} (see the module docstring). The copy has its own BeAR objects (built at its first use)."""
+        other = copy.copy(self)
+        other._retrieval, other._retrieval_pid = None, None
+        other._grid_wavelengths, other._grid_order = None, None
+        other.output_dir = os.path.join(self.output_dir, 'convolved')
+        os.makedirs(other.output_dir, exist_ok=True)
+        other.observations = []
+        for obs in self.observations:
+            ins = obs['name']
+            if self.forward:
+                value = resolving_power
+            else:
+                if not isinstance(resolving_power, dict) or ins not in resolving_power:
+                    raise ValueError(f"resolving_power must be a dict with a value for every instrument ({ins} missing).")
+                value = resolving_power[ins]
+            r = np.asarray(value, dtype=float)
+            centre = 0.5 * ( obs['lower'] + obs['upper'] )
+            if r.ndim == 0:
+                r = np.full(centre.size, float(r))
+            elif self.forward or r.shape != centre.shape:
+                raise ValueError(f"resolving_power of instrument {ins} must be a number or an array with one value per "
+                                 f"data point ({centre.size}), not shape {r.shape}"
+                                 + (' (forward runs: a number)' if self.forward else '') + '.')
+            if not np.all(np.isfinite(r) & ( r > 0 )):
+                raise ValueError(f'resolving_power of instrument {ins} must be positive and finite.')
+            ## padding bins (one bin width beyond each end) with the resolving power of the outermost data points
+            lo_pad, hi_pad = 2 * obs['lower'][0] - obs['upper'][0], 2 * obs['upper'][-1] - obs['lower'][-1]
+            centres = np.concatenate([[0.5 * ( lo_pad + obs['lower'][0] )], centre, [0.5 * ( obs['upper'][-1] + hi_pad )]])
+            r = np.concatenate([[r[0]], r, [r[-1]]])
+            other.observations.append(dict(obs, fwhm=centres / r, padded=True))
+        return other
 
     @property
     def retrieval(self):
@@ -701,7 +825,18 @@ class NativeRetrieval(object):
         if output.neglect_model:
             return None, None, 'BeAR rejects the model (e.g., FastChem did not converge, abundances sum to more than 1, ' \
                                'or temperatures below 50 K)'
-        spectra = { ins: np.asarray(output.spectrum_obs[k], dtype=float) for k, ins in enumerate(self.instruments) }
+        normalisation = self._retrieval['normalisation']
+        spectra = {}
+        for k, obs in enumerate(self.observations):
+            values = np.asarray(output.spectrum_obs[k], dtype=float)
+            if obs['padded']:
+                values = values[1:-1]
+            if self.mode == 'transmission' and obs['response'] is not None:
+                ## response-weighted mean over each bin (see _bin_normalisation). Without a response function, BeAR's
+                ## binned spectra are used as they are (also by route 'bear'): BeAR's convolution of a constant gives
+                ## 1 - 1e-6 (its truncated Gaussian), i.e., 0.015 ppm at 15,000 ppm.
+                values = values / normalisation[obs['name']]
+            spectra[obs['name']] = values
         high = None
         if high_resolution:
             high = np.asarray(output.spectrum, dtype=float)[self._grid_order]

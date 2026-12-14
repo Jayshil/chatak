@@ -230,6 +230,89 @@ def trapezoid_weights(x, a, b):
     return w
 
 
+FWHM_TO_SIGMA = 1. / ( 2. * np.sqrt(2. * np.log(2.)) )
+CONVOLUTION_TRUNCATE = 5.        # the Gaussian instrument profile is cut at +- 5 sigma (as in BeAR)
+
+
+def instrument_fwhm(resolving_power, centres=None):
+    """FWHM (micron) of a Gaussian instrument profile as a function of wavelength (micron), from a resolving power
+    lambda / FWHM: a number (FWHM = lambda / R), or an array with one value per data point (centres, micron). For an
+    array, the FWHM is c / R at the bin centres c and linear in wavelength between them (as BeAR interpolates its
+    instrument_profile_fwhm), and lambda / R of the first (last) point beyond the half bin outside the first (last)
+    centre (where it is extrapolated linearly from that bin, as in chatak's bear-native set-up)."""
+    r = np.asarray(resolving_power, dtype=float)
+    if r.ndim == 0:
+        value = float(r)
+        return lambda wavelength: np.asarray(wavelength, dtype=float) / value
+    c = np.asarray(centres, dtype=float)
+    if c.shape != r.shape or c.ndim != 1:
+        raise ValueError('A resolving power per data point needs one value per bin centre.')
+    order = np.argsort(c)
+    c, r = c[order], r[order]
+    if c.size == 1:
+        value = float(r[0])
+        return lambda wavelength: np.asarray(wavelength, dtype=float) / value
+    cp = np.concatenate([[2. * c[0] - c[1]], c, [2. * c[-1] - c[-2]]])
+    fp = cp / np.concatenate([[r[0]], r, [r[-1]]])
+    r_first, r_last = float(r[0]), float(r[-1])
+
+    def fwhm(wavelength):
+        w = np.asarray(wavelength, dtype=float)
+        return np.where(w < cp[0], w / r_first, np.where(w > cp[-1], w / r_last, np.interp(w, cp, fp)))
+    return fwhm
+
+
+def gaussian_convolution_blocks(wavelength, fwhm, rows=None, max_entries=4000000):
+    """Gaussian convolution of a spectrum sampled on the ascending grid wavelength (micron), with a FWHM that may vary
+    with the output wavelength (fwhm: the FWHM at each output point, a callable of wavelength): for each output point
+    x (the grid points rows, a slice; default all), sum_j g_j S_j / sum_j g_j over the grid points within +-5 sigma
+    of x, with g_j = exp(-(lambda_j - x)^2 / 2 sigma(x)^2) times the trapezoid weight of point j (the trapezoidal
+    integral of the Gaussian-weighted spectrum, normalised by that of the Gaussian, so that a constant is kept exactly
+    and points near the grid's ends are normalised over the available part). Exact on any grid (the grid's resolution
+    may vary). Yields (r0, r1, block): block is a scipy.sparse CSR matrix (r1 - r0 output points x len(wavelength)),
+    output points rows.start + r0 ... rows.start + r1, each block with at most ~max_entries non-zero entries."""
+    from scipy import sparse
+    w = np.asarray(wavelength, dtype=float)
+    n = w.size
+    rows = slice(0, n) if rows is None else rows
+    x = w[rows]
+    sigma = np.asarray(fwhm(x), dtype=float) * FWHM_TO_SIGMA
+    if np.any(~np.isfinite(sigma)) or np.any(sigma <= 0.):
+        raise ValueError('The instrument profile FWHM must be positive and finite.')
+    tw = np.zeros(n)
+    if n > 1:
+        dw = np.diff(w)
+        tw[:-1] += 0.5 * dw
+        tw[1:] += 0.5 * dw
+    else:
+        tw[:] = 1.
+    lo = np.searchsorted(w, x - CONVOLUTION_TRUNCATE * sigma, side='left')
+    hi = np.searchsorted(w, x + CONVOLUTION_TRUNCATE * sigma, side='right')
+    counts = hi - lo
+    cumulative = np.cumsum(counts)
+    r0 = 0
+    while r0 < x.size:
+        ## rows r0 ... r1 - 1, with at most max_entries entries (at least one row)
+        start = cumulative[r0 - 1] if r0 > 0 else 0
+        r1 = max(int(np.searchsorted(cumulative, start + max_entries, side='right')), r0 + 1)
+        r1 = min(r1, x.size)
+        L = counts[r0:r1]
+        ptr = np.concatenate([[0], np.cumsum(L)])
+        cols = np.arange(ptr[-1]) - np.repeat(ptr[:-1] - lo[r0:r1], L)
+        d = ( w[cols] - np.repeat(x[r0:r1], L) ) / np.repeat(sigma[r0:r1], L)
+        vals = np.exp(-0.5 * d * d) * tw[cols]
+        norm = np.add.reduceat(vals, ptr[:-1])
+        vals /= np.repeat(norm, L)
+        yield r0, r1, sparse.csr_matrix((vals, cols, ptr), shape=(r1 - r0, n))
+        r0 = r1
+
+
+def gaussian_convolution_matrix(wavelength, fwhm, rows=None):
+    """The convolution of gaussian_convolution_blocks as one sparse matrix (output points x len(wavelength))."""
+    from scipy import sparse
+    return sparse.vstack([block for _, _, block in gaussian_convolution_blocks(wavelength, fwhm, rows)], format='csr')
+
+
 def band_integration_kernel(model_wavelength, lower, upper, wav_band=None, res_func=None, detector_type='photon',
                             extra_weights=None, name=''):
     """Un-normalised band-integration kernel K (scipy.sparse CSR, shape (nbins, len(model_wavelength))), with
