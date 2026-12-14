@@ -685,6 +685,25 @@ Injection cases (tests/Retrieval_bear_injection.py):
   bear-native set-up with convolution ~110 s (BeAR's own; 7 s without). The job then ended in the R_inst = 100 timing
   of bear-native: bug #6 (below); free-occ not run. The script now writes the summary after each case and runs the
   timing last.
+- Full GPU run (job 30768496, V100, 54 min, 2026-12-14): all 28 checks PASS (free and free-occ). Native - bear
+  (GPU): F322W2 / F444W 0.03-0.11 ppm rms with convolution (max 0.34; occultation with response + convolution: 0.54 ppm
+  in the F444W edge bins, 0.09 inside); F150W2 2.3 ppm rms, max 11.6 (free) and 0.7 / 2.9 (free-occ) with convolution,
+  0.06 without: opacity sampling (the two 1-2 micron grids differ once convolved; F150W2 errors 12-16 ppm, so ~0.15
+  sigma rms; 2.45-5 micron: bear's grid is a subset of native's). Native stepped inner plateau in F150W2: 3.4 / 1.2 ppm
+  (native's grid follows the outermost FWHM; expected). Native GPU - CPU: <= 0.03 ppm rms except bug #5 (free-occ
+  F444W 1.27 rms, 3.5 max; lnL +1.4 at the truth). lnL native - bear with convolution: mean -3.3 (free), +7.4 (occ),
+  max 16-44 over the 10 points (F150W2 sampling). GPU time per likelihood: native 1.7-3.2 ms, native L 1.5-3.0, bear
+  3.7-7.1 ms; bear at R_inst = 100: 8.2 / 13.0 ms (set-up and first model 47 s); native at R_inst = 100 refused by the
+  guard (bug #6; the driver query gave 98,304 bytes).
+- F150W2 sampling check (local CPU, 2026-12-14; scratch script, free case, 4 parameter sets): both codes at R = 100k
+  against code='bear' at the table limit (R = 1.01e6, every table point), same convolution and binning. Reproduces the
+  cluster's native - bear exactly (2.29 rms, 11.61 max at 1.8754 micron). Each code vs the reference in F150W2: plain
+  1.04-1.15 ppm rms (both), convolved bear 1.14-1.32, native 1.24-1.49 (max 5.5-6.8; 0.06-0.10 sigma rms). The 11.6
+  ppm bin is where both codes have their largest error, with opposite signs (-6.05 native, +5.55 bear). Convolution
+  barely changes the accuracy; the two grids just sample the line forest differently. Total delta chi^2 29-44, mostly
+  F444W (3.4-4.1 ppm rms, 0.51-0.60 sigma) and F322W2 (1.6-2.1 ppm, ~0.3 sigma); linear biases <= 0.47 sigma (native,
+  convolved), F150W2's share <= 0.12 sigma. Conclusion: R = 100k is enough for F150W2; F444W sets the required R.
+  152 s, 8 GB peak.
 - Bug #6 (BeAR, GPU convolution, src/CUDA_kernels/convolution_kernels.cu:241): when an instrument's shared-memory
   tile needs 48-96 KB, BeAR sets cudaFuncAttributeMaxDynamicSharedMemorySize to exactly 96 KB; with the kernel's 8 bytes
   of static shared memory that exceeds the V100's opt-in limit (98,304 bytes in all), cudaFuncSetAttribute returns
