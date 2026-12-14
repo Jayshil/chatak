@@ -169,6 +169,96 @@ def grid_slice(wavelength, lo, hi):
     return slice(int(i0), int(i1))
 
 
+## BeAR's GPU convolution (src/CUDA_kernels/convolution_kernels.cu, SpectralBands::convolveSpectrumGPU): one thread per
+## grid point in blocks of 256, the union of the block's windows (a "tile", wavelength and spectrum as float) staged in
+## shared memory. A tile of more than 48 KB makes BeAR request exactly 96 KB of dynamic shared memory
+## (cudaFuncSetAttribute); with the kernel's 8 bytes of static shared memory that exceeds the opt-in limit of a V100
+## (98,304 bytes) or T4 (65,536 bytes), and BeAR ends the process ("GPUassert: invalid argument ... convolution_kernels.cu
+## 241"). Tiles above 96 KB use the direct kernel (no request). Bug #6 of chatak/Notes/bear_gpu_speed_notes.md.
+BEAR_CONVOLUTION_BLOCK = 256
+BEAR_CONVOLUTION_DEFAULT_BYTES = 48 * 1024
+BEAR_CONVOLUTION_REQUESTED_BYTES = 96 * 1024
+BEAR_CONVOLUTION_STATIC_BYTES = 8
+BEAR_CONVOLUTION_SOURCE = os.path.join('src', 'CUDA_kernels', 'convolution_kernels.cu')
+
+
+def _closest_index_descending(values, x, start=0):
+    ## BeAR's SpectralGrid::findClosestIndex for its descending wavelength list (std::lower_bound with std::greater from
+    ## the iterator start, then the closer of the two neighbours; a tie gives the later one), for arrays x and start.
+    neg = -values
+    i = np.searchsorted(neg, -np.asarray(x, dtype=float), side='left')
+    i = np.minimum(i, values.size - 1)
+    start = np.broadcast_to(np.asarray(start), i.shape)
+    a, b = values[np.maximum(i - 1, 0)], values[i]
+    closest = np.where(np.abs(x - a) < np.abs(x - b), i - 1, i)
+    return np.where(i <= start, start, closest)
+
+
+def bear_convolution_tiles(wavelength, observations):
+    """Largest tile of BeAR's GPU convolution, in grid points, of each observation: wavelength is BeAR's grid
+    (spectral_grid.wavelength_list, micron, descending); observations are dicts with 'lower' and 'upper' (bin edges,
+    ascending, padding bins included) and 'fwhm' (one value per bin, micron). Follows Observation::setObservationEdges,
+    SpectralBands::init, setInstrumentProfileFWHW, setConvolutionQuadratureIntervals and convolutionTileSize."""
+    wavelength = np.asarray(wavelength, dtype=float)
+    wavenumber = 1e4 / wavelength
+    tiles = []
+    for obs in observations:
+        lower, upper = np.asarray(obs['lower'], dtype=float), np.asarray(obs['upper'], dtype=float)
+        fwhm = np.asarray(obs['fwhm'], dtype=float)
+        ## observation range: the bin edges extended by 5 sigma of the outermost bins; its closest grid points
+        red, blue = upper[-1] + 5. * fwhm[-1] / 2.355, lower[0] - 5. * fwhm[0] / 2.355
+        first, second = (int(_closest_index_descending(-wavenumber, -1e4 / w)) for w in (red, blue))
+        index = np.arange(first, second + 1)
+        wl = wavelength[index]
+        ## FWHM interpolated linearly between the bin centres, 0 outside of them
+        centre = upper - 0.5 * ( upper - lower )
+        sigma = np.interp(wl, centre, fwhm, left=0., right=0.) / 2.355
+        start = _closest_index_descending(wavelength, wl + 5. * sigma)
+        end = _closest_index_descending(wavelength, wl - 5. * sigma, start)
+        start, end = np.where(sigma > 0, start, index), np.where(sigma > 0, end, index)
+        blocks = np.arange(0, index.size, BEAR_CONVOLUTION_BLOCK)
+        tiles.append(int(np.max(np.maximum.reduceat(end, blocks) - np.minimum.reduceat(start, blocks) + 1)))
+    return tiles
+
+
+def gpu_shared_memory_optin(device=0):
+    """Largest shared memory per block (bytes) that a kernel can opt in to on the CUDA device (BeAR's: the first
+    visible one), from the CUDA driver; None if the driver cannot be asked."""
+    import ctypes
+    import ctypes.util
+    names = ['libcuda.so.1', 'libcuda.so', 'nvcuda.dll', ctypes.util.find_library('cuda')]
+    for name in names:
+        if not name:
+            continue
+        try:
+            lib = ctypes.CDLL(name)
+        except OSError:
+            continue
+        dev, value = ctypes.c_int(), ctypes.c_int()
+        ## CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN = 97
+        if ( lib.cuInit(0) == 0 and lib.cuDeviceGet(ctypes.byref(dev), int(device)) == 0
+             and lib.cuDeviceGetAttribute(ctypes.byref(value), 97, dev) == 0 ):
+            return int(value.value)
+        return None
+    return None
+
+
+def bear_convolution_request_fixed(bear_module):
+    """Whether BeAR's source next to its Python module no longer requests a fixed 96 KB of shared memory for the
+    convolution (True), still does (False), or cannot be found (None)."""
+    import re
+    path = os.path.dirname(os.path.abspath(getattr(bear_module, '__file__', '') or '.'))
+    for _ in range(4):
+        source = os.path.join(path, BEAR_CONVOLUTION_SOURCE)
+        if os.path.isfile(source):
+            with open(source, 'r') as f:
+                text = f.read()
+            return re.search(r'cudaFuncAttributeMaxDynamicSharedMemorySize\s*,\s*convolution_max_shared_bytes\s*\)',
+                             text) is None
+        path = os.path.dirname(path)
+    return None
+
+
 class NativeRetrieval(object):
     """BeAR retrieval object for the data and model of a chatak.load instance (code='bear-native')."""
 
@@ -591,10 +681,49 @@ class NativeRetrieval(object):
         if retrieval.nbParameters() != len(self.terms):
             raise RuntimeError(f'BeAR expects {retrieval.nbParameters()} parameters, chatak gives {len(self.terms)} '
                                f'({self.parameter_names}).')
+        self._check_gpu_convolution(bear, retrieval)
         normalisation = self._bin_normalisation(bear, retrieval)
         ## keep the configuration objects alive with the retrieval object (it keeps pointers to them)
         return {'retrieval': retrieval, 'config': config, 'model': model, 'observations': observations,
                 'priors': priors, 'normalisation': normalisation}
+
+    def _padded_observations(self):
+        ## The bins as BeAR gets them (_bear_observations): {'name', 'lower', 'upper', 'fwhm'}, padding bins included.
+        out = []
+        for obs in self.observations:
+            lower, upper = obs['lower'], obs['upper']
+            if obs['padded']:
+                lower, upper = ( np.concatenate([[2 * lower[0] - upper[0]], lower, [upper[-1]]]),
+                                 np.concatenate([[lower[0]], upper, [2 * upper[-1] - lower[-1]]]) )
+            out.append({'name': obs['name'], 'lower': lower, 'upper': upper, 'fwhm': obs['fwhm']})
+        return out
+
+    def _check_gpu_convolution(self, bear, retrieval):
+        ## BeAR's GPU convolution ends the process for some tile sizes on GPUs with little shared memory (V100, T4; see
+        ## bear_convolution_tiles): raise an error with the reason before BeAR computes the first model.
+        if not self.use_gpu or all(obs['fwhm'] is None for obs in self.observations):
+            return
+        if bear_convolution_request_fixed(bear) is True:
+            return
+        optin = gpu_shared_memory_optin()
+        if optin is not None and optin >= BEAR_CONVOLUTION_REQUESTED_BYTES + BEAR_CONVOLUTION_STATIC_BYTES:
+            return
+        observations = [obs for obs in self._padded_observations() if obs['fwhm'] is not None]
+        tiles = bear_convolution_tiles(np.asarray(retrieval.spectral_grid.wavelength_list, dtype=float), observations)
+        bad = [(obs['name'], tile, 2 * 4 * tile) for obs, tile in zip(observations, tiles)
+               if BEAR_CONVOLUTION_DEFAULT_BYTES < 2 * 4 * tile <= BEAR_CONVOLUTION_REQUESTED_BYTES]
+        if not bad:
+            return
+        limit = (f'this GPU allows {optin:,} bytes' if optin is not None else
+                 'the GPU could not be asked for its limit (CUDA driver not found); a V100 allows 98,304 bytes')
+        raise BeARNativeError(
+            "BeAR's GPU convolution would end the process (\"GPUassert: invalid argument ... convolution_kernels.cu\") "
+            f"for {', '.join(f'{n} ({t} grid points, {b / 1024:.1f} KB)' for n, t, b in bad)}: when the shared-memory "
+            "tile of an instrument needs 48-96 KB, BeAR requests exactly 96 KB plus the kernel's 8 bytes, and "
+            f"{limit} (V100 and T4 are affected; A100, H100, A10 and A40 are not). The tile grows with BeAR's "
+            "resolution / the instrument resolving power (here BeAR R = "
+            f"{self.resolution:g}). Options: a GPU with more shared memory, code='bear' (chatak convolves), "
+            "use_gpu=False, or another instrument resolving power.")
 
     def _bear_observations(self, bear):
         ## BeAR's observations (bear.Observation, i.e. ObservationInput): bins, data, errors, and the filter response

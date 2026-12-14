@@ -679,6 +679,28 @@ Injection cases (tests/Retrieval_bear_injection.py):
 - GPU check: tests/cluster/check_bear_convolution.py + submit_bear_convolution_check.lsf (both codes, free and
   free-occ, R = 100k: response, convolution, both, per-point R constant and stepped; GPU vs CPU, native vs bear, routes,
   normalisation, timing incl. R_inst = 100). CPU run on the laptop: all exact checks pass.
+- First GPU run (job 30766464, V100, 2026-12-14): case free complete, all 14 checks PASS (response effect native vs
+  bear 0.002 ppm rms, under convolution 0.024; array = scalar; bear plateaus ~4e-12; routes L - M ~4e-12; flat-line
+  normalisation GPU / CPU 2.6e-5). GPU time per likelihood: native 2.1 ms (plain) / 2.4 ms (conv), bear 4.0 / 5.1 ms;
+  bear-native set-up with convolution ~110 s (BeAR's own; 7 s without). The job then ended in the R_inst = 100 timing
+  of bear-native: bug #6 (below); free-occ not run. The script now writes the summary after each case and runs the
+  timing last.
+- Bug #6 (BeAR, GPU convolution, src/CUDA_kernels/convolution_kernels.cu:241): when an instrument's shared-memory
+  tile needs 48-96 KB, BeAR sets cudaFuncAttributeMaxDynamicSharedMemorySize to exactly 96 KB; with the kernel's 8 bytes
+  of static shared memory that exceeds the V100's opt-in limit (98,304 bytes in all), cudaFuncSetAttribute returns
+  "invalid argument" and gpuErrchk ends the process. The tile depends on BeAR's grid and R_inst: at BeAR R = 100k
+  (NIRCam), R_inst = 100 gives 41 KB (F150W2) and 50.7 / 51.4 KB (F322W2 / F444W), R_inst = 400 15 KB, 1000 7 KB.
+  Affects V100 (and T4, 64 KB); A100 / H100 / A10 / A40 have more. Only code='bear-native' (code='bear': chatak
+  convolves; the extension uses no BeAR convolution). Fix (upstream): request shared_bytes, or the device's opt-in limit
+  minus the kernel's static size. Not reported yet.
+  Guard (implemented 2026-12-14): bear_native.NativeRetrieval._check_gpu_convolution, after BeAR builds its grid and
+  before the first model (the flat-line normalisation): BeAR's tiles from its grid (bear_convolution_tiles, a port of
+  its window and tile code; the index search agrees with a literal port of findClosestIndex on 20,914 values) and the
+  GPU's opt-in limit from the CUDA driver (ctypes, cuDeviceGetAttribute 97); raises BeARNativeError if a tile needs
+  48-96 KB and the GPU allows less than 96 KB + 8 bytes (or cannot be asked). Skipped if BeAR's source next to its
+  module no longer requests the fixed 96 KB. Checked on the CPU with BeAR's real grids (R_inst = 100: same 177,164
+  points as job 30766464): flags F322W2 and F444W at R_inst = 100 for a V100, nothing at 400 / 1000 / 3000 / stepped,
+  nothing on an A100.
 - Open: petit occultations without response functions are rebinned by pRT as the ratio Fp/Fs (not Fp and Fs
   separately, as the band integration does), and petit transmission without convolution rebins the radius before
   squaring (both second order; not changed, to be decided).

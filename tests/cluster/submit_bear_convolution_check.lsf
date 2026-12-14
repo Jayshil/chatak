@@ -11,7 +11,10 @@
 #     effect native vs bear, the flat-line normalisation on the GPU vs the CPU;
 #   - time per likelihood for each configuration, and with R_inst = 100 (wide kernels: BeAR's GPU convolution, and
 #     chatak's matrices, whose one-time set-up is ~20 s per instrument group at R_inst = 100).
-# Results: tests/Analysis/BeARConvolutionCheck/summary.txt (and the log).
+# Results: tests/Analysis/BeARConvolutionCheck/summary.txt (and the log), written after each case; the R_inst = 100
+# timing runs last. On a V100 BeAR's GPU convolution would end the process at R_inst = 100 (job 30766464: its
+# shared-memory request exceeds the V100's limit); chatak now raises an error instead, and the summary records that
+# timing as not run. A100 / H100 / A10 / A40 nodes are not affected.
 # Needs the extension (version 3) built: cluster/rebuild_bear_ext.sh. CPU test of this script on the laptop: all exact
 # checks pass at R = 100,000 (6 min with 2 parameter values and 2 timing calls).
 #

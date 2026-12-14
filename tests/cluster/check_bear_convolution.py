@@ -29,7 +29,16 @@ Expected (from the CPU tests on the laptop, R = 100,000):
     differ: sampling noise); the response-function effect agrees to <~0.1 ppm rms (CPU: 0.002-0.094);
   - route L - route M: <~1e-6 in lnL. (native - bear lnL: ~1 at the injected values; at the perturbed points the
     models are far from the data, lnL ~ -1e5 to -1e6, so 0.2 ppm spectral differences give ~100.)
-Results: <out>/summary.txt (PASS/FAIL for the exact checks; the rest for inspection).
+Results: <out>/summary.txt (PASS/FAIL for the exact checks; the rest for inspection), written after each case; the
+timing at --rinst-timing runs last.
+
+V100 (and other GPUs with 96 KB or less of opt-in shared memory per block): BeAR's GPU convolution
+(src/CUDA_kernels/convolution_kernels.cu) asks for exactly 96 KB of dynamic shared memory once an instrument's tile
+needs more than 48 KB; with the kernel's 8 bytes of static shared memory that exceeds the V100's limit (98,304 bytes in
+all), and BeAR ends the process ("GPUassert: invalid argument ... convolution_kernels.cu 241", job 30766464). At BeAR
+R = 100,000 the tiles are 41-51 KB at R_inst = 100 (F322W2 and F444W above 48 KB) and 15 KB at R_inst = 400. chatak now
+raises a BeARNativeError instead (bear_native.NativeRetrieval._check_gpu_convolution); the timing records it. A100 /
+H100 (and A10 / A40) have more shared memory and are not affected.
 """
 import argparse
 import gc
@@ -283,22 +292,39 @@ def main():
         lines.append('  time per likelihood (ms): ' + '; '.join(
             f'{config} ' + ', '.join(f'{label} {timing[(config, label)]:.2f}' for label in ('bear', 'native', 'native L')
                                      if (config, label) in timing) for config in CONFIGS))
+        del shared; gc.collect()
+        write()                                     # saved before the timing runs below (which may end the process)
 
-        ## Convolution timing at other instrument resolving powers (set-up includes building the matrices)
+    ## Convolution timing at other instrument resolving powers (set-up includes building the matrices), after all
+    ## cases: on a V100, BeAR's GPU convolution ends the process for some kernel widths (see the module docstring)
+    if args.rinst_timing:
+        lines.append('\n## Time per likelihood at other instrument resolving powers')
+    for case in args.cases:
+        m, values, err, wav, instruments = build(case, 'bear', 'plain', gpu, None, out, args)
+        truth = binned(m, values, instruments)
+        del m; gc.collect()
+        rng = np.random.default_rng(args.seed)
+        depth = { ins: truth[ins] + rng.normal(0., err[ins]) for ins in instruments }
         for rinst in args.rinst_timing:
             config = f'conv-R{rinst:g}'
-            parts = []
             for label, code in (('bear', 'bear'), ('native', 'bear-native')):
+                print(f'{case}: timing at R_inst = {rinst:g}, {label}', flush=True)
                 t0 = time.perf_counter()
-                m, values, _, _, _ = build(case, code, config, gpu, depth, out, args)
-                binned(m, values, instruments)
+                try:
+                    m, values, _, _, _ = build(case, code, config, gpu, depth, out, args)
+                    binned(m, values, instruments)
+                except Exception as error:          # chatak's guard against BeAR's V100 convolution failure
+                    if type(error).__name__ != 'BeARNativeError':
+                        raise
+                    lines.append(f'  {case}, R_inst = {rinst:g}, {label}: not run, {str(error)[:200]} ...')
+                    print(f'{case}: R_inst = {rinst:g}, {label}: BeARNativeError: {error}', flush=True)
+                    write()
+                    continue
                 setup = time.perf_counter() - t0
-                parts.append(f'{label} {time_likelihood(m, values, case, args.calls):.2f} ms (set-up and first model '
-                             f'{setup:.1f} s)')
+                lines.append(f'  {case}, R_inst = {rinst:g}, {label}: {time_likelihood(m, values, case, args.calls):.2f} '
+                             f'ms (set-up and first model {setup:.1f} s)')
                 del m; gc.collect()
-            lines.append(f'  time per likelihood at R_inst = {rinst:g}: ' + '; '.join(parts))
-        del shared; gc.collect()
-        write()
+                write()
     print(write())
 
 
