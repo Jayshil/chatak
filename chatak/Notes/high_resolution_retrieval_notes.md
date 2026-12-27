@@ -4,8 +4,8 @@ Goal: retrievals on ground-based high-resolution (HR) spectra with a cross-corre
 (arXiv:2611.08489); joint HR + low-resolution (LR) fits; and, for some data sets, low-resolution JWST spectra fitted
 with the same kind of likelihood instead of the standard one.
 
-Status (2026-12-27): plan approved; stages 1 and 2 implemented; the cluster retrievals of stage 1 are still to
-be run (section 9 has the state of each stage).
+Status (2026-12-27): plan approved; stages 1 to 3 implemented; the cluster retrievals of stage 1 were
+submitted on 2026-12-28 (section 9 has the state of each stage).
 
 A longer explanation with figures (private page, equation numbers below refer to it):
 https://claude.ai/artifact/97q2xk44xfLDCHSTLB9C9H
@@ -233,7 +233,7 @@ $\chi^2(\alpha)=\sum_i[\mathbf F(\mathbf d-\alpha\mathbf g)]_i^2/\sigma_i^2$:
 
 **Cluster**, from tests/: `bsub < cluster/submit_crosscorr_retrievals_gpu.lsf` (6 injection retrievals, bear-native,
 GPU) and `bsub < cluster/submit_crosscorr_retrievals_petit.lsf` (4, petitRADTRANS, CPU), then
-`python Retrieval_crosscorr_injection.py --compare`. Results: not run yet.
+`python Retrieval_crosscorr_injection.py --compare`. Results: submitted 2026-12-28.
 
 ## 8b. Stage 2: high-resolution data container
 
@@ -258,6 +258,7 @@ G = night.process(p)                    # the planet signal p after re-injection
   upper envelope of the mean spectrum: not reliable where tellurics leave no continuum (mask such orders).
 - `filter`: `'pca'`, `'sysrem'` (needs `flux_err`), `'basis'`. `n_components` can differ between orders. A constant is always
   removed too. `row_degree`: polynomial in pixel subtracted from each filtered spectrum (0: mean; BeAR: 2).
+- `remove_level` (added in stage 3, default True): see section 8c.
 - **Outliers.** One bad pixel in one exposure can take a whole principal component, which then removes that exposure
   (planet included). In the WASP-77 A b data this happens in 2 of 44 orders (order 4, exposure 38: 97%; order 26,
   exposure 8: 99%), also with BeAR's own patterns. `mask(outliers=10)` avoids most of it, and `filter` warns above 80%.
@@ -269,36 +270,78 @@ G = night.process(p)                    # the planet signal p after re-injection
 - Simulation with noise (6 nights, PCA and SysRem): line scale consistent with 1, residuals at the noise level.
 - Speed for 44 orders x 79 exposures x 1848 pixels: filter 0.35 s (once); `process` 0.07 s (numpy, not optimised).
 
+## 8c. Stage 3: high-resolution model and likelihood
+
+The code is in `chatak/highres_model.py` (`HighResModel`: one night). Forward runs only; fits are stage 4.
+
+```python
+data = chatak.load(mode='forward-occultations', priors=priors, pout=..., code='bear',        # or 'petit'
+                   highres={'IGRINS': night}, highres_settings={'phase_function': 'dayside'},
+                   star_effective_temperature=5605., bear_settings=...)
+out = data.generate_highres_models()['IGRINS']
+```
+
+- `out`: `wavelength`, `spectrum` (broadened, planet's rest frame), `velocity`, `planet` ($p$), `timeseries`
+  ($\hat S(1+p)$), `filtered` ($\mathbf G$), `loglike`.
+- Priors: `Kp` (needed), `dv` (0), `vrot` (0), `sigwind` (0), `linescale` (1), each also per data set (`dv_IGRINS`).
+- Defaults: R = 250,000 (`'bear'`, as BeAR's example) or `'lbl'` with `lbl_line_sampling=4` (`'petit'`, the same R), and the
+  wavelength range that the data need. `code='bear-native'`: stage 5.
+- **Broadening**: rotation profile (Gray 2005) and Gaussian in one kernel, in velocity, on the irregular grid of the model;
+  then cubic interpolation at the shifted pixels.
+- **Emission**: $F_p$ and $F_\star$ are broadened separately and shifted with $v_j$ and $v_{\star,j}$ (Eq. 4). $A(\varphi)$ is
+  BeAR's $[(1-\cos2\pi\varphi)/2]^2$ by default (`phase_function=None`: constant). It is 0.53 at $\varphi=0.325$.
+- Likelihood: Eq. 15 with uncertainties, Eq. 16 without. `linescale=None` in `HighResModel.loglike` is Eq. 17.
+- Stellar contamination is not applied to the high-resolution model.
+- Two implementations: `backend='numpy'` (reference) and `'numba'` (default). They agree to 1e-9.
+
+**The level of the planet signal must be removed from the model.** A depth without lines multiplies each spectrum by a
+constant, like the throughput: the normalisation and the time patterns of the data contain it. Left in the model, it
+does not pass through the filter unchanged and looks like signal. In the simulated transit (1% depth) it moved the line
+scale from 1 to 0.5 (33 sigma) and gave a planet without lines $\ln\mathcal L=-477$ instead of 0. `process` now subtracts
+from $p$ the best-fitting multiple of $\hat S$ in each spectrum. BeAR only removes a mean after the filter
+(`filter(remove_level=False)` does the same, for the comparison in stage 5). Emission is less affected (WASP-77 A b:
+$\ln\mathcal L$ changes by 9 to 15).
+
+**Checks** (tests/test_highres_model.py, 28 tests; tests/Check_highres_model.py, WASP-77 A b)
+- $p$ against the simulation (each line at its shifted position): largest error 2e-5 of the largest signal.
+- Six simulated nights: $K_p$ -0.1 ± 0.7, $\Delta v$ 0.04 ± 0.07 km/s from the truth, line scale 0.970 ± 0.021.
+- **WASP-77 A b** (one H2O + CO model, no fit): highest $\ln\mathcal L$ at $K_p$ = 192 km/s (published: 192),
+  $\Delta v$ = -6 km/s, with both codes; detection statistic 26, scatter 1.6 away from the planet. Best line scale 0.62
+  (`'petit'`), 0.50 (`'bear'`, without CIA and with other line lists): the temperature profile was not fitted.
+- Model resolution (R = 125,000 / 500,000 instead of 250,000): $\ln\mathcal L$ changes by at most 1.8 / 0.2.
+- Time per likelihood, 44 orders x 79 exposures, one laptop core: 41 ms (numba), 700-850 ms (numpy), without the spectrum.
+- Low-resolution likelihoods are unchanged.
+
+**Known limits of the method** (for stage 6)
+- $N$ in Eqs. 15-17 (the published form) ignores that the filter also removes noise: uncertainties are too small by
+  $\sqrt{1-n/n_{\rm exp}}$ ($n$ patterns including the constant). 520 simulations (9 of 60): scatter 1.07 ± 0.03 of the quoted
+  error, and 0.99 with $N(1-P_{jj})$. For WASP-77 A b (5 of 79): 3%.
+- The patterns adapt to the planet: the line scale is low by about 1% (3 components), 2.5% (5), 5% (8) in the simulation (two
+  orders); not if the patterns are those of planet-free data. Use few components.
+- The scatter of 1.6 (ideal: 1) points to correlated residuals in the real data, which the noise scale does not describe
+  (part of it may be wings of the planet's own signal): uncertainties from real data may be too small.
+
 ## 9. Plan
 
 | Stage | Content | Status |
 |---|---|---|
 | 1 | `'crosscorr'` likelihood for LR (JWST) depths | implemented 2026-12-27; cluster retrievals to be run |
 | 2 | `HighResData` container: masking, PCA/SysRem/basis, projection, save/restore | implemented 2026-12-27 |
-| 3 | HR model and likelihood in chatak (numpy reference, then numba), `generate_highres_models()` | |
+| 3 | HR model and likelihood in chatak (numpy reference, then numba), `generate_highres_models()` | implemented 2026-12-28 |
 | 4 | Joint and HR-only fits with `code='bear'` and `'petit'`; LR results must not change | |
 | 5 | HR in `bear-native` with both likelihood options; checked against each other and `code='bear'` | |
 | 6 | Validation on the cluster: WASP-77 A b emission, injection tests, model resolution | |
 | 7 | Diagnostics and plots: $K_p$–$\Delta v$ maps, trails, dependence on the number of components | |
 | Later | smearing within exposures, JWST time series as HR data | |
 
-**Planned interface (stages 3–4)**
+**Planned interface (stage 4)**
 
 ```python
 night = chatak.HighResData(...)         # section 8b
 data = chatak.load(..., highres={'IGRINS': night}, likelihood={'NRS1': 'crosscorr'}, code='bear')
 ```
 
-Priors: `Kp`, `dv_IGRINS`, `linescale_IGRINS`, `vrot`, `sigwind`.
-
-`data.generate_forward_models()` keeps returning the 1D spectrum. `data.generate_highres_models()['IGRINS']` will give:
-
-| Output | Shape | Content |
-|---|---|---|
-| `spectrum` | 1D | planet spectrum after broadening, in its rest frame |
-| `planet` | orders × exposures × pixels | $p_{ji}$ |
-| `timeseries` | same | $\hat S_{ji}(1+p_{ji})$ (needs data, or a star × telluric model) |
-| `filtered` | same | $\mathbf G$ |
+Priors: `Kp`, `dv_IGRINS`, `linescale_IGRINS`, `vrot`, `sigwind`. (`generate_highres_models`: section 8c.)
 
 **Points to remember in the code**
 - Prior names are split at `_`, so base names must not contain underscores.

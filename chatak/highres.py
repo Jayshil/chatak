@@ -17,7 +17,10 @@ with L = diag(1 / mean uncertainty of each exposure). A polynomial in pixel (def
 each row (exposure). A model p must go through the same steps before it is compared with the filtered data (Gibson et al.
 2022; the multiplication with S_hat is the 're-injection' of Line et al. 2021):
 
-    G = (I - P) [ S_hat * p ],  minus the polynomial of each row:     HighResData.process(p).
+    G = (I - P) [ S_hat * (p - level) ],  minus the polynomial of each row:     HighResData.process(p).
+
+The level of p in each spectrum (the depth itself, without lines) is a common factor of all its pixels, like the throughput:
+the normalisation and the time patterns of the data contain it, so it is removed from the model as well.
 
 The data stay on the detector's wavelengths, in the observatory frame: velocities are applied to the model. The planet's
 lines in exposure j are shifted by
@@ -357,7 +360,7 @@ class HighResData(object):
         return self
 
     # ------------------------------------------------------------------------------------------------ filter
-    def filter(self, method='pca', n_components=4, basis=None, subtract_mean=True, row_degree=0):
+    def filter(self, method='pca', n_components=4, basis=None, subtract_mean=True, row_degree=0, remove_level=True):
         """Remove the star and the tellurics with a few time patterns per order (see the module docstring).
 
         method         'pca': principal components of the (unweighted) data; 'sysrem': the same kind of patterns found
@@ -368,7 +371,9 @@ class HighResData(object):
                        the spectra as they are in this object: divided by their medians, unless normalise=False
         subtract_mean  'pca': subtract each pixel's mean over time before the decomposition (a constant is always one of
                        the patterns that are removed)
-        row_degree     degree of the polynomial in pixel subtracted from each filtered spectrum (BeAR: 2)"""
+        row_degree     degree of the polynomial in pixel subtracted from each filtered spectrum (BeAR: 2)
+        remove_level   process(): remove the level of the planet signal in each spectrum (see the module docstring; BeAR
+                       does not)"""
         if method not in METHODS:
             raise ValueError(f'method must be one of {METHODS}, not {method!r}.')
         if ( method == 'basis' ) != ( basis is not None ):
@@ -410,7 +415,8 @@ class HighResData(object):
             self.basis.append(np.column_stack([u, np.ones(self.n_exposures)]))
             self.variance.append(variance)
         self.filter_settings = {'method': method, 'n_components': numbers[0] if len(set(numbers)) == 1 else numbers,
-                                'subtract_mean': bool(subtract_mean), 'row_degree': int(row_degree)}
+                                'subtract_mean': bool(subtract_mean), 'row_degree': int(row_degree),
+                                'remove_level': bool(remove_level)}
         self._apply_filter()
         lost = [f'order {k}, exposure {j}' for k in self.orders
                 for j in np.where(np.sum(self._left[k] * self._right[k].T, axis=1) > LEVERAGE_WARNING)[0]]
@@ -472,7 +478,7 @@ class HighResData(object):
 
     def process(self, planet):
         """The model G that is compared with the filtered data: planet, the relative planet signal p (orders, exposures,
-        pixels) in the observatory frame, multiplied by the background and filtered like the data."""
+        pixels) in the observatory frame without its level, multiplied by the background and filtered like the data."""
         self._need_filter()
         planet = np.asarray(planet, dtype=float)
         if planet.shape != self.flux.shape:
@@ -480,7 +486,11 @@ class HighResData(object):
         out = np.zeros(self.flux.shape)
         for k in self.orders:
             use = self.good[k]
-            X = self.background[k][:, use] * planet[k][:, use]
+            S = self.background[k][:, use]
+            X = S * planet[k][:, use]
+            if self.filter_settings.get('remove_level', True):
+                ## The level: the best-fitting multiple of the background
+                X = X - S * ( np.sum(S * X, axis=1) / np.sum(S**2, axis=1) )[:, None]
             out[k][:, use] = self._subtract_rows(k, X - self._left[k].dot(self._right[k].dot(X)))
         return out
 

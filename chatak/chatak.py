@@ -46,6 +46,8 @@ from . import bear_model
 from . import bear_native
 from . import clouds
 from . import crosscorr
+from . import highres
+from . import highres_model
 from . import sampling
 
 log2pi = np.log(2. * np.pi)  # ln(2*pi)
@@ -148,6 +150,10 @@ BEAR_CODES = ('bear', 'bear-native')
 ## 5-16 ppm errors). See model.check_sampling.
 BEAR_DEFAULT_RESOLUTION = 100000
 BEAR_WARN_RESOLUTION = 50000
+## Default model resolving power with high-resolution data (highres; also BeAR's): BeAR's sampling, and the closest one of
+## petitRADTRANS' line-by-line opacities (R = 1,000,000 / HIGHRES_LBL_SAMPLING).
+HIGHRES_RESOLUTION = 250000
+HIGHRES_LBL_SAMPLING = 4
 
 class load(object):
     ## Model settings that are saved in (and restored from) setup.txt. A value of None means "use the default".
@@ -182,7 +188,7 @@ class load(object):
                  LM_regressors=None, GP_regressors=None, NLM=None, pout=None, pin=None, matern_eps=None, star_effective_temperature=None,\
                  photometric=None, detector_type=None, stellar_weighting=None, chemistry=None, line_species=None,\
                  chemistry_settings=None, bear_settings=None, share_spectra=None, likelihood=None, crosscorr_settings=None,\
-                 verbose=False):
+                 highres=None, highres_settings=None, verbose=False):
         # Instrument response functions (wav_band [micron], res_func) are optional dicts with instrument names as keys.
         # When provided for an instrument, the forward model is integrated over the response function within each data
         # bin (bin edges are the midpoints between neighbouring wavelengths), following BeAR.
@@ -275,6 +281,15 @@ class load(object):
         #             'degree' (default 2) of the continuum polynomials, 'breaks' (default None): wavelengths (micron) at
         #             which a new polynomial starts, and 'noise_scale': 'free' (default; the noise scale is integrated
         #             out) or 'fixed' (the uncertainties are taken as they are).
+        # highres: ground-based high-resolution data, {ins: HighResData} (after their filter(); see highres.py and
+        #             highres_model.py). For now only for forward runs (see generate_highres_models), with code='bear' or
+        #             'petit'. Priors: Kp (km/s; needed), dv (constant velocity shift, km/s), vrot (rotation, km/s), sigwind
+        #             (Gaussian broadening by winds, km/s), linescale (multiplies the planet's signal); each can be given for
+        #             single data sets (e.g., dv_IGRINS). The defaults are then resolution=250000 ('bear') or 'lbl' with
+        #             lbl_line_sampling=4 ('petit', the same resolving power), and the wavelength_range that the data need.
+        # highres_settings: one dict for all of them or {ins: dict}: 'phase_function' of the dayside flux ('dayside', default;
+        #             None: constant; a function of the phase; or one value per exposure), 'limb_darkening' (default 0) of
+        #             the rotation profile, 'star_smoothing' (km/s; default None) of the stellar spectrum.
         # Normal runs save wavelength-space inputs and per-instrument modes.
         # Forward runs only need priors and output location.
         # Model settings (pressure grid, filling/CIA/Rayleigh species, etc.) are saved in setup.txt for every run;
@@ -321,6 +336,24 @@ class load(object):
         self.pin = pin
         self.mode = mode
         self.instruments = []
+        self.highres = highres or {}
+        self.highres_settings = highres_settings or {}
+        self.highres_models = {}
+        if self.highres_settings and not self.highres:
+            raise ValueError('highres_settings are only used with highres data.')
+        if self.highres:
+            if self.mode not in FORWARD_MODES:
+                raise NotImplementedError("High-resolution data (highres) can only be used in forward runs for now "
+                                          "(mode='forward-transmission' or 'forward-occultations'), not in fits.")
+            if code == 'bear-native':
+                raise NotImplementedError("High-resolution data (highres) are not available with code='bear-native' yet: use 'bear' or 'petit'.")
+            if resolution is None:
+                resolution = HIGHRES_RESOLUTION if code == 'bear' else 'lbl'
+            if code != 'bear' and resolution != 'lbl':
+                raise ValueError("High-resolution data (highres) need line-by-line opacities with petitRADTRANS: "
+                                 f"resolution='lbl', not {resolution!r}.")
+            if code != 'bear' and lbl_line_sampling is None:
+                passed_setup['lbl_line_sampling'] = HIGHRES_LBL_SAMPLING
         self.resolution = resolution
 
         if self.pout is not None and self.pout[-1] != '/':
@@ -390,6 +423,7 @@ class load(object):
             if self.priors is None or self.pout is None:
                 raise ValueError('Forward mode requires priors and pout.')
             self._validate_priors()
+            self._init_highres()
             self._init_code()
             self._init_composition()
             if self.composition is not None:
@@ -445,6 +479,41 @@ class load(object):
 
         # Initialize the models
         self.init_models()
+
+    def _init_highres(self):
+        ## High-resolution data (forward runs): checks, their models (highres_model.HighResModel), the names of their priors,
+        ## and the wavelength range of the forward model (if not given).
+        if not self.highres:
+            return
+        if not isinstance(self.highres, dict):
+            raise TypeError('highres must be a dict of HighResData objects with instrument names as keys.')
+        mode = 'transmission' if 'transmission' in self.mode else 'occultations'
+        for ins, night in self.highres.items():
+            if not isinstance(night, highres.HighResData):
+                raise TypeError(f'highres[{ins!r}] must be a HighResData object.')
+            if '_' in ins:
+                raise ValueError(f'The name of high-resolution data cannot contain an underscore: {ins}.')
+            if night.mode != mode:
+                raise ValueError(f"The high-resolution data {ins} have mode {night.mode!r}, but the run has mode {self.mode!r}.")
+        settings = highres_model.normalize_settings(self.highres_settings, self.highres)
+        self.highres_names = highres_model.parameter_names(self.priors, self.highres)
+        self.highres_models = { ins: highres_model.HighResModel(night, name=ins, **settings[ins])
+                                for ins, night in self.highres.items() }
+        if self.wavelength_range is None:
+            ranges = []
+            for ins, hr in self.highres_models.items():
+                values = self.highres_parameters(ins, { name: prior['hyperparameters'] for name, prior in self.priors.items() })
+                values.pop(crosscorr.LINE_SCALE)
+                ranges.append(hr.wavelength_range(**values))
+            ## (a margin of 30 km/s: the first and last points of a model grid can be just inside its range)
+            self.wavelength_range = [float(min(lo for lo, _ in ranges)) * ( 1. - 1e-4 ),
+                                     float(max(hi for _, hi in ranges)) * ( 1. + 1e-4 )]
+
+    def highres_parameters(self, ins, parameter_values):
+        """Parameters of the high-resolution model of data set ins ({Kp, dv, vrot, sigwind, linescale: value})."""
+        names = self.highres_names[ins]
+        return { name: float(parameter_values[names[name]]) if name in names else default
+                 for name, default in highres_model.PARAMETERS.items() }
 
     def _set_wavelength_ranges(self):
         ## Calculating the wavelength ranges for each instrument and saving them in the data dictionary.
@@ -1943,6 +2012,21 @@ class load(object):
 
         return forward_wavelength, forward_spectrum
 
+    def generate_highres_models(self, save=True):
+        """Forward runs with high-resolution data (highres): {ins: dict} of the high-resolution models for the parameter values
+        in the priors; see highres_model.HighResModel.generate for the contents. save: also write the broadened planet
+        spectra to forward_highres_<ins>.txt."""
+        if not self.highres:
+            raise ValueError('generate_highres_models needs high-resolution data: chatak.load(..., highres={name: HighResData}).')
+        post = { name: prior['hyperparameters'] for name, prior in self.priors.items() }
+        out = model(self).generate_highres_models(post)
+        if save:
+            for ins, result in out.items():
+                np.savetxt(os.path.join(self.pout, f'forward_highres_{ins}.txt'),
+                           np.column_stack([result['wavelength'], result['spectrum']]), fmt='%.10e',
+                           header='wavelength_micron spectrum [ppm], broadened, in the rest frame of the planet')
+        return out
+
     def fit(self, **kwargs):
         return fit(self, **kwargs)
 
@@ -3086,6 +3170,25 @@ class model(object):
             if 'FORWARD' not in self.data.mode.keys():
                 self.model_spec[ins]['variances'] = self.data.depth_err[ins] ** 2 + parameter_values['sigma_w_' + ins ] ** 2
 
+
+    def generate_highres_models(self, parameter_values):
+        """High-resolution models of all high-resolution data sets, {ins: dict} (see highres_model.HighResModel.generate).
+        Stellar contamination is not included."""
+        self.generate_forward_models(dict(parameter_values), rebin=False)
+        if not self.modelOK:
+            raise ValueError(f'Invalid forward model: {self.invalid_reason or "the model could not be computed"}.')
+        wavelength, spectrum, star_flux = self._highres_spectrum('FORWARD')
+        return { ins: hr.generate(wavelength, spectrum, star_flux=star_flux, **self.data.highres_parameters(ins, parameter_values))
+                 for ins, hr in self.data.highres_models.items() }
+
+    def _highres_spectrum(self, leader):
+        ## The last spectrum of the model of instrument leader, before any convolution: (wavelength [micron], depth [ppm],
+        ## stellar flux (occultations) or None).
+        native = self._native[leader]
+        value, star_flux = native['value'], native.get('star_flux', None)
+        if self.data.code == 'petit':
+            value = value * 1e6 if star_flux is not None else ( value / native['rst_cm'] )**2 * 1e6
+        return native['wavelength'], value, star_flux
 
     def _add_continuum(self, ins):
         ## 'crosscorr' likelihood: add the continuum of the last binned model to the current model of instrument ins, which
