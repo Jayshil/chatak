@@ -187,7 +187,7 @@ def build_config(scheme, species, background=None, X_min=1e-10, alpha=None, f_pr
 def composition_from_priors(priors, filling_species=None, filling_line=None, petit_vmr=False):
     """Detect composition priors in a chatak priors dict, validate them, and return the configuration (or None)."""
     comp_priors = [p for p, v in priors.items()
-                   if p[0:4].lower() == 'line' and str(v['distribution']).lower() in COMPOSITION_DISTRIBUTIONS]
+                   if p[0:5].lower() == 'line-' and str(v['distribution']).lower() in COMPOSITION_DISTRIBUTIONS]
     f_names = [p for p in priors.keys() if p.lower() == FRACTION_PRIOR_NAME]
     f_name = f_names[0] if len(f_names) > 0 else None
 
@@ -204,7 +204,7 @@ def composition_from_priors(priors, filling_species=None, filling_line=None, pet
     if not petit_vmr:
         raise ValueError('clr/dirichlet priors are defined on volume mixing ratios; set petit_vmr=True.')
 
-    other_lines = [p for p in priors.keys() if p[0:4].lower() == 'line' and p not in comp_priors]
+    other_lines = [p for p in priors.keys() if p[0:5].lower() == 'line-' and p not in comp_priors]
     if len(other_lines) > 0:
         raise ValueError(f'All line species must have {dist} priors when composition priors are used; got {other_lines}.')
 

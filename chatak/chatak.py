@@ -45,6 +45,7 @@ from . import bear_utils as bu
 from . import bear_model
 from . import bear_native
 from . import clouds
+from . import crosscorr
 from . import sampling
 
 log2pi = np.log(2. * np.pi)  # ln(2*pi)
@@ -171,6 +172,8 @@ class load(object):
         'chemistry_settings': {},
         'bear_settings': {},
         'share_spectra': True,
+        'likelihood': None,
+        'crosscorr_settings': {},
     }
 
     def __init__(self, wavelength=None, depth=None, depth_err=None, wav_band=None, res_func=None, priors=None, mode=None,\
@@ -178,7 +181,8 @@ class load(object):
                  cia=None, rayleigh_species=None, resolution=None, lbl_line_sampling=None, code=None, petit_vmr=None,\
                  LM_regressors=None, GP_regressors=None, NLM=None, pout=None, pin=None, matern_eps=None, star_effective_temperature=None,\
                  photometric=None, detector_type=None, stellar_weighting=None, chemistry=None, line_species=None,\
-                 chemistry_settings=None, bear_settings=None, share_spectra=None, verbose=False):
+                 chemistry_settings=None, bear_settings=None, share_spectra=None, likelihood=None, crosscorr_settings=None,\
+                 verbose=False):
         # Instrument response functions (wav_band [micron], res_func) are optional dicts with instrument names as keys.
         # When provided for an instrument, the forward model is integrated over the response function within each data
         # bin (bin edges are the midpoints between neighbouring wavelengths), following BeAR.
@@ -259,6 +263,18 @@ class load(object):
         #                (with chatak's BeAR extension); with code='petit', only instruments with overlapping wavelength
         #                ranges share one (a pRT spectrum costs in proportion to its wavelength range). False: one
         #                spectrum per instrument (the default when restoring a run saved before this option existed).
+        # likelihood: likelihood of each instrument (one name for all, or a {ins: name} dict; the others are 'gaussian'):
+        #             'gaussian' (default; the standard one, with the noise models above), or 'crosscorr': the
+        #             cross-correlation likelihood of high-resolution spectra, for depths. It compares data and model after
+        #             removing a smooth continuum from both, with the noise level eliminated: only the spectral features
+        #             count, not the depth level or slopes (robust against continuum systematics, but the information in
+        #             the continuum is lost). See crosscorr.py. No offset_<ins>, sigma_w_<ins>, or GP priors for these
+        #             instruments. An optional linescale (or linescale_<ins>) prior multiplies their model spectrum (1
+        #             without it). With code='bear-native', it needs bear_settings['likelihood'] = 'chatak'.
+        # crosscorr_settings: settings of the 'crosscorr' likelihood, one dict for all of these instruments or {ins: dict}:
+        #             'degree' (default 2) of the continuum polynomials, 'breaks' (default None): wavelengths (micron) at
+        #             which a new polynomial starts, and 'noise_scale': 'free' (default; the noise scale is integrated
+        #             out) or 'fixed' (the uncertainties are taken as they are).
         # Normal runs save wavelength-space inputs and per-instrument modes.
         # Forward runs only need priors and output location.
         # Model settings (pressure grid, filling/CIA/Rayleigh species, etc.) are saved in setup.txt for every run;
@@ -284,6 +300,8 @@ class load(object):
             'chemistry_settings': chemistry_settings,
             'bear_settings': bear_settings,
             'share_spectra': share_spectra,
+            'likelihood': likelihood,
+            'crosscorr_settings': crosscorr_settings,
         }
         ## BeAR uses volume mixing ratios only (petit_vmr is always True with code='bear').
         if code in BEAR_CODES and petit_vmr is False:
@@ -367,6 +385,8 @@ class load(object):
                 raise ValueError('Forward mode does not use wavelength, depth, depth_err, wav_band, or res_func.')
             if photometric or stellar_weighting:
                 raise ValueError('Forward mode does not use photometric or stellar_weighting.')
+            if likelihood or crosscorr_settings:
+                raise ValueError('Forward mode does not use likelihood or crosscorr_settings.')
             if self.priors is None or self.pout is None:
                 raise ValueError('Forward mode requires priors and pout.')
             self._validate_priors()
@@ -484,6 +504,9 @@ class load(object):
             raise ValueError(f"bear_settings['likelihood'] must be one of {bear_native.LIKELIHOODS}, not {likelihood!r}.")
         if self.code == 'bear' and likelihood != 'chatak':
             raise ValueError("bear_settings['likelihood'] = 'bear' (BeAR's likelihood) needs code='bear-native'.")
+        if likelihood == 'bear' and isinstance(self.likelihood, dict) and 'crosscorr' in self.likelihood.values():
+            raise ValueError("With bear_settings['likelihood'] = 'bear', BeAR computes the likelihood, which has no "
+                             "'crosscorr' likelihood for depths; use bear_settings['likelihood'] = 'chatak'.")
         self._check_bear_resolution()
 
     def _check_bear_resolution(self):
@@ -672,6 +695,30 @@ class load(object):
         self._validate_responses(spec_keys)
         self._validate_priors()
         self._validate_regressors()
+        self._validate_likelihood(spec_keys)
+
+    def _validate_likelihood(self, spec_keys):
+        # Validate the likelihood of each instrument ('gaussian' or 'crosscorr'), its settings, and the priors that go with it.
+        self.likelihood = crosscorr.normalize_likelihood(self.likelihood, spec_keys)
+        self.crosscorr_settings = crosscorr.normalize_settings(self.crosscorr_settings, self.likelihood)
+        crosscorr.check_priors(self.priors, self.likelihood)
+        for ins in self.crosscorr_settings:
+            if self.GP_regressors and ins in self.GP_regressors:
+                raise ValueError(f"Gaussian processes (GP_regressors) are not available with the 'crosscorr' likelihood "
+                                 f'(instrument {ins}).')
+            ## Built here to check the data (enough points, valid uncertainties) before anything is saved.
+            continuum = self.continuum_filter(ins)
+            if self.LM_regressors and ins in self.LM_regressors:
+                removed = continuum.degenerate_columns(self.LM_regressors[ins])
+                if removed:
+                    warnings.warn(f"The 'crosscorr' likelihood of instrument {ins} removes the linear regressor(s) "
+                                  f"{', '.join(f'theta{k}_{ins}' for k in removed)} with the continuum: their priors are "
+                                  "not constrained by the data, and can be left out.")
+
+    def continuum_filter(self, ins):
+        # Continuum filter and likelihood (crosscorr.ContinuumFilter) of an instrument with the 'crosscorr' likelihood.
+        return crosscorr.ContinuumFilter(self.wavelength[ins], self.depth[ins], self.depth_err[ins], name=ins,
+                                         **self.crosscorr_settings[ins])
 
     def _normalize_instrument_flags(self, value, instrument_keys, name):
         # Normalise a per-instrument boolean option given as None/bool, an instrument name, a list of names, or a dict.
@@ -1428,7 +1475,7 @@ class load(object):
                             raise NotImplementedError(f"Linear interpolation temperature profile is currently only implemented for petitRADTRANS. Unsupported code: {self.code}")
 
                         
-                if pri[0:4].lower() == 'line':
+                if pri[0:5].lower() == 'line-':
                     ## This means that the prior is for a line species.
                     if ( self.instruments[i] in pri.split('_') ) or ( len(pri.split('_')) == 1 ):
                         if pri.split('-')[1][0:3] == 'log':
@@ -1683,8 +1730,8 @@ class load(object):
 
     def _atmosphere_priors(self, ins):
         ## Names of the instrument-specific priors (with an instrument suffix) of instrument ins, without those that only
-        ## act on its own spectrum after the radiative transfer: offset, sigma_w, linear models (theta), GP, and stellar
-        ## contamination. Any other instrument-specific prior (including non-linear model parameters, which cannot be
+        ## act on its own spectrum after the radiative transfer: offset, sigma_w, linear models (theta), GP, line scale
+        ## ('crosscorr' likelihood), and stellar contamination. Any other instrument-specific prior (including non-linear model parameters, which cannot be
         ## told apart) prevents sharing the spectrum with instruments that do not have the same prior.
         names = []
         for pri in self.priors:
@@ -1692,7 +1739,7 @@ class load(object):
             if len(vec) == 1 or ins not in vec:
                 continue
             first = vec[0]
-            if first in ('offset', 'sigma', 'GP') or first.lower().startswith('theta') or \
+            if first in ('offset', 'sigma', 'GP', crosscorr.LINE_SCALE) or first.lower().startswith('theta') or \
                     first in tlse.STELLAR_CONTAMINATION_PRIORS:
                 continue
             names.append(pri)
@@ -2408,12 +2455,18 @@ class model(object):
             self.stellar_contamination = tlse.StellarContamination(
                 stellar_spectra=self.data.bear_stellar_spectra() if self.data.code == 'bear' else None)
         ## Prior-name prefixes (lower case) and the dictionary saving their instrument suffixes.
-        iname_prefixes = [('line', self.line_inames), ('cloud', self.cloud_inames), ('isotemp', self.tp_inames),
+        iname_prefixes = [('line-', self.line_inames), ('cloud', self.cloud_inames), ('isotemp', self.tp_inames),
                           ('tint', self.tp_inames), ('log10p1', self.tp_inames), ('alpha', self.tp_inames),
                           ('tgrad', self.tp_inames), ('tcs', self.tp_inames), ('tls', self.tp_inames),
                           ('tatm', self.tp_inames), ('tsurf', self.tp_inames),
                           ('hazefac', self.haze_inames), ('ctp', self.ctp_inames), ('tauc', self.tauc_inames),
                           ('cbp', self.cbp_inames), ('cth', self.cth_inames)]
+
+        ## 'crosscorr' likelihood (see crosscorr.py): the continuum filter of each of these instruments, the coefficients of
+        ## the continuum of the last model at the data wavelengths, and the names of the line scale priors (if any).
+        self.continuum_filters = { ins: self.data.continuum_filter(ins) for ins in (self.data.crosscorr_settings or {}) }
+        self.continuum_coefficients = {}
+        self.linescale_names = {}
 
         ## Abundance profiles of the last model of each instrument (equilibrium chemistry only).
         self.chemistry_profiles = {}
@@ -2467,6 +2520,11 @@ class model(object):
                     suffix = self._instrument_suffix(pri, ins)
                     if suffix is not None:
                         self.tls_inames[pri.split('_')[0]][ins] = suffix
+
+                ## Line scale of the instruments with the 'crosscorr' likelihood.
+                if pri.split('_')[0] == crosscorr.LINE_SCALE and ins in self.continuum_filters and \
+                        self._instrument_suffix(pri, ins) is not None:
+                    self.linescale_names[ins] = pri
 
                 if pri[0:5].lower() == 'theta':
                     vec = pri.split('_')
@@ -2751,6 +2809,9 @@ class model(object):
                     ## Okay if the model resolution is not the same as the data resolution, then we also need to provide wavelengths
                     output_model_wavelengths = np.zeros( len( self.model_spec[instrument]['spectrum'] ) )
                 
+                ## Continuum of the 'crosscorr' likelihood
+                continuum_samples = np.zeros( output_model_samples.shape ) if instrument in self.continuum_filters else None
+
                 # Now iterate through all samples:
                 for i in tqdm(range(len(idx_samples))):
                     # Get parameters for the i-th sample:
@@ -2776,6 +2837,7 @@ class model(object):
                                 gp_samples[i,:] = gp_model
                     else:
                         self.generate_forward_models(current_parameter_values, rebin=False)
+                        self._add_continuum(instrument)
                         output_model_wavelengths = self.model_spec[instrument]['wavelength']
                         ## No GP: the GP component is zero.
                         gp_model = np.zeros_like(self.model_spec[instrument]['deterministic'])
@@ -2791,6 +2853,8 @@ class model(object):
                     if return_components:
                         lm_samples[i,:] = self.model_spec[instrument]['LM']
                         nlm_samples[i,:] = self.model_spec[instrument]['NLM']
+                        if instrument in self.continuum_filters:
+                            continuum_samples[i,:] = self.model_spec[instrument]['continuum']
                 
                 # If return_error is on, return upper and lower sigma (alpha x 100% CI) of the model(s):
                 if return_err:
@@ -2808,11 +2872,13 @@ class model(object):
                     components['LM'] = np.nanmedian(lm_samples, axis=0)
                     components['NLM'] = np.nanmedian(nlm_samples, axis=0)
                     components['GP'] = np.nanmedian(gp_samples, axis=0)
+                    if instrument in self.continuum_filters:
+                        components['continuum'] = np.nanmedian(continuum_samples, axis=0)
                     
             else:
                 ## This means that the parameter values are single values. We will generate the model spectrum for those values.
                 ## The GP is conditioned on the residuals at the data resolution (as for the samples above).
-                if resolution is None or self.data_dict[instrument]['has_GP']:
+                if resolution is None or self.data_dict[instrument]['has_GP'] or instrument in self.continuum_filters:
                     self.generate_forward_models(parameter_values, rebin=True)
                     self.residuals = self.data.depth[instrument] - self.model_spec[instrument]['deterministic']
                 if resolution is None:
@@ -2821,6 +2887,7 @@ class model(object):
                         _, gp_model, _ = self.get_GP_plus_deterministic_model(parameter_values, instrument=instrument)
                 else:
                     self.generate_forward_models(parameter_values, rebin=False)
+                    self._add_continuum(instrument)
                     output_model_wavelengths = self.model_spec[instrument]['wavelength']
                     gp_model = np.zeros_like(self.model_spec[instrument]['deterministic'])
                     if self.data_dict[instrument]['has_GP']:
@@ -2832,6 +2899,8 @@ class model(object):
                     components['LM'] = self.model_spec[instrument]['LM']
                     components['NLM'] = self.model_spec[instrument]['NLM']
                     components['GP'] = gp_model
+                    if instrument in self.continuum_filters:
+                        components['continuum'] = self.model_spec[instrument]['continuum']
 
         else:
             ## We will use the posteriors to generate the model spectrum.
@@ -2968,6 +3037,10 @@ class model(object):
                     self.model_spec[ins]['wavelength'] = np.linspace( np.min(self.data.wavelength[ins]), np.max(self.data.wavelength[ins]), 1000 )
                     self.model_spec[ins]['spectrum'] = np.zeros( 1000 )
 
+            ## Line scale ('crosscorr' likelihood with a linescale prior): multiplies the atmospheric spectrum.
+            if ins in self.linescale_names:
+                self.model_spec[ins]['spectrum'] = parameter_values[self.linescale_names[ins]] * self.model_spec[ins]['spectrum']
+
             # We will ensure that offset and sigma_w parameters exist for this instrument, setting them to 0 if they are not provided.
             if 'offset_' + ins not in parameter_values.keys():
                 parameter_values['offset_' + ins ] = 0.0
@@ -2978,15 +3051,16 @@ class model(object):
 
             ## Checking if the instrument has a linear model (LM); and if it has, adding it to the deterministic model
             if self.data_dict[ins]['has_LM']:
+                ## model_spec['LM'] is the sum over all linear regressors
+                self.model_spec[ins]['LM'] = np.zeros( len(self.model_spec[ins]['wavelength']) )
                 for j in range( self.data.LM_regressors[ins].shape[1] ):
-                    if rebin:
-                        ## Re-binning the model spectrum to the data resolution (i.e., no change in linear regressor, which is already at the data resolution)
-                        self.model_spec[ins]['LM'] = parameter_values['theta' + str(j) + self.lm_inames[str(j) + ins]] * self.data.LM_regressors[ins][:, j]
-                    else:
+                    regressor = self.data.LM_regressors[ins][:, j]
+                    if not rebin:
                         ## No re-binning; i.e., the spectrum is at the original resolution, i.e., the linear regressors need to match this resolution
                         ## We will interpolate the linear regressor to match the original resolution of the spectrum
-                        self.model_spec[ins]['LM'] = parameter_values['theta' + str(j) + self.lm_inames[str(j) + ins]] * np.interp(self.model_spec[ins]['wavelength'], self.data.wavelength[ins], self.data.LM_regressors[ins][:, j])
-                    self.model_spec[ins]['deterministic'] += self.model_spec[ins]['LM']
+                        regressor = np.interp(self.model_spec[ins]['wavelength'], self.data.wavelength[ins], regressor)
+                    self.model_spec[ins]['LM'] = self.model_spec[ins]['LM'] + parameter_values['theta' + str(j) + self.lm_inames[str(j) + ins]] * regressor
+                self.model_spec[ins]['deterministic'] = self.model_spec[ins]['deterministic'] + self.model_spec[ins]['LM']
 
             ## Checking if the instrument has a non-linear model (NLM); and if it has, adding it to the deterministic model
             if self.data_dict[ins]['has_NLM']:
@@ -2997,9 +3071,29 @@ class model(object):
                     self.model_spec[ins]['NLM'] = self.data.NLM[ins]['function'](np.interp(self.model_spec[ins]['wavelength'], self.data.wavelength[ins], self.data.NLM[ins]['regressors']), parameter_values)
                 self.model_spec[ins]['deterministic'] += self.model_spec[ins]['NLM']
 
+            ## 'crosscorr' likelihood: the best-fitting continuum of data - model is part of the model, so that the residuals
+            ## are those of the filtered spectra. It is fitted at the data wavelengths; without rebinning, the model has no
+            ## continuum (evaluate_model adds that of the binned model, see _add_continuum).
+            if ins in self.continuum_filters:
+                if rebin:
+                    continuum = self.continuum_filters[ins]
+                    self.continuum_coefficients[ins] = continuum.coefficients(self.data.depth[ins] - self.model_spec[ins]['deterministic'])
+                    self.model_spec[ins]['continuum'] = continuum.continuum(self.continuum_coefficients[ins])
+                    self.model_spec[ins]['deterministic'] = self.model_spec[ins]['deterministic'] + self.model_spec[ins]['continuum']
+                else:
+                    self.model_spec[ins]['continuum'] = np.zeros( len(self.model_spec[ins]['wavelength']) )
+
             if 'FORWARD' not in self.data.mode.keys():
                 self.model_spec[ins]['variances'] = self.data.depth_err[ins] ** 2 + parameter_values['sigma_w_' + ins ] ** 2
 
+
+    def _add_continuum(self, ins):
+        ## 'crosscorr' likelihood: add the continuum of the last binned model to the current model of instrument ins, which
+        ## was computed at the model wavelengths (rebin=False) for the same parameters.
+        if ins in self.continuum_filters:
+            self.model_spec[ins]['continuum'] = self.continuum_filters[ins].continuum(self.continuum_coefficients[ins],
+                                                                                      self.model_spec[ins]['wavelength'])
+            self.model_spec[ins]['deterministic'] = self.model_spec[ins]['deterministic'] + self.model_spec[ins]['continuum']
 
     def _bear_native_spectra(self, parameter_values, rebin):
         ## code='bear-native': spectra (model_spec[ins]['wavelength'], ['spectrum']) of all instruments from BeAR's
@@ -3667,6 +3761,11 @@ class model(object):
         # This function will calculate the log-likelihood.
         log_like = 0.0
         for ins in self.instruments:
+            if ins in self.continuum_filters:
+                ## Cross-correlation likelihood (crosscorr.py); 'deterministic' includes the continuum, which has no effect.
+                log_like += self.continuum_filters[ins].loglike(self.model_spec[ins]['deterministic'])
+                continue
+
             resids = self.data.depth[ins] - self.model_spec[ins]['deterministic']
 
             if not self.data_dict[ins]['has_GP']:

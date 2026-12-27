@@ -362,6 +362,8 @@ def parameter_label(name, petit_vmr=False, log10=False):
         return wrap('Offset [ppm]') + f'\n{name[7:]}'
     if name.startswith('sigma_w_'):
         return wrap(r'$\sigma_w$ [ppm]') + f'\n{name[8:]}'
+    if name.split('_')[0] == 'linescale':
+        return wrap(r'$\alpha$ (line scale)') + ( f"\n{' '.join(name.split('_')[1:])}" if '_' in name else '' )
     if name.startswith('GP_'):
         parts = name.split('_')
         return wrap(f'GP {parts[1]}') + '\n' + ' '.join(parts[2:])
@@ -1127,8 +1129,8 @@ class RetrievalPlots(object):
     @property
     def models(self):
         """Models at the data resolution for the random posterior samples: for each instrument, the atmospheric model
-        ('atm'), offset, linear ('lm'), non-linear ('nlm') and GP ('gp') models, the deterministic model ('det' =
-        atm + offset + lm + nlm), sigma_w, and the atmospheric structure ('atmosphere')."""
+        ('atm'), offset, linear ('lm'), non-linear ('nlm') and GP ('gp') models, the continuum of the 'crosscorr'
+        likelihood ('continuum'), the deterministic model ('det' = atm + offset + lm + nlm + continuum), sigma_w, and the atmospheric structure ('atmosphere')."""
         if self._models is None:
             self._models = self._load_cache('models')
         if self._models is None:
@@ -1139,7 +1141,7 @@ class RetrievalPlots(object):
     def _compute_models(self):
         nsamples = min(self.nsamples, self.nposterior)
         idx = np.sort(self.rng.choice(self.nposterior, size=nsamples, replace=False))
-        keys = ('atm', 'det', 'lm', 'nlm', 'gp', 'offset', 'sigma_w')
+        keys = ('atm', 'det', 'lm', 'nlm', 'gp', 'offset', 'sigma_w', 'continuum')
         out = { ins: { key: [] for key in keys } for ins in self.instruments }
         atmospheres = { ins: [] for ins in self.atmosphere_instruments }
         used = []
@@ -1165,6 +1167,7 @@ class RetrievalPlots(object):
                 out[ins]['lm'].append(np.copy(ms['LM']) if dd['has_LM'] else zeros)
                 out[ins]['nlm'].append(np.copy(ms['NLM']) if dd['has_NLM'] else zeros)
                 out[ins]['gp'].append(gp)
+                out[ins]['continuum'].append(np.copy(ms['continuum']) if ins in self.model.continuum_filters else zeros)
                 out[ins]['offset'].append(float(p['offset_' + ins]))
                 out[ins]['sigma_w'].append(float(p['sigma_w_' + ins]))
             for ins in self.atmosphere_instruments:
@@ -1204,11 +1207,14 @@ class RetrievalPlots(object):
         return self._highres
 
     def detrended_data(self, instrument):
-        """Detrended data of an instrument: data minus the median offset, linear, non-linear and GP models.
+        """Detrended data of an instrument: data minus the median offset, linear, non-linear and GP models, and the median
+        continuum ('crosscorr' likelihood).
         Returns (wavelength, detrended depth, errors including the median sigma_w) in ppm."""
         q = self.models['samples'][instrument]
         systematics = np.median(q['offset']) + np.median(q['lm'], axis=0) + np.median(q['nlm'], axis=0) + \
                       np.median(q['gp'], axis=0)
+        if 'continuum' in q:                # (not in files cached before the 'crosscorr' likelihood existed)
+            systematics = systematics + np.median(q['continuum'], axis=0)
         errors = np.sqrt(self.data.depth_err[instrument]**2 + np.median(q['sigma_w'])**2)
         return np.asarray(self.data.wavelength[instrument]), self.data.depth[instrument] - systematics, errors
 
@@ -1251,6 +1257,8 @@ class RetrievalPlots(object):
                                          ('gp', 'GP model', PALETTE[4])):
                     if dd['has_' + key.upper()]:
                         components.append((name, q[key], color, '-'))
+                if ins in self.model.continuum_filters:
+                    components.append(('Continuum', q['continuum'], MUTED, '-'))
             nrows = 3 if components else 2
             ratios = [3., 1.4, 1.2] if components else [3., 1.2]
             fig, axes = plt.subplots(nrows, 1, sharex=True, figsize=(WIDTH, 0.135 * WIDTH * sum(ratios)),

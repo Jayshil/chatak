@@ -1,0 +1,50 @@
+#!/bin/bash
+# Injection-recovery retrievals with the cross-correlation likelihood of low-resolution depths on a GPU
+# (tests/Retrieval_crosscorr_injection.py, code='bear-native'): synthetic NIRSpec G395H-like transmission spectra (NRS1 and
+# NRS2), injected at R = 200,000 and retrieved at R = 100,000. One sampler process per core (-n); all of them share the GPU
+# through MPS (mps=yes).
+#
+# Configurations (see the expected results in the Python script):
+#     1 gaussian, no systematics          2 crosscorr, no systematics
+#     3 gaussian, systematics             4 crosscorr, systematics
+#     5 crosscorr-fixed, systematics      6 regressors, systematics (the same posteriors as 5; the slowest one)
+#
+# Submit from the repository's tests/ folder (edit the queue here, and the environment in cluster/bear_env.sh):
+#     bsub < cluster/submit_crosscorr_retrievals_gpu.lsf
+#     bsub -J "chatak-crosscorr[3,4]" < cluster/submit_crosscorr_retrievals_gpu.lsf
+# When they are finished, print a table of all results with (on any node; no GPU needed):
+#     python Retrieval_crosscorr_injection.py --compare
+# A job resumes from its checkpoint if one exists; to start from scratch: RESTART=1 bsub < ...
+#
+#BSUB -J "chatak-crosscorr[1-6]"
+#BSUB -q gpudtuspace
+#BSUB -gpu "num=1:mode=exclusive_process:mps=yes"
+#BSUB -n 8
+#BSUB -R "span[hosts=1]"
+#BSUB -R "rusage[mem=8GB]"
+#BSUB -W 24:00
+#BSUB -o chatak-crosscorr_%J_%I.out
+#BSUB -e chatak-crosscorr_%J_%I.err
+
+set -eo pipefail
+
+# Environment (modules, conda, BeAR/opacity locations): edit cluster/bear_env.sh
+source /work2/lbuc/japa/Codes/chatak/tests/cluster/bear_env.sh
+
+CONFIGS=(
+    "--likelihood gaussian"
+    "--likelihood crosscorr"
+    "--likelihood gaussian --systematics"
+    "--likelihood crosscorr --systematics"
+    "--likelihood crosscorr-fixed --systematics"
+    "--likelihood regressors --systematics"
+)
+INDEX="${LSB_JOBINDEX:-1}"
+CONFIG="${CONFIGS[$((INDEX - 1))]}"
+EXTRA=""
+if [ "${RESTART:-0}" = "1" ]; then EXTRA="--restart"; fi
+
+echo "Host: $(hostname); GPU: $(nvidia-smi --query-gpu=name --format=csv,noheader); configuration $INDEX: $CONFIG"
+CMD="python -u /work2/lbuc/japa/Codes/chatak/tests/Retrieval_crosscorr_injection.py --code bear-native --gpu $CONFIG $EXTRA"
+echo "Running: $CMD"
+$CMD

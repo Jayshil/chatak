@@ -1,0 +1,277 @@
+# High-resolution (cross-correlation) retrievals in chatak: method, decisions, and plan (notes, December 2026)
+
+Goal: retrievals on ground-based high-resolution (HR) spectra with a cross-correlation likelihood, as in BeAR
+(arXiv:2611.08489); joint HR + low-resolution (LR) fits; and, for some data sets, low-resolution JWST spectra fitted
+with the same kind of likelihood instead of the standard one.
+
+Status (2026-12-27): plan approved; stage 1 implemented, its cluster retrievals are still to be run (section 9 has the
+state of each stage).
+
+A longer explanation with figures (private page, equation numbers below refer to it):
+https://claude.ai/artifact/97q2xk44xfLDCHSTLB9C9H
+
+---
+
+## 1. The method in short
+
+1. The HR data are a time series of spectra, dominated by the star and Earth's atmosphere (tellurics).
+2. These are nearly fixed in wavelength and vary slowly in time, while the planet's lines move by tens of km/s. A
+   filter along time (PCA or SysRem) removes the first and keeps most of the second.
+3. The filter also damages the planet signal, so the model goes through the same filter.
+4. A Gaussian likelihood of the filtered data, with the noise level eliminated, contains the data only through the
+   cross-correlation with the model.
+5. For JWST depths, the same is done with a filter along wavelength, which removes a smooth continuum.
+
+## 2. Symbols
+
+| Symbol | Meaning |
+|---|---|
+| $k, j, i$ | order, exposure, pixel |
+| $D_{ji}$, $\sigma_{ji}$ | flux of one order (exposures × pixels) and its uncertainty; $\bar\sigma_j$: mean of exposure $j$ |
+| $S_{ji}$, $p_{ji}$, $n_{ji}$ | star × tellurics × throughput; relative planet signal; noise |
+| $\varphi_j$ | orbital phase (0 at transit, 0.5 at eclipse) |
+| $K_p$, $v_{\rm sys}$, $v_{{\rm bary},j}$, $\Delta v$ | planet's orbital speed along the line of sight, systemic and barycentric velocities, constant extra shift |
+| $\delta(\lambda)$, $W_j$ | transit depth in the planet's rest frame; transit weight (0 outside, 1 in full transit) |
+| $\mathbf U$ | time patterns (exposures × components), plus a column of ones |
+| $\boldsymbol\Lambda$ | diagonal matrix of $1/\bar\sigma_j$ |
+| $\mathbf P$ | projection onto $\mathbf U$ |
+| $\hat{\mathbf S}=\mathbf P\mathbf D$ | star × tellurics as reconstructed from the data |
+| $\mathbf G$ | model after the same processing as the data |
+| $\mathbf f$, $\mathbf g$, $N$ | one row (order, exposure) of filtered data and model, means removed; number of pixels |
+| $\alpha$, $\beta$ | line scale (multiplies the model's lines), noise scale (multiplies the uncertainties) |
+| $\mathcal K_{\rm rot}$ | rotation kernel (unrelated to $\mathbf G$) |
+
+## 3. Equations
+
+**Velocity** (Eq. 1):
+$$v_j = K_p\sin[2\pi(\varphi_j+\Delta\varphi)] + v_{\rm sys} + v_{{\rm bary},j} + \Delta v$$
+
+**Data** (Eq. 2): $D_{ji} = S_{ji}(1+p_{ji}) + n_{ji}$
+
+**Planet signal**, transmission (Eq. 3) and emission (Eq. 4, $v_{\star,j}=v_{\rm sys}+v_{{\rm bary},j}$):
+$$p_{ji} = -W_j\,\delta\!\left(\frac{\lambda_i}{1+v_j/c}\right),\qquad
+p_{ji} = A(\varphi_j)\left(\frac{R_p}{R_\star}\right)^2\frac{F_p(\lambda_i/(1+v_j/c))}{F_\star(\lambda_i/(1+v_{\star,j}/c))}$$
+
+**Time filter** (Eq. 8), one matrix per order, applied to all of its pixels:
+$$\mathbf P=\mathbf U(\mathbf U^\top\boldsymbol\Lambda^2\mathbf U)^{-1}\mathbf U^\top\boldsymbol\Lambda^2,\qquad
+\text{filtered data}=(\mathbf I-\mathbf P)\mathbf D$$
+
+**Model with re-injection and the same filter** (Eq. 10; Line et al. 2021, Gibson et al. 2022):
+$$\mathbf G(\boldsymbol\theta)=(\mathbf I-\mathbf P)[\hat{\mathbf S}\odot\mathbf p(\boldsymbol\theta)]$$
+
+**Likelihood of one row**, with $\beta$ eliminated:
+
+- Eq. 15 (Gibson et al. 2020), an uncertainty for each pixel: $\ln\mathcal L=-\frac N2\ln[\chi^2(\alpha)/\chi^2(0)]$,
+  with $\chi^2(\alpha)=\sum_i(f_i-\alpha g_i)^2/\sigma_i^2$.
+- Eq. 16 (Brogi & Line 2019), equal uncertainties in the row:
+  $\ln\mathcal L=-\frac N2\ln[1+(\alpha^2s_g^2-2\alpha C_{fg})/s_f^2]$, with the cross-correlation
+  $C_{fg}=\frac1N\sum_i f_ig_i$. The same likelihood as Eq. 15 with equal $\sigma_i$.
+- Eq. 17 (Zucker 2003), $\alpha$ also maximised: $\ln\mathcal L=-\frac N2\ln(1-r^2)$. Insensitive to the line depths.
+
+All are 0 for a model without signal. The rows, orders, nights, and instruments add up.
+
+**JWST depths** (Eqs. 20, 21): $\mathbf d=\alpha\mathbf g+\mathbf B\mathbf c+\boldsymbol\epsilon$, with smooth functions of
+wavelength $\mathbf B$ (Legendre polynomials) whose coefficients $\mathbf c$ are integrated out (flat priors). This is
+the same as filtering data and model with
+$$\mathbf F=\mathbf I-\mathbf B(\mathbf B^\top\mathbf C^{-1}\mathbf B)^{-1}\mathbf B^\top\mathbf C^{-1}$$
+See section 8 for the form in the code.
+
+**Broadening**: rotation kernel $\mathcal K_{\rm rot}$ (Gray 2005) and a Gaussian with
+$\sigma^2=\sigma_{\rm inst}^2+\sigma_{\rm wind}^2$, $\sigma_{\rm inst}=c/(2\sqrt{2\ln2}\,\mathcal R)$.
+
+## 4. Decisions
+
+**Frames and velocities**
+- The data stay in the observatory frame; the model is shifted. The data are never interpolated.
+- $v_{\rm sys}$ and $v_{\rm bary}$ are fixed inputs. Fitted: $K_p$ (shared) and `dv_<ins>` (per night/instrument).
+- `dv` is any constant shift left: net wind (negative = blueshift), but also errors of the wavelength calibration,
+  $v_{\rm sys}$, and the ephemeris (~0.9 km/s for $\Delta\varphi=0.001$ at $K_p=150$ km/s). Not automatically a wind.
+- `sigwind` is the *spread* of the wind velocities (broadening), not a wind speed. Largely degenerate with `vrot`.
+- In the observatory frame the stellar lines drift (a few tenths of km/s per night). One or two components remove
+  this: section 6.
+
+**Likelihood keywords** (two different settings)
+- `likelihood={'NRS1': 'crosscorr'}` (argument of `chatak.load`): the likelihood of LR instruments, `'gaussian'`
+  (default) or `'crosscorr'`. Real HR data are not listed there: they always use the cross-correlation likelihood.
+- `bear_settings['likelihood']` (`code='bear-native'`): who computes it, `'chatak'` or `'bear'` (section 5).
+
+**Filter methods for HR data**: `'pca'` (default), `'sysrem'` (weights each pixel by its uncertainty), `'basis'` (the
+user gives $\mathbf U$, i.e. components calculated outside chatak, e.g. to reproduce a published analysis). Everything
+after $\mathbf U$ is the same.
+
+**Masking** (`night.mask`): whole pixels (all exposures) left out of the filter and the likelihood: deep telluric lines
+(mean flux below `min_transmission` of the continuum), NaNs, optionally order edges. No flux is changed.
+
+**Line scale** $\alpha$ (`linescale_<ins>`; the name `alpha` is taken by the power-law temperature profile)
+- HR: sampled, as BeAR's paper recommends for emission; log-uniform 0.01–100 is added by default, with a message, if
+  the user gives no prior. (BeAR's example file uses 0.1–10.) Degenerate with the temperature gradient (correlation 0.98
+  in the paper); joint fits with JWST help.
+- JWST `'crosscorr'`: 1, unless a prior is given.
+
+**Input data (HR)**: extracted, wavelength-calibrated spectra, (orders, exposures, pixels), in the observatory frame,
+with star, tellurics and throughput still in. Not stitched, averaged, resampled, telluric-corrected, or PCA-cleaned.
+Normalised or not (chatak divides each spectrum by its median). Uncertainties optional (Eq. 15 with, Eq. 16 without).
+Also phases (or times, $T_0$, period), $v_{\rm bary}$, $v_{\rm sys}$, resolving power, and $W_j$ for transits.
+Wavelengths in vacuum (a converter from air is planned).
+
+**HR vs JWST as 'crosscorr'**
+
+| | HR data | JWST |
+|---|---|---|
+| Data | time series of spectra | one spectrum of depths |
+| Filter along | time | wavelength |
+| Removes | star and tellurics | continuum |
+| Compared with | filtered planet signal of every exposure | filtered depth spectrum |
+
+**Validation**: emission first (WASP-77 A b, IGRINS; example data in BeAR). No retrievals on the laptop: Python scripts
+with LSF job files (tests/cluster).
+
+## 5. HR with `code='bear-native'`: two ways to compute the likelihood
+
+As for the LR data, with `bear_settings['likelihood']`:
+
+| | `'bear'` | `'chatak'` |
+|---|---|---|
+| Spectrum | GPU | GPU |
+| HR likelihood | GPU (BeAR) | CPU (chatak) |
+| Time per call, free chemistry | ~4 ms (BeAR paper, RTX 5080) | ~30–80 ms (estimate, not measured) |
+| Clouds in the HR spectrum | no | yes |
+| Transit weights | yes, through `#model_scale` | yes |
+| `dv` per data set | no (one set for all HR data) | yes |
+| JWST `'crosscorr'` | no | yes |
+| Model resolution | separate for LR and HR | one for all data |
+
+- `'bear'` is the faster one, `'chatak'` the more flexible one. `'chatak'` is probably not much faster than
+  `code='bear'` (both: spectrum on the GPU, likelihood on the CPU).
+- With `'bear'`, cloud priors must raise an error: BeAR would leave the clouds out of the HR part without a message.
+- FastChem in direct mode takes ~125 ms per call, so the choice matters less there.
+- Not for now: one BeAR retrieval object per HR data set (separate velocities with `'bear'`).
+
+## 6. Checks done so far
+
+- **Stellar drift** (toy simulation, 0.4 km/s, no noise): largest residual 12,700 ppm with the mean removed, 450 with
+  one component, 4 with two. Observatory frame vs stellar frame: 125 vs 155 ppm rms (4 components), 10 vs 48 (6).
+- **Speed of the HR likelihood** (50 orders × 80 exposures × 2000 pixels, one laptop core; shift + filter +
+  likelihood): 42 ms (numpy), 24 ms (numba), same result. Broadening: 2.7 ms. Cluster cores are ~2.5 times slower.
+- **BeAR's paper**: 3.9 ms per likelihood incl. the forward model (WASP-77 A b, RTX 5080), 680 ms on 16 CPU cores.
+- **The basis in `WASP-77Ab_IGRINS_em.dat`** is the first 4 left singular vectors of the raw flux of each order,
+  without subtracting the mean (checked for 3 of the 44 orders; so the first one is nearly constant).
+
+## 7. BeAR's HR code: facts for stages 3 and 5 (read in the source)
+
+- HR data are only loaded by the folder constructor, `bear.Retrieval(bear.Config(folder))`: `retrieval.toml`
+  (`spectral_resolution_highres`), `forward_model.toml`, `priors.config`, `observations.list`
+  (`<file> high_resolution`). chatak must write these files. The in-memory constructor used now does not load HR data.
+- HR forward models: transmission and `phase_curve` (dayside emission) only.
+- The HR grid is built without clouds (`transmission_init.cpp`, `phase_curve_init.cpp`).
+- `computeModel(parameters, True)` returns the spectrum on the ordinary grid, clouds included: this is what the
+  `'chatak'` option can use. For occultations it is $F_p/F_\star$, not the two fluxes. Eq. 4 shifts them
+  separately, so chatak has to multiply by the stellar flux again.
+- One set of HR parameters: `kp`, `vsys`, `dphi` (offsets from `#kp_ref`, `#vsys_ref`), `alpha`; module
+  `velocity_broadening` (`vsini`, `epsilon`, `v_wind`, `sigma_inst`).
+- `alpha` prior: sampled (Eq. 16); without it, Eq. 17. With uncertainties in the file, Eq. 15.
+- All exposures have the same transit weight. chatak can give $W_j\hat S_{ji}$ as `#model_scale`, with
+  `#reinject_model 0`.
+- After $(\mathbf I-\mathbf P)$, BeAR also subtracts a quadratic polynomial in pixel from each exposure, of data and
+  model. chatak needs the same option for the comparison in stage 5.
+- BeAR adds the column of ones to $\mathbf U$ itself.
+- Barycentric velocities are 0 if absent from the file. File wavelengths are in nm.
+- `highres_stellar_smooth_sigma` (200 in the example) is in pixels of the model grid.
+- Example data `~/BeAR/WASP-77Ab_highres/`: raw IGRINS fluxes, 44 orders × 79 exposures × 1848 pixels, 4 basis vectors
+  per order, phases 0.325–0.470, $\mathcal R=45{,}000$, no barycentric velocities, no uncertainties.
+- GPU memory at HR: ~1–2 GB per species and process over H + K (estimate).
+
+## 8. Stage 1: `'crosscorr'` for low-resolution depths
+
+```python
+data = chatak.load(wavelength=..., depth=..., depth_err=..., mode='transmission', priors=priors, pout=...,
+                   likelihood={'NRS1': 'crosscorr', 'NRS2': 'crosscorr'},      # others: 'gaussian'
+                   crosscorr_settings={'degree': 2, 'breaks': None, 'noise_scale': 'free'})
+```
+
+The code is in `chatak/crosscorr.py` (`ContinuumFilter`). With $\nu=N-n_c$ (data points minus continuum coefficients) and
+$\chi^2(\alpha)=\sum_i[\mathbf F(\mathbf d-\alpha\mathbf g)]_i^2/\sigma_i^2$:
+
+| `noise_scale` | $\ln\mathcal L$ | Meaning |
+|---|---|---|
+| `'free'` (default) | $-\frac\nu2\ln[\chi^2(\alpha)/\chi^2(0)]$ | noise scale $\beta$ integrated out (prior $1/\beta$) |
+| `'fixed'` | $-\frac12[\chi^2(\alpha)-\chi^2(0)]$ | uncertainties taken as they are |
+
+- `'free'` is Eq. 15, or Eq. 16 for equal uncertainties, with $\nu$ instead of $N$. `'fixed'` is the ordinary Gaussian
+  likelihood with the continuum as linear regressors with very wide priors.
+- Both are 0 for a featureless model. So $\ln Z$ is relative to a featureless spectrum, and **cannot be compared with the
+  $\ln Z$ of a `'gaussian'` fit** of the same data.
+- `degree`: of the Legendre polynomials (default 2). `breaks`: wavelengths where a new polynomial starts (one
+  polynomial per instrument otherwise). The settings can be one dict for all, or `{ins: dict}`.
+- Not allowed for these instruments (error): `offset_<ins>`, `sigma_w_<ins>`, GPs, and
+  `bear_settings['likelihood'] = 'bear'`. Linear and non-linear models are allowed; a warning is given for linear
+  regressors that the filter removes completely.
+- `linescale` or `linescale_<ins>` prior: multiplies the atmospheric spectrum (1 without a prior).
+- The best-fitting continuum is part of the model (`model_spec[ins]['continuum']`, included in `'deterministic'`), so
+  residuals, plots, `evaluate`, and `check_sampling` all refer to the filtered spectra. The full-model plot has a
+  "Continuum" component.
+- Works with `code='petit'`, `'bear'`, and `'bear-native'` (`'chatak'` likelihood); tested with spectra of the two BeAR
+  codes (CPU), not yet with a petitRADTRANS spectrum or on the GPU. Saved in `setup.txt`; runs saved
+  before this option are restored as `'gaussian'`.
+- Prior names are now recognised as line species by `line-` instead of `line`, because of `linescale`.
+
+**Checks (laptop)**
+- tests/test_crosscorr.py (30 tests; ignored by git like the other `test*.py`): $\mathbf F$ against its definition, both
+  likelihoods against numerical marginalisation, Eq. 16, save/restore, errors.
+- `python tests/Retrieval_crosscorr_injection.py --check`: `'fixed'` and the equivalent regressor fit agree to 1e-11 in
+  $\Delta\ln\mathcal L$ with BeAR spectra (`'bear'` and `'bear-native'`).
+- `'gaussian'` results are bit-for-bit the same as before the change (`'bear'`, `'bear-native'`, R = 3000).
+- Toy fit without an atmosphere (true amplitude 200, continuum systematics): gaussian 4 ± 3, crosscorr 202 ± 8, fixed
+  202 ± 8, regressors 203 ± 8 (67 s instead of 3 s for `'fixed'`, because of its 6 extra parameters).
+- Model resolution of the cluster test (`check_sampling` at the injected values, R = 100,000 against 200,000): estimated
+  bias of at most 0.09 sigma (gaussian) and 0.28 sigma (crosscorr).
+- The same calculation gives a linear forecast of the uncertainties without systematics (gaussian with an NRS2 offset /
+  crosscorr): log H2O 0.34 / 0.41, CO2 0.36 / 0.40, CH4 0.25 / 0.32, CO 0.48 / 0.68, T 48 / 49 K, rprs 0.0003 / 0.003.
+
+**Cluster**: `bsub < cluster/submit_crosscorr_retrievals_gpu.lsf` from tests/ (6 injection retrievals), then
+`python Retrieval_crosscorr_injection.py --compare`. Results: not run yet.
+
+## 9. Plan
+
+| Stage | Content | Status |
+|---|---|---|
+| 1 | `'crosscorr'` likelihood for LR (JWST) depths | implemented 2026-12-27; cluster retrievals to be run |
+| 2 | `HighResData` container: masking, PCA/SysRem/basis, projection, save/restore | |
+| 3 | HR model and likelihood in chatak (numpy reference, then numba), `generate_highres_models()` | |
+| 4 | Joint and HR-only fits with `code='bear'` and `'petit'`; LR results must not change | |
+| 5 | HR in `bear-native` with both likelihood options; checked against each other and `code='bear'` | |
+| 6 | Validation on the cluster: WASP-77 A b emission, injection tests, model resolution | |
+| 7 | Diagnostics and plots: $K_p$–$\Delta v$ maps, trails, dependence on the number of components | |
+| Later | smearing within exposures, JWST time series as HR data | |
+
+**Planned interface (stages 2–4)**
+
+```python
+night = chatak.HighResData(wavelength, flux, flux_err, phase=phase, v_bary=vbary, v_sys=1.68,
+                           resolving_power=45000, mode='occultations')
+night.mask(min_transmission=0.3)
+night.filter(method='pca', n_components=4)
+data = chatak.load(..., highres={'IGRINS': night}, likelihood={'NRS1': 'crosscorr'}, code='bear')
+```
+
+Priors: `Kp`, `dv_IGRINS`, `linescale_IGRINS`, `vrot`, `sigwind`.
+
+`data.generate_forward_models()` keeps returning the 1D spectrum. `data.generate_highres_models()['IGRINS']` will give:
+
+| Output | Shape | Content |
+|---|---|---|
+| `spectrum` | 1D | planet spectrum after broadening, in its rest frame |
+| `planet` | orders × exposures × pixels | $p_{ji}$ |
+| `timeseries` | same | $\hat S_{ji}(1+p_{ji})$ (needs data, or a star × telluric model) |
+| `filtered` | same | $\mathbf G$ |
+
+**Points to remember in the code**
+- Prior names are split at `_`, so base names must not contain underscores.
+- `load._atmosphere_priors` must leave out the new HR and likelihood priors, or instruments stop sharing a spectrum.
+- `fit.loglike` assumes `data.wavelength` is not None (HR-only fits).
+
+## 10. References
+
+Brogi & Line 2019, AJ 157, 114; Gibson et al. 2020, MNRAS 493, 2215; Gibson et al. 2022, MNRAS 512, 4618; Gray 2005;
+Line et al. 2021, Nature 598, 580; Tamuz et al. 2005, MNRAS 356, 1466 (SysRem); Zucker 2003, MNRAS 342, 1291; BeAR:
+arXiv:2611.08489.
