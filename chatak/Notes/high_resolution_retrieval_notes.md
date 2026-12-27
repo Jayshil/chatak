@@ -4,8 +4,8 @@ Goal: retrievals on ground-based high-resolution (HR) spectra with a cross-corre
 (arXiv:2611.08489); joint HR + low-resolution (LR) fits; and, for some data sets, low-resolution JWST spectra fitted
 with the same kind of likelihood instead of the standard one.
 
-Status (2026-12-27): plan approved; stage 1 implemented, its cluster retrievals are still to be run (section 9 has the
-state of each stage).
+Status (2026-12-27): plan approved; stages 1 and 2 implemented; the cluster retrievals of stage 1 are still to
+be run (section 9 has the state of each stage).
 
 A longer explanation with figures (private page, equation numbers below refer to it):
 https://claude.ai/artifact/97q2xk44xfLDCHSTLB9C9H
@@ -112,7 +112,7 @@ after $\mathbf U$ is the same.
 with star, tellurics and throughput still in. Not stitched, averaged, resampled, telluric-corrected, or PCA-cleaned.
 Normalised or not (chatak divides each spectrum by its median). Uncertainties optional (Eq. 15 with, Eq. 16 without).
 Also phases (or times, $T_0$, period), $v_{\rm bary}$, $v_{\rm sys}$, resolving power, and $W_j$ for transits.
-Wavelengths in vacuum (a converter from air is planned).
+Wavelengths in vacuum or air.
 
 **HR vs JWST as 'crosscorr'**
 
@@ -211,12 +211,15 @@ $\chi^2(\alpha)=\sum_i[\mathbf F(\mathbf d-\alpha\mathbf g)]_i^2/\sigma_i^2$:
   residuals, plots, `evaluate`, and `check_sampling` all refer to the filtered spectra. The full-model plot has a
   "Continuum" component.
 - Works with `code='petit'`, `'bear'`, and `'bear-native'` (`'chatak'` likelihood); tested with spectra of the two BeAR
-  codes (CPU), not yet with a petitRADTRANS spectrum or on the GPU. Saved in `setup.txt`; runs saved
+  codes and petitRADTRANS (c-k), on the CPU, not yet on the GPU. Saved in `setup.txt`; runs saved
   before this option are restored as `'gaussian'`.
+- Fixed at the same time: `model_spec[ins]['LM']` was only the last linear regressor, not their sum (wrong detrended data
+  and component plots with several regressors; the likelihood was right). Plot caches of such runs (`plot_models_*.pkl` in
+  the output folder) have to be deleted to get correct plots.
 - Prior names are now recognised as line species by `line-` instead of `line`, because of `linescale`.
 
 **Checks (laptop)**
-- tests/test_crosscorr.py (30 tests; ignored by git like the other `test*.py`): $\mathbf F$ against its definition, both
+- tests/test_crosscorr.py (31 tests; ignored by git like the other `test*.py`): $\mathbf F$ against its definition, both
   likelihoods against numerical marginalisation, Eq. 16, save/restore, errors.
 - `python tests/Retrieval_crosscorr_injection.py --check`: `'fixed'` and the equivalent regressor fit agree to 1e-11 in
   $\Delta\ln\mathcal L$ with BeAR spectra (`'bear'` and `'bear-native'`).
@@ -228,15 +231,50 @@ $\chi^2(\alpha)=\sum_i[\mathbf F(\mathbf d-\alpha\mathbf g)]_i^2/\sigma_i^2$:
 - The same calculation gives a linear forecast of the uncertainties without systematics (gaussian with an NRS2 offset /
   crosscorr): log H2O 0.34 / 0.41, CO2 0.36 / 0.40, CH4 0.25 / 0.32, CO 0.48 / 0.68, T 48 / 49 K, rprs 0.0003 / 0.003.
 
-**Cluster**: `bsub < cluster/submit_crosscorr_retrievals_gpu.lsf` from tests/ (6 injection retrievals), then
+**Cluster**, from tests/: `bsub < cluster/submit_crosscorr_retrievals_gpu.lsf` (6 injection retrievals, bear-native,
+GPU) and `bsub < cluster/submit_crosscorr_retrievals_petit.lsf` (4, petitRADTRANS, CPU), then
 `python Retrieval_crosscorr_injection.py --compare`. Results: not run yet.
+
+## 8b. Stage 2: high-resolution data container
+
+The code is in `chatak/highres.py` (`chatak.HighResData`).
+
+```python
+night = chatak.HighResData(wavelength, flux, flux_err, phase=phase, v_sys=1.68, barycentric_correction=berv,
+                           resolving_power=45000, mode='occultations')
+night.mask(min_transmission=0.3, edges=20, outliers=10)
+night.filter(method='pca', n_components=4)
+night.save('igrins_night1.npz')         # restore with chatak.HighResData.load(...)
+G = night.process(p)                    # the planet signal p after re-injection and the same filter (Eq. 10)
+```
+
+- **Sign of the barycentric velocity.** Eq. 1 (and BeAR) *add* $v_{\rm bary}$: an object at rest is observed at
+  $+v_{\rm bary}$. Pipelines and astropy give the *correction*, with the opposite sign. So there are two arguments, `v_bary`
+  and `barycentric_correction` (= $-v_{\rm bary}$), and exactly one must be given (`v_bary=0` if already corrected).
+- Input: micron, vacuum (or `wavelength_medium='air'`, converted with Ciddor 1996); arrays, or lists for orders of
+  different lengths. Transmission needs `transit_weight` ($W_j$). Pixels with a NaN in any exposure are not used.
+- `HighResData.from_bear_file(path, mode=...)` reads BeAR's format, with its time patterns (`file_basis`).
+- `mask`: masks add up; a new mask removes the filter. The continuum for `min_transmission` is a polynomial through the
+  upper envelope of the mean spectrum: not reliable where tellurics leave no continuum (mask such orders).
+- `filter`: `'pca'`, `'sysrem'` (needs `flux_err`), `'basis'`. `n_components` can differ between orders. A constant is always
+  removed too. `row_degree`: polynomial in pixel subtracted from each filtered spectrum (0: mean; BeAR: 2).
+- **Outliers.** One bad pixel in one exposure can take a whole principal component, which then removes that exposure
+  (planet included). In the WASP-77 A b data this happens in 2 of 44 orders (order 4, exposure 38: 97%; order 26,
+  exposure 8: 99%), also with BeAR's own patterns. `mask(outliers=10)` avoids most of it, and `filter` warns above 80%.
+
+**Checks** (tests/test_highres_data.py, 41 tests, with a simulated transit; tests/Check_highres_data.py, real data)
+- WASP-77 A b: chatak's PCA of the raw fluxes gives the file's patterns in all 44 orders (`subtract_mean=False`,
+  `normalise=False`), and the filtered data are those of BeAR's steps to 1e-8 of the rms.
+- Simulation without noise: `process(p)` is what the filter leaves of the planet, to 2% (rms).
+- Simulation with noise (6 nights, PCA and SysRem): line scale consistent with 1, residuals at the noise level.
+- Speed for 44 orders x 79 exposures x 1848 pixels: filter 0.35 s (once); `process` 0.07 s (numpy, not optimised).
 
 ## 9. Plan
 
 | Stage | Content | Status |
 |---|---|---|
 | 1 | `'crosscorr'` likelihood for LR (JWST) depths | implemented 2026-12-27; cluster retrievals to be run |
-| 2 | `HighResData` container: masking, PCA/SysRem/basis, projection, save/restore | |
+| 2 | `HighResData` container: masking, PCA/SysRem/basis, projection, save/restore | implemented 2026-12-27 |
 | 3 | HR model and likelihood in chatak (numpy reference, then numba), `generate_highres_models()` | |
 | 4 | Joint and HR-only fits with `code='bear'` and `'petit'`; LR results must not change | |
 | 5 | HR in `bear-native` with both likelihood options; checked against each other and `code='bear'` | |
@@ -244,13 +282,10 @@ $\chi^2(\alpha)=\sum_i[\mathbf F(\mathbf d-\alpha\mathbf g)]_i^2/\sigma_i^2$:
 | 7 | Diagnostics and plots: $K_p$–$\Delta v$ maps, trails, dependence on the number of components | |
 | Later | smearing within exposures, JWST time series as HR data | |
 
-**Planned interface (stages 2–4)**
+**Planned interface (stages 3–4)**
 
 ```python
-night = chatak.HighResData(wavelength, flux, flux_err, phase=phase, v_bary=vbary, v_sys=1.68,
-                           resolving_power=45000, mode='occultations')
-night.mask(min_transmission=0.3)
-night.filter(method='pca', n_components=4)
+night = chatak.HighResData(...)         # section 8b
 data = chatak.load(..., highres={'IGRINS': night}, likelihood={'NRS1': 'crosscorr'}, code='bear')
 ```
 

@@ -14,7 +14,9 @@ conda activate /work2/lbuc/japa/env/prtest/
 export BEAR_PATH=$HOME/BeAR                              # BeAR (python/lib/bear*.so), see setup_bear.sh
 export BEAR_MOLECULE_PATH=/work3/lukfe/Molecules         # molecular opacities (<isotopologue>_<line list> folders)
 export BEAR_CIA_PATH=/work3/lukfe/CIA                    # CIA opacities (folders H2-H2, H2-He)
-export BEAR_OPACITY_FOLDERS="CH4=12C-1H4_HITEMP2020"     # choice where several folders hold the same species
+# Choice where several folders hold the same species (species=folder, comma-separated). CO: ExoMol's 4thplus (infrared and
+# UV lines); 12C-16O_Li2015 has irregular pressure nodes, which BeAR interpolates wrongly on the GPU.
+export BEAR_OPACITY_FOLDERS="CH4=12C-1H4_HITEMP2020,CO=12C-16O_4thplus"
 export BEAR_STELLAR_GRID=$HOME/BeAR_stellar_grid         # PHOENIX grid in BeAR's format, see setup_bear.sh
 export FASTCHEM_INPUT_PATH=$HOME/FastChem/input          # FastChem's input/ folder, see setup_fastchem.sh
 

@@ -329,6 +329,10 @@ the retrieval against a higher-resolution model.
 - Implemented (2026-12-10, user's choice: a warning, not an error): bear_model.read_filelist returns 'regular' (same
   pressure nodes at all temperatures); with use_gpu, BeARSpectralModel._check_opacity_data warns once per irregular
   folder (code='bear' and 'bear-native').
+- **CO since 2026-12-27:** the cluster also has 12C-16O_4thplus (ExoMol LXX, Tao et al. 2026: infrared X-X and UV A-X
+  lines, ExoMol's recommended CO list) and 12C-16O_HITEMP2019. tests/cluster/bear_env.sh now chooses 4thplus for all
+  BeAR jobs, to avoid the irregular Li2015 grid (no warning about CO in the job output = regular grid). All results in
+  this note up to 2026-12-14 used Li2015: do not resume those runs or reuse their synthetic data with the new CO.
 
 **Injection retrievals, free case** (GPU, truth bear-native, R = 2000): all parameters within 1.2 sigma for both
 routes; lnZ -2146.66 (route M) and -2146.64 (route L). Run time with 8 processes on one V100 (MPS): 314 s (route M) and

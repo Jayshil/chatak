@@ -1,0 +1,54 @@
+#!/bin/bash
+# Injection-recovery retrievals with the cross-correlation likelihood of low-resolution depths and petitRADTRANS, on CPUs
+# (tests/Retrieval_crosscorr_injection.py, code='petit'): synthetic NIRSpec G395H-like transmission spectra (NRS1 and
+# NRS2), computed and retrieved with petitRADTRANS' correlated-k tables (R = 1000). One sampler process per core (-n).
+#
+# Configurations (see the expected results in the Python script):
+#     1 gaussian, no systematics          2 crosscorr, no systematics
+#     3 gaussian, systematics             4 crosscorr, systematics
+#
+# Run time: about 1-5 hours per job (estimated from the earlier petitRADTRANS retrievals on this cluster: 0.4-0.7 s per
+# likelihood and core). To keep it short, static nested sampling with 300 live points is used, which gives ~2000
+# independent samples: enough for this test. The script's default (dynamic, 500 live points) needs ~3 times more calls.
+#
+# Submit from the repository's tests/ folder (edit the queue and environment lines first):
+#     bsub < cluster/submit_crosscorr_retrievals_petit.lsf
+#     bsub -J "chatak-crosscorr-petit[4]" < cluster/submit_crosscorr_retrievals_petit.lsf
+# When they are finished, print a table of all results with:
+#     python Retrieval_crosscorr_injection.py --compare
+# A job resumes from its checkpoint if one exists; to start from scratch: RESTART=1 bsub < ...
+#
+#BSUB -J "chatak-crosscorr-petit[1-4]"
+#BSUB -q hpc
+#BSUB -n 32
+#BSUB -R "span[hosts=1]"
+#BSUB -R "rusage[mem=4GB]"
+#BSUB -W 24:00
+#BSUB -o chatak-crosscorr-petit_%J_%I.out
+#BSUB -e chatak-crosscorr-petit_%J_%I.err
+
+set -eo pipefail
+
+# ---- Environment (edit) ----
+source ~/miniforge3/bin/activate
+conda activate /work2/lbuc/japa/env/prtest/
+
+# One sampler process per core: keep numpy single-threaded inside each process.
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+
+CONFIGS=(
+    "--likelihood gaussian"
+    "--likelihood crosscorr"
+    "--likelihood gaussian --systematics"
+    "--likelihood crosscorr --systematics"
+)
+INDEX="${LSB_JOBINDEX:-1}"
+CONFIG="${CONFIGS[$((INDEX - 1))]}"
+EXTRA=""
+if [ "${RESTART:-0}" = "1" ]; then EXTRA="--restart"; fi
+NCORES="${LSB_DJOB_NUMPROC:-1}"
+
+echo "Host: $(hostname); configuration $INDEX: $CONFIG; cores: $NCORES"
+CMD="python -u /work2/lbuc/japa/Codes/chatak/tests/Retrieval_crosscorr_injection.py --code petit --sampler dynesty --nlive 300 $CONFIG --nthreads $NCORES $EXTRA"
+echo "Running: $CMD"
+$CMD

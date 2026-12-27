@@ -6,6 +6,7 @@ except ImportError:
 
 from .chatak import load, fit, model
 from . import utils, composition, plots
+from .highres import HighResData
 from .plots import ForwardPlots, RetrievalPlots
 
-__all__ = ['load', 'fit', 'model', 'utils', 'composition', 'plots', 'ForwardPlots', 'RetrievalPlots']
+__all__ = ['load', 'fit', 'model', 'HighResData', 'utils', 'composition', 'plots', 'ForwardPlots', 'RetrievalPlots']

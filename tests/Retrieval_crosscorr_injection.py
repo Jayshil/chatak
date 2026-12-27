@@ -1,6 +1,7 @@
 """Injection-recovery tests of the cross-correlation likelihood of low-resolution depths (likelihood='crosscorr' in
-chatak.load; see chatak/crosscorr.py), with BeAR. The retrievals are meant to run on a cluster: see
-cluster/submit_crosscorr_retrievals_gpu.lsf.
+chatak.load; see chatak/crosscorr.py), with BeAR or petitRADTRANS. The retrievals are meant to run on a cluster: see
+cluster/submit_crosscorr_retrievals_gpu.lsf (BeAR, GPU) and cluster/submit_crosscorr_retrievals_petit.lsf (petitRADTRANS,
+CPU).
 
 A synthetic transmission spectrum like that of NIRSpec G395H (two detectors, NRS1 and NRS2, bins at R = 1350) is computed
 at --truth-resolution, noise is added, and it is retrieved at --resolution with one of these likelihoods (--likelihood):
@@ -18,6 +19,9 @@ Expected results:
     - the 'crosscorr' posteriors are the same with and without --systematics, and wider than those of 'gaussian' without
       them: rprs in particular is mostly set by the depth level, which they do not use.
 
+--code petit uses petitRADTRANS' correlated-k tables (R = 1000) for both the synthetic data and the retrieval (the two
+resolutions are not used), with wider bins (R = 400) and the same signal-to-noise ratio per wavelength interval.
+
 Other modes:
     --check      no retrieval: compares the likelihoods with each other at a few parameter values and times them
     --compare    table of the results of all finished retrievals (Analysis/Crosscorr_*/)
@@ -25,9 +29,10 @@ Other modes:
 Examples:
     python Retrieval_crosscorr_injection.py --check --resolution 20000 --truth-resolution 40000
     python Retrieval_crosscorr_injection.py --likelihood crosscorr --systematics --gpu
+    python Retrieval_crosscorr_injection.py --code petit --likelihood crosscorr --systematics
     python Retrieval_crosscorr_injection.py --compare
 
-Environment: BEAR_PATH and BEAR_OPACITY_PATH (or BEAR_MOLECULE_PATH, BEAR_CIA_PATH), see cluster/bear_env.sh.
+Environment (BeAR): BEAR_PATH and BEAR_OPACITY_PATH (or BEAR_MOLECULE_PATH, BEAR_CIA_PATH), see cluster/bear_env.sh.
 """
 import argparse
 import gc
@@ -50,6 +55,7 @@ TRUTHS = {'line-logH2O': -3.0, 'line-logCO2': -4.5, 'line-logCH4': -5.0, 'line-l
 FIXED = {'refP': 1e-2, 'mp': 60., 'rst': 0.75}
 DETECTORS = {'NRS1': (2.87, 3.72), 'NRS2': (3.82, 5.14)}
 BIN_RESOLUTION, ERROR = 1350., 60.              # data bins, and their uncertainties (ppm)
+PETIT_BIN_RESOLUTION = 400.                     # data bins with --code petit (correlated-k tables at R = 1000)
 DEGREE = 2                                      # continuum polynomials (one per detector)
 
 
@@ -57,7 +63,7 @@ def parse_args():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--likelihood', choices=LIKELIHOODS, default='crosscorr')
     parser.add_argument('--systematics', action='store_true', help='add continuum systematics to the data')
-    parser.add_argument('--code', choices=['bear', 'bear-native'], default='bear-native')
+    parser.add_argument('--code', choices=['bear', 'bear-native', 'petit'], default='bear-native')
     parser.add_argument('--gpu', action='store_true', help='BeAR on the GPU (with nthreads > 1: needs MPS)')
     parser.add_argument('--resolution', type=int, default=100000, help='BeAR resolving power of the retrieval')
     parser.add_argument('--truth-resolution', type=int, default=200000, help='BeAR resolving power of the synthetic data')
@@ -69,19 +75,24 @@ def parse_args():
     parser.add_argument('--restart', action='store_true', help='ignore an existing checkpoint')
     parser.add_argument('--check', action='store_true', help='compare the likelihoods at a few points; no retrieval')
     parser.add_argument('--compare', action='store_true', help='table of the finished retrievals')
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.code == 'petit' and args.gpu:
+        parser.error('petitRADTRANS runs on the CPU: use --code petit without --gpu.')
+    return args
 
 
 def tag(args):
+    if args.code == 'petit':
+        return f"{args.likelihood}_{'systematics' if args.systematics else 'clean'}_petit"
     return ( f"{args.likelihood}_{'systematics' if args.systematics else 'clean'}_R{args.truth_resolution}-{args.resolution}"
              + ( '_native' if args.code == 'bear-native' else '' ) + ( '_gpu' if args.gpu else '' ) )
 
 
-def data_grid():
-    wav = {}
+def data_grid(code):
+    wav, R = {}, PETIT_BIN_RESOLUTION if code == 'petit' else BIN_RESOLUTION
     for ins, (lo, hi) in DETECTORS.items():
-        wav[ins] = np.geomspace(lo, hi, int(np.log(hi / lo) * BIN_RESOLUTION) + 1)
-    return wav, { ins: np.full(w.size, ERROR) for ins, w in wav.items() }
+        wav[ins] = np.geomspace(lo, hi, int(np.log(hi / lo) * R) + 1)
+    return wav, { ins: np.full(w.size, ERROR * np.sqrt(R / BIN_RESOLUTION)) for ins, w in wav.items() }
 
 
 def scaled(ins, wavelength):
@@ -117,7 +128,11 @@ def build_priors(likelihood, fixed=False):
 
 def make_data(args, likelihood, wav, dep, err, pout, resolution, fixed=False):
     from chatak import load
-    opacities, has_cia = opacity_settings()
+    if args.code == 'petit':
+        code, has_cia = dict(code='petit', petit_vmr=True, resolution='c-k'), True
+    else:
+        opacities, has_cia = opacity_settings()
+        code = dict(code=args.code, resolution=resolution, bear_settings=dict(opacities, use_gpu=args.gpu))
     settings = {}
     if likelihood.startswith('crosscorr'):
         settings = dict(likelihood='crosscorr',
@@ -126,14 +141,13 @@ def make_data(args, likelihood, wav, dep, err, pout, resolution, fixed=False):
         settings = dict(LM_regressors=regressors(wav))
     return load(wavelength=wav, depth=dep, depth_err=err, priors=build_priors(likelihood, fixed), pout=pout,
                 mode='transmission', pressure_range=[-6, 2], filling_species={'H2': 0.5, 'He': 0.085114},
-                cia=['H2--H2', 'H2--He'] if has_cia else [], rayleigh_species=['H2', 'He'], code=args.code,
-                resolution=resolution, bear_settings=dict(opacities, use_gpu=args.gpu), **settings)
+                cia=['H2--H2', 'H2--He'] if has_cia else [], rayleigh_species=['H2', 'He'], **code, **settings)
 
 
 def synthetic_data(args, out):
     ## The same noise for all configurations (seed), so that their results can be compared directly.
     from chatak import model
-    wav, err = data_grid()
+    wav, err = data_grid(args.code)
     files = { ins: os.path.join(out, f'synthetic_{ins}.txt') for ins in wav }
     if all(os.path.exists(f) for f in files.values()):
         return wav, { ins: np.loadtxt(files[ins], usecols=1) for ins in wav }, err
