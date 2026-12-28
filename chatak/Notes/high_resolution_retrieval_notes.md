@@ -321,6 +321,43 @@ $\ln\mathcal L$ changes by 9 to 15).
 - The scatter of 1.6 (ideal: 1) points to correlated residuals in the real data, which the noise scale does not describe
   (part of it may be wings of the planet's own signal): uncertainties from real data may be too small.
 
+## 8d. Stage 4: fits with high-resolution data
+
+```python
+data = chatak.load(wavelength, depth, depth_err, ..., highres={'IGRINS': night}, code='bear')     # joint fit
+data = chatak.load(priors=priors, pout=..., highres={'IGRINS': night}, code='petit')              # high-resolution data alone
+res = data.fit(...)
+out = res.model.generate_highres_models()       # at the posterior medians, or for given parameter values
+```
+
+$\ln\mathcal L_{\rm total}=\ln\mathcal L_{\rm LR}+\sum\ln\mathcal L_{\rm HR}$, with the likelihoods of sections 8 and 8c. The atmosphere is the same,
+unless its priors name data sets (`isotemp_IGRINS`).
+
+- `data.instruments` are the LR data only, `data.highres_instruments` the HR data sets. An HR data set needs no `mode` (it has
+  its own; transmission and eclipse data can be combined, then give `mode` as a dict of the LR instruments).
+- **Resolution of the HR model**: 250,000 (`'bear'`) or `'lbl'` with `lbl_line_sampling=4` (`'petit'`). In joint fits, one
+  `resolution` for all means the LR instruments; `{'NRS1': 100000, 'IGRINS': 500000}` sets both. `lbl_line_sampling` is one number for
+  all instruments (LR instruments with `'lbl'` also get 4 by default in a joint fit).
+- **Priors** of `Kp`, `dv`, `vrot`, `sigwind` must have bounds or be normal (10 sigma are used): they set the wavelength range.
+- **Line scale**: `linescale_<ins>` log-uniform from 0.01 to 100 is added, with a message, for HR data without a line scale
+  prior. A fixed prior of 1 switches it off. A prior `linescale` without a name applies to all HR data and all
+  `'crosscorr'` instruments together.
+- Data sets with the same atmosphere and resolution share one spectrum (as before; with `'petit'` if their ranges overlap).
+- HR spectra are only computed for the likelihood, not for plots or `evaluate`.
+- **Saved in the output folder**: `highres_<ins>.npz` (data, mask, filter; 49 MB for WASP-77 A b); `highres_settings` and
+  `highres_resolution` in setup.txt. `load(pin=...)` restores them. A `phase_function` given as a function is saved as its values.
+- Not for HR data: `evaluate`, `opacity_contributions`, `check_sampling` (it compares the binned spectra of the LR data).
+- `code='bear-native'`: stage 5.
+
+**Checks** (tests/test_highres_fit.py; tests/Check_highres_fit.py)
+- Joint $\ln\mathcal L$ = that of a separate LR run + that of each night; restored runs give identical values (both codes).
+- LR likelihoods and spectra without HR data are identical to those before stage 4.
+- Short sampler runs (15 iterations), also with two processes. No complete retrieval yet: stage 6, on the cluster.
+- WASP-77 A b with a simulated LR eclipse spectrum: time per joint likelihood on one laptop core 1.8 s (`'petit'`) and 2.9 s
+  (`'bear'`, CPU), of which 1.6 s and 2.6 s are the HR spectrum and 0.05 s the HR likelihood. The time of the spectrum decides.
+- The HR likelihood depends slightly on the first wavelength of the pRT model (every 4th opacity point is used): 0.05 in
+  $\ln\mathcal L$ in the simulated nights.
+
 ## 9. Plan
 
 | Stage | Content | Status |
@@ -328,25 +365,17 @@ $\ln\mathcal L$ changes by 9 to 15).
 | 1 | `'crosscorr'` likelihood for LR (JWST) depths | implemented 2026-12-27; cluster retrievals to be run |
 | 2 | `HighResData` container: masking, PCA/SysRem/basis, projection, save/restore | implemented 2026-12-27 |
 | 3 | HR model and likelihood in chatak (numpy reference, then numba), `generate_highres_models()` | implemented 2026-12-28 |
-| 4 | Joint and HR-only fits with `code='bear'` and `'petit'`; LR results must not change | |
+| 4 | Joint and HR-only fits with `code='bear'` and `'petit'`; LR results must not change | implemented 2026-12-28; no complete retrieval yet |
 | 5 | HR in `bear-native` with both likelihood options; checked against each other and `code='bear'` | |
 | 6 | Validation on the cluster: WASP-77 A b emission, injection tests, model resolution | |
 | 7 | Diagnostics and plots: $K_p$–$\Delta v$ maps, trails, dependence on the number of components | |
 | Later | smearing within exposures, JWST time series as HR data | |
 
-**Planned interface (stage 4)**
-
-```python
-night = chatak.HighResData(...)         # section 8b
-data = chatak.load(..., highres={'IGRINS': night}, likelihood={'NRS1': 'crosscorr'}, code='bear')
-```
-
-Priors: `Kp`, `dv_IGRINS`, `linescale_IGRINS`, `vrot`, `sigwind`. (`generate_highres_models`: section 8c.)
-
 **Points to remember in the code**
 - Prior names are split at `_`, so base names must not contain underscores.
-- `load._atmosphere_priors` must leave out the new HR and likelihood priors, or instruments stop sharing a spectrum.
-- `fit.loglike` assumes `data.wavelength` is not None (HR-only fits).
+- `load._atmosphere_priors` must leave out HR and likelihood priors, or instruments stop sharing a spectrum.
+- `fit.loglike` assumes `data.wavelength` is not None: HR-only fits have empty dictionaries.
+- `model.get_loglikelihood` computes the HR spectra; an invalid one sets `modelOK` to False there.
 
 ## 10. References
 

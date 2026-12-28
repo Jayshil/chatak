@@ -69,6 +69,7 @@ def model_at_resolution(m, resolution, pout=None):
     from .chatak import model
     data = copy.copy(m.data)
     data.resolution = {ins: int(resolution) for ins in data.instruments}
+    data.highres_instruments = []           # only the binned models are compared
     if pout is None and data.pout is not None:
         pout = os.path.join(data.pout, 'sampling_check', f'R{int(resolution)}')
     if pout is not None:
@@ -110,8 +111,11 @@ def _variances(m, parameter_values):
 def _free_parameters(m, exclude):
     ## Free parameters of the binned model, with their scale ('log' for log-uniform priors) and finite-difference step
     names = []
+    highres_only = { name for ins in m.data.highres_instruments for name in m.data.highres_names[ins].values() } - \
+                   set(m.linescale_names.values())
     for name, prior in m.priors.items():
-        if prior['distribution'].lower() == 'fixed' or name.split('_')[0] in exclude or name.startswith(NO_MODEL_EFFECT):
+        if prior['distribution'].lower() == 'fixed' or name.split('_')[0] in exclude or name.startswith(NO_MODEL_EFFECT) or \
+                name in highres_only:
             continue
         names.append(name)
     return names
@@ -198,11 +202,13 @@ def check_sampling(m, parameter_values, resolutions=None, reference_resolution=N
     if m.data.code not in ('bear', 'bear-native'):
         raise NotImplementedError("check_sampling is for code='bear' and 'bear-native' (BeAR's opacity sampling); for "
                                   "petitRADTRANS line-by-line models, compare lbl_line_sampling values instead.")
+    if not m.instruments:
+        raise ValueError('check_sampling compares binned spectra; there are only high-resolution data.')
     sets = [parameter_values] if isinstance(parameter_values, dict) else list(parameter_values)
     sets = [ { **{ name: prior['hyperparameters'] for name, prior in m.priors.items()
                    if prior['distribution'].lower() == 'fixed' }, **p } for p in sets ]
     steps = steps or {}
-    own = sorted({ float(r) for r in m.data.resolution.values() })
+    own = sorted({ float(r) for r in ( m.data.resolution[ins] for ins in m.instruments ) })
     if resolutions is None:
         resolutions = [None]
     if reference_resolution is None:

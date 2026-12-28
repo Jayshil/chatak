@@ -154,6 +154,8 @@ BEAR_WARN_RESOLUTION = 50000
 ## petitRADTRANS' line-by-line opacities (R = 1,000,000 / HIGHRES_LBL_SAMPLING).
 HIGHRES_RESOLUTION = 250000
 HIGHRES_LBL_SAMPLING = 4
+## Default (log-uniform) line scale prior of high-resolution data in fits
+HIGHRES_LINE_SCALE = (0.01, 100.)
 
 class load(object):
     ## Model settings that are saved in (and restored from) setup.txt. A value of None means "use the default".
@@ -180,6 +182,8 @@ class load(object):
         'share_spectra': True,
         'likelihood': None,
         'crosscorr_settings': {},
+        'highres_settings': {},
+        'highres_resolution': {},
     }
 
     def __init__(self, wavelength=None, depth=None, depth_err=None, wav_band=None, res_func=None, priors=None, mode=None,\
@@ -282,11 +286,18 @@ class load(object):
         #             which a new polynomial starts, and 'noise_scale': 'free' (default; the noise scale is integrated
         #             out) or 'fixed' (the uncertainties are taken as they are).
         # highres: ground-based high-resolution data, {ins: HighResData} (after their filter(); see highres.py and
-        #             highres_model.py). For now only for forward runs (see generate_highres_models), with code='bear' or
-        #             'petit'. Priors: Kp (km/s; needed), dv (constant velocity shift, km/s), vrot (rotation, km/s), sigwind
-        #             (Gaussian broadening by winds, km/s), linescale (multiplies the planet's signal); each can be given for
-        #             single data sets (e.g., dv_IGRINS). The defaults are then resolution=250000 ('bear') or 'lbl' with
-        #             lbl_line_sampling=4 ('petit', the same resolving power), and the wavelength_range that the data need.
+        #             highres_model.py), with code='bear' or 'petit'. In fits, their cross-correlation log-likelihood is added
+        #             to that of the spectra in wavelength/depth/depth_err (leave these out to fit only high-resolution data).
+        #             They are not part of instruments, and do not need a mode (HighResData has it). Forward runs: see
+        #             generate_highres_models.
+        #             Priors: Kp (km/s; needed), dv (constant velocity shift, km/s), vrot (rotation, km/s), sigwind (Gaussian
+        #             broadening by winds, km/s), linescale (multiplies the planet's signal); each can be given for single
+        #             data sets (e.g., dv_IGRINS). Fits need bounded (or normal) priors for the first four, which set the
+        #             wavelength range of the model. Data sets without a linescale prior get a log-uniform one from 0.01 to 100
+        #             in fits (give a fixed prior of 1 to leave it out), and 1 in forward runs.
+        #             Their model has resolution=250000 ('bear') or 'lbl' with lbl_line_sampling=4 ('petit', the same resolving
+        #             power). A resolution for all instruments does not change this in joint fits; use {ins: resolution} with
+        #             the names of high-resolution data for other values. (lbl_line_sampling is the same for all instruments.)
         # highres_settings: one dict for all of them or {ins: dict}: 'phase_function' of the dayside flux ('dayside', default;
         #             None: constant; a function of the phase; or one value per exposure), 'limb_darkening' (default 0) of
         #             the rotation profile, 'star_smoothing' (km/s; default None) of the stellar spectrum.
@@ -339,19 +350,20 @@ class load(object):
         self.highres = highres or {}
         self.highres_settings = highres_settings or {}
         self.highres_models = {}
+        self.highres_instruments = []       # high-resolution data sets of a fit (instruments: only the other data)
+        self.highres_resolution = {}        # and the resolution of their models
         if self.highres_settings and not self.highres:
             raise ValueError('highres_settings are only used with highres data.')
         if self.highres:
-            if self.mode not in FORWARD_MODES:
-                raise NotImplementedError("High-resolution data (highres) can only be used in forward runs for now "
-                                          "(mode='forward-transmission' or 'forward-occultations'), not in fits.")
+            if self.pin is not None:
+                raise ValueError('When pin is provided, do not pass highres; the data will be restored from disk.')
             if code == 'bear-native':
                 raise NotImplementedError("High-resolution data (highres) are not available with code='bear-native' yet: use 'bear' or 'petit'.")
-            if resolution is None:
-                resolution = HIGHRES_RESOLUTION if code == 'bear' else 'lbl'
-            if code != 'bear' and resolution != 'lbl':
-                raise ValueError("High-resolution data (highres) need line-by-line opacities with petitRADTRANS: "
-                                 f"resolution='lbl', not {resolution!r}.")
+            self._check_highres()
+            if self.mode in FORWARD_MODES:
+                resolution = self._check_highres_resolution(resolution, code)
+            else:
+                resolution = self._separate_highres(resolution, code)
             if code != 'bear' and lbl_line_sampling is None:
                 passed_setup['lbl_line_sampling'] = HIGHRES_LBL_SAMPLING
         self.resolution = resolution
@@ -407,6 +419,7 @@ class load(object):
             self._init_code()
             self._init_composition()
             self._init_chemistry()
+            self._init_highres()
             self.datadict_preparation()
             self._set_wavelength_ranges()
             self.init_models()
@@ -469,6 +482,7 @@ class load(object):
         self._init_composition()
         self._init_chemistry()
         self.instruments = sorted(self.wavelength.keys())
+        self._init_highres()
 
         if not os.path.exists(self.pout):
             os.makedirs(self.pout)
@@ -480,34 +494,127 @@ class load(object):
         # Initialize the models
         self.init_models()
 
-    def _init_highres(self):
-        ## High-resolution data (forward runs): checks, their models (highres_model.HighResModel), the names of their priors,
-        ## and the wavelength range of the forward model (if not given).
-        if not self.highres:
-            return
+    def _check_highres(self):
+        ## Checks of the high-resolution data (highres) that do not need the other settings.
         if not isinstance(self.highres, dict):
             raise TypeError('highres must be a dict of HighResData objects with instrument names as keys.')
-        mode = 'transmission' if 'transmission' in self.mode else 'occultations'
         for ins, night in self.highres.items():
             if not isinstance(night, highres.HighResData):
                 raise TypeError(f'highres[{ins!r}] must be a HighResData object.')
             if '_' in ins:
                 raise ValueError(f'The name of high-resolution data cannot contain an underscore: {ins}.')
-            if night.mode != mode:
+            if ins == 'FORWARD' or ( isinstance(self.wavelength, dict) and ins in self.wavelength ):
+                raise ValueError(f'The high-resolution data {ins} need another name: it is already used.')
+
+    def _check_highres_resolution(self, resolution, code):
+        ## Resolution of the model of high-resolution data, with its default (None).
+        if code == 'bear':
+            return HIGHRES_RESOLUTION if resolution is None else resolution
+        if resolution not in (None, 'lbl'):
+            raise ValueError("High-resolution data (highres) need line-by-line opacities with petitRADTRANS: "
+                             f"resolution='lbl', not {resolution!r}.")
+        return 'lbl'
+
+    def _separate_highres(self, resolution, code):
+        ## Fits with high-resolution data: leaves only the other data in self.mode, sets highres_resolution, and returns the
+        ## resolution of the other data. Fits of high-resolution data alone get empty wavelength, depth, and depth_err.
+        if self.wavelength is None and self.depth is None and self.depth_err is None:
+            self.wavelength, self.depth, self.depth_err = {}, {}, {}
+        alone = not self.wavelength
+        modes = self.mode if isinstance(self.mode, dict) else { ins: self.mode for ins in self.highres if self.mode is not None }
+        for ins, night in self.highres.items():
+            if modes.get(ins, night.mode) != night.mode:
+                raise ValueError(f"The high-resolution data {ins} have mode {night.mode!r}, not {modes[ins]!r} (in joint fits "
+                                 "with different modes, give mode as a dict of the other instruments).")
+        if isinstance(self.mode, dict) or alone:
+            self.mode = { ins: value for ins, value in modes.items() if ins not in self.highres }
+
+        given = {}
+        if isinstance(resolution, dict):
+            given = { ins: value for ins, value in resolution.items() if ins in self.highres }
+            resolution = { ins: value for ins, value in resolution.items() if ins not in self.highres } or None
+        elif alone:
+            given, resolution = { ins: resolution for ins in self.highres }, None
+        self.highres_resolution = { ins: self._check_highres_resolution(given.get(ins, None), code) for ins in sorted(self.highres) }
+        return resolution
+
+    def _init_highres(self):
+        ## High-resolution data: their models (highres_model.HighResModel), the names of their priors, and the wavelength
+        ## range of the forward model. In fits, also the default line scale priors, and the entries in mode and resolution.
+        if not self.highres:
+            return
+        forward = self.mode in FORWARD_MODES
+        for ins, night in self.highres.items():
+            if forward and night.mode != self.mode[len('forward-'):]:
                 raise ValueError(f"The high-resolution data {ins} have mode {night.mode!r}, but the run has mode {self.mode!r}.")
+            if night.mode in OCCULTATION_MODES and self.star_effective_temperature is None:
+                raise ValueError(f'The high-resolution data {ins} (secondary eclipse spectra) require star_effective_temperature.')
         settings = highres_model.normalize_settings(self.highres_settings, self.highres)
+        self._check_highres_priors()
+        if not forward:
+            self._add_highres_priors()
         self.highres_names = highres_model.parameter_names(self.priors, self.highres)
         self.highres_models = { ins: highres_model.HighResModel(night, name=ins, **settings[ins])
                                 for ins, night in self.highres.items() }
-        if self.wavelength_range is None:
-            ranges = []
-            for ins, hr in self.highres_models.items():
-                values = self.highres_parameters(ins, { name: prior['hyperparameters'] for name, prior in self.priors.items() })
-                values.pop(crosscorr.LINE_SCALE)
-                ranges.append(hr.wavelength_range(**values))
-            ## (a margin of 30 km/s: the first and last points of a model grid can be just inside its range)
-            self.wavelength_range = [float(min(lo for lo, _ in ranges)) * ( 1. - 1e-4 ),
-                                     float(max(hi for _, hi in ranges)) * ( 1. + 1e-4 )]
+        for ins, hr in self.highres_models.items():
+            ## A phase function given as a function or an array: its values (they can be saved in setup.txt, and pickled)
+            if settings[ins]['phase_function'] is not None and not isinstance(settings[ins]['phase_function'], str):
+                settings[ins]['phase_function'] = None if hr.transmission else [float(value) for value in hr.weight]
+                hr.settings['phase_function'] = settings[ins]['phase_function']
+        self.highres_settings = settings
+
+        ranges = { ins: self._highres_range(ins) for ins in self.highres }
+        if forward:
+            if self.wavelength_range is None:
+                self.wavelength_range = [min(lo for lo, _ in ranges.values()), max(hi for _, hi in ranges.values())]
+            return
+        self.highres_instruments = sorted(self.highres)
+        self._highres_ranges = ranges
+        for ins in self.highres_instruments:
+            self.mode[ins] = self.highres[ins].mode
+            self.resolution[ins] = self.highres_resolution[ins]
+
+    def _check_highres_priors(self):
+        ## Priors with the name of a high-resolution data set that have no meaning for it, and priors of the high-resolution
+        ## model that apply to no data set.
+        for pri in self.priors:
+            first, *suffix = pri.split('_')
+            named = [ins for ins in suffix if ins in self.highres]
+            if named and ( first in ('offset', 'sigma', 'GP') or first.lower().startswith('theta') or
+                           first in tlse.STELLAR_CONTAMINATION_PRIORS ):
+                raise ValueError(f'The prior {pri} does not apply to high-resolution data ({", ".join(named)}).')
+            if first in highres_model.PARAMETERS and suffix and not named and not \
+                    ( first == crosscorr.LINE_SCALE and isinstance(self.wavelength, dict) and set(suffix) & set(self.wavelength) ):
+                raise ValueError(f'The prior {pri} does not apply to any data; high-resolution data: {", ".join(sorted(self.highres))}.')
+
+    def _add_highres_priors(self):
+        ## Fits: a log-uniform line scale prior for the high-resolution data without one.
+        names = highres_model.parameter_names(self.priors, self.highres)
+        missing = [ins for ins in sorted(self.highres) if crosscorr.LINE_SCALE not in names[ins]]
+        if missing:
+            self.priors = {**self.priors, **{ f'{crosscorr.LINE_SCALE}_{ins}': {'distribution': 'loguniform',
+                                              'hyperparameters': list(HIGHRES_LINE_SCALE)} for ins in missing }}
+            print(f'Added log-uniform line scale priors from {HIGHRES_LINE_SCALE[0]} to {HIGHRES_LINE_SCALE[1]} for the '
+                  'high-resolution data without one: ' + ', '.join(f'{crosscorr.LINE_SCALE}_{ins}' for ins in missing) + '.')
+
+    def _highres_range(self, ins):
+        ## Wavelength range (micron) of the model that high-resolution data set ins needs for all values its priors allow.
+        ranges = {}
+        for name, pri in self.highres_names[ins].items():
+            if name == crosscorr.LINE_SCALE:
+                continue
+            prior = self.priors[pri]
+            ranges[name] = self._prior_support(prior)
+            if prior['distribution'].lower() == 'normal':
+                ## (the samplers' numbers between 0 and 1 cannot give values further away than ~8.2 sigma)
+                mean, sigma = prior['hyperparameters']
+                ranges[name] = ( mean - 10. * sigma, mean + 10. * sigma )
+            if not np.all(np.isfinite(ranges[name])):
+                raise ValueError(f"The {pri} prior needs bounds (e.g., 'uniform' or 'truncatednormal'): they set the wavelength "
+                                 'range of the model.')
+        lo, hi = self.highres_models[ins].wavelength_range(**ranges)
+        ## (a margin of 30 km/s: the first and last points of a model grid can be just inside its range)
+        return float(lo) * ( 1. - 1e-4 ), float(hi) * ( 1. + 1e-4 )
 
     def highres_parameters(self, ins, parameter_values):
         """Parameters of the high-resolution model of data set ins ({Kp, dv, vrot, sigwind, linescale: value})."""
@@ -528,6 +635,9 @@ class load(object):
                 ## Spectroscopic data: cover the outer bin edges (half of the spacing) with some margin.
                 self.data_dict[ins]['wav_min'] = np.min(self.wavelength[ins]) - ( 1.2 * np.median( np.abs( np.diff( self.wavelength[ins] ) ) ) )
                 self.data_dict[ins]['wav_max'] = np.max(self.wavelength[ins]) + ( 1.2 * np.median( np.abs( np.diff( self.wavelength[ins] ) ) ) )
+        ## High-resolution data: all Doppler shifts and broadening that the priors allow.
+        for ins in self.highres_instruments:
+            self.data_dict[ins]['wav_min'], self.data_dict[ins]['wav_max'] = self._highres_ranges[ins]
 
     def model_range(self, ins):
         """Wavelength range (micron) of the model spectrum of instrument ins: its range (wav_min, wav_max), extended by
@@ -770,7 +880,7 @@ class load(object):
         # Validate the likelihood of each instrument ('gaussian' or 'crosscorr'), its settings, and the priors that go with it.
         self.likelihood = crosscorr.normalize_likelihood(self.likelihood, spec_keys)
         self.crosscorr_settings = crosscorr.normalize_settings(self.crosscorr_settings, self.likelihood)
-        crosscorr.check_priors(self.priors, self.likelihood)
+        crosscorr.check_priors(self.priors, self.likelihood, highres=self.highres)
         for ins in self.crosscorr_settings:
             if self.GP_regressors and ins in self.GP_regressors:
                 raise ValueError(f"Gaussian processes (GP_regressors) are not available with the 'crosscorr' likelihood "
@@ -1075,6 +1185,10 @@ class load(object):
         if 'FORWARD' in self.mode.keys():
             return
 
+        ## High-resolution data, with their masks and filters
+        for ins in self.highres_instruments:
+            self.highres[ins].save(self._highres_file(self.pout, ins))
+
         spectrum_path = os.path.join(self.pout, self._spectrum_file)
         response_path = os.path.join(self.pout, self._response_file)
 
@@ -1115,6 +1229,10 @@ class load(object):
             os.remove(response_path)
 
         self._save_regressors()
+
+    @staticmethod
+    def _highres_file(folder, ins):
+        return os.path.join(folder, f'highres_{ins}.npz')
 
     def _save_regressors(self):
         # Persist the optional LM_regressors / GP_regressors / NLM inputs (normal runs only;
@@ -1215,6 +1333,9 @@ class load(object):
                         setattr(self, key, ast.literal_eval(value_text))
                     except (ValueError, SyntaxError) as exc:
                         raise ValueError(f'Could not parse setting {key}: {value_text}') from exc
+
+        ## High-resolution data of a fit (highres_resolution has their names)
+        self.highres = { ins: highres.HighResData.load(self._highres_file(self.pin, ins)) for ins in self.highres_resolution }
 
         spectrum_path = os.path.join(self.pin, self._spectrum_file)
         response_path = os.path.join(self.pin, self._response_file)
@@ -1323,90 +1444,91 @@ class load(object):
 
     def datadict_preparation(self):
         ## This function prepare a data dictionary which will save the fitting type for each instrument.
+        instruments = self.instruments + self.highres_instruments
         ## This function will also save the list of line and cloud species which will be used in the modelling.
         self.data_dict = {}
 
-        for i in range( len(self.instruments)):
-            self.data_dict[ self.instruments[i] ] = {}
+        for i in range( len(instruments)):
+            self.data_dict[ instruments[i] ] = {}
             
             ### Listing different names of the fitting and set them False by default.
             ### We will set them True depending on the priors.
             #### Flags for transmission of emission fitting with petitRADTRANS (determined by data.code and data.mode)
-            self.data_dict[ self.instruments[i] ]['petitTrans'] = False
-            self.data_dict[ self.instruments[i] ]['petitEmiss'] = False
+            self.data_dict[ instruments[i] ]['petitTrans'] = False
+            self.data_dict[ instruments[i] ]['petitEmiss'] = False
 
             ## Temperature profile (function to create temperature profile)
-            self.data_dict[ self.instruments[i] ]['temperature_profile'] = None
-            self.data_dict[ self.instruments[i] ]['temperature_profile_func'] = None
+            self.data_dict[ instruments[i] ]['temperature_profile'] = None
+            self.data_dict[ instruments[i] ]['temperature_profile_func'] = None
 
             ### Array to save the line species which will be used in the modelling.
-            self.data_dict[ self.instruments[i] ]['line_species'] = []
+            self.data_dict[ instruments[i] ]['line_species'] = []
             ### Line species whose abundances are given in log10 (i.e., line-log<species> priors).
-            self.data_dict[ self.instruments[i] ]['log_line_species'] = []
+            self.data_dict[ instruments[i] ]['log_line_species'] = []
             ### Line species with line-* priors (with equilibrium chemistry, these are the free species of hybrid chemistry).
-            self.data_dict[ self.instruments[i] ]['free_line_species'] = []
+            self.data_dict[ instruments[i] ]['free_line_species'] = []
 
             ### Array to save the filling species which will be used in the modelling.
-            self.data_dict[ self.instruments[i] ]['filling_species'] = []
-            self.data_dict[ self.instruments[i] ]['filling_species_weights'] = {}
-            self.data_dict[ self.instruments[i] ]['filling_line_species'] = []      ## For filling species that will also contribute to the lines.
+            self.data_dict[ instruments[i] ]['filling_species'] = []
+            self.data_dict[ instruments[i] ]['filling_species_weights'] = {}
+            self.data_dict[ instruments[i] ]['filling_line_species'] = []      ## For filling species that will also contribute to the lines.
 
             ### Array to save the cloud species/model which will be used in the modelling.
-            self.data_dict[ self.instruments[i] ]['cloud_species'] = []
-            self.data_dict[ self.instruments[i] ]['logcloud'] = False
-            self.data_dict[ self.instruments[i] ]['gray_cloud'] = False
+            self.data_dict[ instruments[i] ]['cloud_species'] = []
+            self.data_dict[ instruments[i] ]['logcloud'] = False
+            self.data_dict[ instruments[i] ]['gray_cloud'] = False
             ### Finite gray deck (see clouds.py): tauc prior (cloud_tau), and the bottom from a cbp or cth prior
             ### (cloud_bottom: 'cbp', 'cth', or None for one scale height).
-            self.data_dict[ self.instruments[i] ]['cloud_tau'] = False
-            self.data_dict[ self.instruments[i] ]['cloud_bottom'] = None
-            self.data_dict[ self.instruments[i] ]['haze'] = False
+            self.data_dict[ instruments[i] ]['cloud_tau'] = False
+            self.data_dict[ instruments[i] ]['cloud_bottom'] = None
+            self.data_dict[ instruments[i] ]['haze'] = False
 
             ### Stellar contamination (transit light source effect) by unocculted spots and/or faculae
             ### (set by _init_stellar_contamination from the fspot/Tspot/ffac/Tfac/Tphot priors).
-            self.data_dict[ self.instruments[i] ]['stellar_contamination'] = False
-            self.data_dict[ self.instruments[i] ]['spots'] = False
-            self.data_dict[ self.instruments[i] ]['faculae'] = False
+            self.data_dict[ instruments[i] ]['stellar_contamination'] = False
+            self.data_dict[ instruments[i] ]['spots'] = False
+            self.data_dict[ instruments[i] ]['faculae'] = False
 
             ### Array to save the rayleigh scattering species which will be used in the modelling.
             ### No longer needed: rayleigh scattering species will be provided directly in chatak.load, and we don't need to set priors for them.
             ### So, I am commenting out the rayleigh_species section.
-            #self.data_dict[ self.instruments[i] ]['rayleigh_species'] = []
+            #self.data_dict[ instruments[i] ]['rayleigh_species'] = []
 
             ### Setting up a boolean flag if the instrument has linear, GP, or non-linear regressors.
-            self.data_dict[ self.instruments[i] ]['has_LM'] = False
-            self.data_dict[ self.instruments[i] ]['has_GP'] = False
-            self.data_dict[ self.instruments[i] ]['has_NLM'] = False
+            self.data_dict[ instruments[i] ]['has_LM'] = False
+            self.data_dict[ instruments[i] ]['has_GP'] = False
+            self.data_dict[ instruments[i] ]['has_NLM'] = False
 
             ### If there is GP, then we also initialise the GP object for this instrument.
-            self.data_dict[ self.instruments[i] ]['noise_model'] = None#GaussianProcesses(self, instrument=self.instruments[i], matern_eps=self.matern_eps)
+            self.data_dict[ instruments[i] ]['noise_model'] = None#GaussianProcesses(self, instrument=instruments[i], matern_eps=self.matern_eps)
 
             ### Band integration over the instrument response function (see load.__init__)
-            self.data_dict[ self.instruments[i] ]['band_integrate'] = self.band_integrated(self.instruments[i])
-            self.data_dict[ self.instruments[i] ]['photometric'] = self._instrument_flag('photometric', self.instruments[i])
-            self.data_dict[ self.instruments[i] ]['stellar_weighting'] = self._instrument_flag('stellar_weighting', self.instruments[i])
-            self.data_dict[ self.instruments[i] ]['detector_type'] = self.detector_type.get(self.instruments[i], 'photon') if isinstance(self.detector_type, dict) else 'photon'
+            self.data_dict[ instruments[i] ]['band_integrate'] = self.band_integrated(instruments[i])
+            self.data_dict[ instruments[i] ]['photometric'] = self._instrument_flag('photometric', instruments[i])
+            self.data_dict[ instruments[i] ]['stellar_weighting'] = self._instrument_flag('stellar_weighting', instruments[i])
+            self.data_dict[ instruments[i] ]['detector_type'] = self.detector_type.get(instruments[i], 'photon') if isinstance(self.detector_type, dict) else 'photon'
 
         ## Checking if any of the instruments have linear, GP, or non-linear regressors and updating the flags accordingly.
-        for i in range( len(self.instruments) ):
+        for i in range( len(instruments) ):
             if self.LM_regressors is not None:
-                if self.LM_regressors.get(self.instruments[i], None) is not None:
-                    self.data_dict[ self.instruments[i] ]['has_LM'] = True
+                if self.LM_regressors.get(instruments[i], None) is not None:
+                    self.data_dict[ instruments[i] ]['has_LM'] = True
 
             if self.GP_regressors is not None:
-                if self.GP_regressors.get(self.instruments[i], None) is not None:
-                    self.data_dict[ self.instruments[i] ]['has_GP'] = True
-                    self.data_dict[ self.instruments[i] ]['noise_model'] = GaussianProcesses(self, instrument=self.instruments[i], matern_eps=self.matern_eps)
-                    if not self.data_dict[ self.instruments[i] ]['noise_model'].isInit:
+                if self.GP_regressors.get(instruments[i], None) is not None:
+                    self.data_dict[ instruments[i] ]['has_GP'] = True
+                    self.data_dict[ instruments[i] ]['noise_model'] = GaussianProcesses(self, instrument=instruments[i], matern_eps=self.matern_eps)
+                    if not self.data_dict[ instruments[i] ]['noise_model'].isInit:
                         # Blame the user, although perhaps we could simply solve this as for the global modelling?:
                         raise Exception(
                             'INPUT ERROR: GP regressors for instrument ' +
-                            self.instruments[i] +
+                            instruments[i] +
                             ' use celerite2, and are not in ascending or descending order. Please, give the input in those orders --- it will not work othersie.'
                         )
             
             if self.NLM is not None:
-                if self.NLM.get(self.instruments[i], None) is not None:
-                    self.data_dict[ self.instruments[i] ]['has_NLM'] = True
+                if self.NLM.get(instruments[i], None) is not None:
+                    self.data_dict[ instruments[i] ]['has_NLM'] = True
 
         # Let's see if the user wants to fit either for the planetary mass or the surface gravity.
         self.data_dict['mass_fit'] = False
@@ -1417,217 +1539,217 @@ class load(object):
                     print("Planet mass will be a free parameter in the fitting.")
 
         # Going through the instruments and checking the priors to set the fitting type, line and cloud species.
-        for i in range( len(self.instruments) ):
+        for i in range( len(instruments) ):
 
             if self.code in BEAR_CODES:
                 ## BeAR: constant resolving power of the model (opacity sampling), and BeAR species names (no suffix).
-                value = self.resolution[self.instruments[i]]
+                value = self.resolution[instruments[i]]
                 if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)) or value <= 0:
                     raise ValueError(f"With code='{self.code}', resolution must be a positive integer (the constant resolving "
-                                     f"power of the BeAR model), not {value!r} for instrument {self.instruments[i]}.")
+                                     f"power of the BeAR model), not {value!r} for instrument {instruments[i]}.")
                 resolution = ''
-                self.data_dict[ self.instruments[i] ]['opacity_mode'] = None
+                self.data_dict[ instruments[i] ]['opacity_mode'] = None
 
-            elif type( self.resolution[self.instruments[i]] ) == int:
+            elif type( self.resolution[instruments[i]] ) == int:
                 
-                resolution = '.R' + str( self.resolution[self.instruments[i]] )
-                self.data_dict[ self.instruments[i] ]['opacity_mode'] = 'c-k'
+                resolution = '.R' + str( self.resolution[instruments[i]] )
+                self.data_dict[ instruments[i] ]['opacity_mode'] = 'c-k'
             
             else:
                 resolution = ''
 
-                if self.resolution[self.instruments[i]] == 'c-k':
-                    self.data_dict[ self.instruments[i] ]['opacity_mode'] = 'c-k'
+                if self.resolution[instruments[i]] == 'c-k':
+                    self.data_dict[ instruments[i] ]['opacity_mode'] = 'c-k'
                 
-                elif self.resolution[self.instruments[i]] == 'lbl':
-                    self.data_dict[ self.instruments[i] ]['opacity_mode'] = 'lbl'
+                elif self.resolution[instruments[i]] == 'lbl':
+                    self.data_dict[ instruments[i] ]['opacity_mode'] = 'lbl'
 
             ### For filling species
             for fs in self.filling_species.keys():
-                if ( self.instruments[i] in fs.split('_') ) or ( len(fs.split('_')) == 1 ):
-                    self.data_dict[ self.instruments[i] ]['filling_species'].append(fs + resolution)
-                    self.data_dict[ self.instruments[i] ]['filling_species_weights'][fs + resolution] = self.filling_species[fs]
+                if ( instruments[i] in fs.split('_') ) or ( len(fs.split('_')) == 1 ):
+                    self.data_dict[ instruments[i] ]['filling_species'].append(fs + resolution)
+                    self.data_dict[ instruments[i] ]['filling_species_weights'][fs + resolution] = self.filling_species[fs]
 
             ## Setting flags for transmission and emission fitting (petitTrans/petitEmiss: transmission/occultation
             ## spectra, for both codes)
             if self.code in SUPPORTED_CODES:
-                if self.mode[self.instruments[i]] == 'transmission' or self.mode[self.instruments[i]] == 'forward-transmission':
-                    self.data_dict[ self.instruments[i] ]['petitTrans'] = True
+                if self.mode[instruments[i]] == 'transmission' or self.mode[instruments[i]] == 'forward-transmission':
+                    self.data_dict[ instruments[i] ]['petitTrans'] = True
                     if self.verbose:
-                        print(f"Setting petitRADTRANS transmission fitting for instrument {self.instruments[i]}.")
-                elif self.mode[self.instruments[i]] in OCCULTATION_MODES:
+                        print(f"Setting petitRADTRANS transmission fitting for instrument {instruments[i]}.")
+                elif self.mode[instruments[i]] in OCCULTATION_MODES:
                     ## Secondary eclipse (occultation) spectra are pRT emission spectra.
-                    self.data_dict[ self.instruments[i] ]['petitEmiss'] = True
+                    self.data_dict[ instruments[i] ]['petitEmiss'] = True
                     if self.verbose:
-                        print(f"Setting petitRADTRANS emission (occultation) fitting for instrument {self.instruments[i]}.")
+                        print(f"Setting petitRADTRANS emission (occultation) fitting for instrument {instruments[i]}.")
             
             for pri in self.priors.keys():
                 
                 if pri[0:7].lower() == 'isotemp':
-                    if ( self.instruments[i] in pri.split('_') ) or ( len(pri.split('_')) == 1 ):
+                    if ( instruments[i] in pri.split('_') ) or ( len(pri.split('_')) == 1 ):
                         if self.code in SUPPORTED_CODES:
-                            self.data_dict[ self.instruments[i] ]['temperature_profile'] = 'isothermal'
-                            self.data_dict[ self.instruments[i] ]['temperature_profile_func'] = TP_isothermal
+                            self.data_dict[ instruments[i] ]['temperature_profile'] = 'isothermal'
+                            self.data_dict[ instruments[i] ]['temperature_profile_func'] = TP_isothermal
                             if self.verbose:
-                                print(f"Setting petitRADTRANS isothermal temperature profile for instrument {self.instruments[i]}.")
+                                print(f"Setting petitRADTRANS isothermal temperature profile for instrument {instruments[i]}.")
                         else:
                             raise NotImplementedError(f"Isothermal temperature profile is currently only implemented for petitRADTRANS. Unsupported code: {self.code}")
 
                 if pri[0:4].lower() == 'tatm' or pri[0:5].lower() == 'tsurf':
-                    if ( self.instruments[i] in pri.split('_') ) or ( len(pri.split('_')) == 1 ):
+                    if ( instruments[i] in pri.split('_') ) or ( len(pri.split('_')) == 1 ):
                         if self.code in SUPPORTED_CODES:
-                            self.data_dict[ self.instruments[i] ]['temperature_profile'] = 'isosurf'
-                            self.data_dict[ self.instruments[i] ]['temperature_profile_func'] = TP_isothermal_surface
+                            self.data_dict[ instruments[i] ]['temperature_profile'] = 'isosurf'
+                            self.data_dict[ instruments[i] ]['temperature_profile_func'] = TP_isothermal_surface
                             if self.verbose and pri[0:4].lower() == 'tatm':
-                                print(f"Setting petitRADTRANS isothermal temperature profile with a surface for instrument {self.instruments[i]}.")
+                                print(f"Setting petitRADTRANS isothermal temperature profile with a surface for instrument {instruments[i]}.")
                         else:
                             raise NotImplementedError(f"Isothermal temperature profile with a surface is currently only implemented for petitRADTRANS. Unsupported code: {self.code}")
 
                 if pri[0:4].lower() == 'tint':
-                    if ( self.instruments[i] in pri.split('_') ) or ( len(pri.split('_')) == 1 ):
+                    if ( instruments[i] in pri.split('_') ) or ( len(pri.split('_')) == 1 ):
                         if self.code in SUPPORTED_CODES:
-                            self.data_dict[ self.instruments[i] ]['temperature_profile'] = 'guillot'
-                            self.data_dict[ self.instruments[i] ]['temperature_profile_func'] = TP_guillot
+                            self.data_dict[ instruments[i] ]['temperature_profile'] = 'guillot'
+                            self.data_dict[ instruments[i] ]['temperature_profile_func'] = TP_guillot
                             if self.verbose:
-                                print(f"Setting petitRADTRANS Guillot temperature profile for instrument {self.instruments[i]}.")
+                                print(f"Setting petitRADTRANS Guillot temperature profile for instrument {instruments[i]}.")
                         else:
                             raise NotImplementedError(f"Guillot temperature profile is currently only implemented for petitRADTRANS. Unsupported code: {self.code}")
 
                 if pri[0:7].lower() == 'log10p1':
-                    if ( self.instruments[i] in pri.split('_') ) or ( len(pri.split('_')) == 1 ):
+                    if ( instruments[i] in pri.split('_') ) or ( len(pri.split('_')) == 1 ):
                         if self.code in SUPPORTED_CODES:
-                            self.data_dict[ self.instruments[i] ]['temperature_profile'] = 'madhu'
-                            self.data_dict[ self.instruments[i] ]['temperature_profile_func'] = TP_madhu_seager09
+                            self.data_dict[ instruments[i] ]['temperature_profile'] = 'madhu'
+                            self.data_dict[ instruments[i] ]['temperature_profile_func'] = TP_madhu_seager09
                             if self.verbose:
-                                print(f"Setting petitRADTRANS Madhusudhan & Seager (2009) temperature profile for instrument {self.instruments[i]}.")
+                                print(f"Setting petitRADTRANS Madhusudhan & Seager (2009) temperature profile for instrument {instruments[i]}.")
                         else:
                             raise NotImplementedError(f"Madhusudhan & Seager (2009) temperature profile is currently only implemented for petitRADTRANS. Unsupported code: {self.code}")
 
                 if pri[0:5].lower() == 'alpha':
-                    if ( self.instruments[i] in pri.split('_') ) or ( len(pri.split('_')) == 1 ):
+                    if ( instruments[i] in pri.split('_') ) or ( len(pri.split('_')) == 1 ):
                         if self.code in SUPPORTED_CODES:
-                            self.data_dict[ self.instruments[i] ]['temperature_profile'] = 'powerlaw'
-                            self.data_dict[ self.instruments[i] ]['temperature_profile_func'] = TP_power_law
+                            self.data_dict[ instruments[i] ]['temperature_profile'] = 'powerlaw'
+                            self.data_dict[ instruments[i] ]['temperature_profile_func'] = TP_power_law
                             if self.verbose:
-                                print(f"Setting petitRADTRANS power-law temperature profile for instrument {self.instruments[i]}.")
+                                print(f"Setting petitRADTRANS power-law temperature profile for instrument {instruments[i]}.")
                         else:
                             raise NotImplementedError(f"Power-law temperature profile is currently only implemented for petitRADTRANS. Unsupported code: {self.code}")
 
                 if pri[0:5].lower() == 'tgrad':
-                    if ( self.instruments[i] in pri.split('_') ) or ( len(pri.split('_')) == 1 ):
+                    if ( instruments[i] in pri.split('_') ) or ( len(pri.split('_')) == 1 ):
                         if self.code in SUPPORTED_CODES:
-                            self.data_dict[ self.instruments[i] ]['temperature_profile'] = 'tgrad'
-                            self.data_dict[ self.instruments[i] ]['temperature_profile_func'] = TP_gradient
+                            self.data_dict[ instruments[i] ]['temperature_profile'] = 'tgrad'
+                            self.data_dict[ instruments[i] ]['temperature_profile_func'] = TP_gradient
                             if self.verbose:
-                                print(f"Setting petitRADTRANS temperature gradient profile for instrument {self.instruments[i]}.")
+                                print(f"Setting petitRADTRANS temperature gradient profile for instrument {instruments[i]}.")
                         else:
                             raise NotImplementedError(f"Temperature gradient profile is currently only implemented for petitRADTRANS. Unsupported code: {self.code}")
 
                 if pri[0:3].lower() == 'tcs':
-                    if ( self.instruments[i] in pri.split('_') ) or ( len(pri.split('_')) == 1 ):
+                    if ( instruments[i] in pri.split('_') ) or ( len(pri.split('_')) == 1 ):
                         if self.code in SUPPORTED_CODES:
-                            self.data_dict[ self.instruments[i] ]['temperature_profile'] = 'tcs'
-                            self.data_dict[ self.instruments[i] ]['temperature_profile_func'] = TP_cubic_spline
+                            self.data_dict[ instruments[i] ]['temperature_profile'] = 'tcs'
+                            self.data_dict[ instruments[i] ]['temperature_profile_func'] = TP_cubic_spline
                             if self.verbose:
-                                print(f"Setting petitRADTRANS cubic spline temperature profile for instrument {self.instruments[i]}.")
+                                print(f"Setting petitRADTRANS cubic spline temperature profile for instrument {instruments[i]}.")
                         else:
                             raise NotImplementedError(f"Cubic spline temperature profile is currently only implemented for petitRADTRANS. Unsupported code: {self.code}")
 
                 if pri[0:3].lower() == 'tls':
-                    if ( self.instruments[i] in pri.split('_') ) or ( len(pri.split('_')) == 1 ):
+                    if ( instruments[i] in pri.split('_') ) or ( len(pri.split('_')) == 1 ):
                         if self.code in SUPPORTED_CODES:
-                            self.data_dict[ self.instruments[i] ]['temperature_profile'] = 'tls'
-                            self.data_dict[ self.instruments[i] ]['temperature_profile_func'] = TP_linear_interpolation
+                            self.data_dict[ instruments[i] ]['temperature_profile'] = 'tls'
+                            self.data_dict[ instruments[i] ]['temperature_profile_func'] = TP_linear_interpolation
                             if self.verbose:
-                                print(f"Setting petitRADTRANS linear interpolation temperature profile for instrument {self.instruments[i]}.")
+                                print(f"Setting petitRADTRANS linear interpolation temperature profile for instrument {instruments[i]}.")
                         else:
                             raise NotImplementedError(f"Linear interpolation temperature profile is currently only implemented for petitRADTRANS. Unsupported code: {self.code}")
 
                         
                 if pri[0:5].lower() == 'line-':
                     ## This means that the prior is for a line species.
-                    if ( self.instruments[i] in pri.split('_') ) or ( len(pri.split('_')) == 1 ):
+                    if ( instruments[i] in pri.split('_') ) or ( len(pri.split('_')) == 1 ):
                         if pri.split('-')[1][0:3] == 'log':
-                            self.data_dict[ self.instruments[i] ]['line_species'].append( pri.split('-')[1][3:] + resolution )
-                            self.data_dict[ self.instruments[i] ]['log_line_species'].append( pri.split('-')[1][3:] + resolution )
-                            self.data_dict[ self.instruments[i] ]['free_line_species'].append( pri.split('-')[1][3:] + resolution )
+                            self.data_dict[ instruments[i] ]['line_species'].append( pri.split('-')[1][3:] + resolution )
+                            self.data_dict[ instruments[i] ]['log_line_species'].append( pri.split('-')[1][3:] + resolution )
+                            self.data_dict[ instruments[i] ]['free_line_species'].append( pri.split('-')[1][3:] + resolution )
                             if self.verbose:
-                                print(f"Adding line species {pri.split('-')[1][3:]} to instrument {self.instruments[i]} with log-abundance.")
+                                print(f"Adding line species {pri.split('-')[1][3:]} to instrument {instruments[i]} with log-abundance.")
                         else:
-                            self.data_dict[ self.instruments[i] ]['line_species'].append( pri.split('-')[1] + resolution )
-                            self.data_dict[ self.instruments[i] ]['free_line_species'].append( pri.split('-')[1] + resolution )
+                            self.data_dict[ instruments[i] ]['line_species'].append( pri.split('-')[1] + resolution )
+                            self.data_dict[ instruments[i] ]['free_line_species'].append( pri.split('-')[1] + resolution )
                             if self.verbose:
-                                print(f"Adding line species {pri.split('-')[1]} to instrument {self.instruments[i]}.")
+                                print(f"Adding line species {pri.split('-')[1]} to instrument {instruments[i]}.")
 
                 if pri[0:5].lower() == 'cloud':
                     ## This means that the prior is for a cloud species.
-                    if ( self.instruments[i] in pri.split('_') ) or ( len(pri.split('_')) == 1 ):
+                    if ( instruments[i] in pri.split('_') ) or ( len(pri.split('_')) == 1 ):
                         if pri.split('-')[1][0:3] == 'log':
-                            self.data_dict[ self.instruments[i] ]['cloud_species'].append( pri.split('-')[1][3:] )
-                            self.data_dict[ self.instruments[i] ]['logcloud'] = True
+                            self.data_dict[ instruments[i] ]['cloud_species'].append( pri.split('-')[1][3:] )
+                            self.data_dict[ instruments[i] ]['logcloud'] = True
                             if self.verbose:
-                                print(f"Adding cloud species {pri.split('-')[1][3:]} to instrument {self.instruments[i]} with log-abundance.")
+                                print(f"Adding cloud species {pri.split('-')[1][3:]} to instrument {instruments[i]} with log-abundance.")
                         else:
-                            self.data_dict[ self.instruments[i] ]['cloud_species'].append( pri.split('-')[1] )
+                            self.data_dict[ instruments[i] ]['cloud_species'].append( pri.split('-')[1] )
                             if self.verbose:
-                                print(f"Adding cloud species {pri.split('-')[1]} to instrument {self.instruments[i]}.")
+                                print(f"Adding cloud species {pri.split('-')[1]} to instrument {instruments[i]}.")
 
                 if pri[0:3].lower() == 'ctp':
                     ## This means that the prior is for a cloud top pressure.
-                    if ( self.instruments[i] in pri.split('_') ) or ( len(pri.split('_')) == 1 ):
-                        self.data_dict[ self.instruments[i] ]['gray_cloud'] = True
+                    if ( instruments[i] in pri.split('_') ) or ( len(pri.split('_')) == 1 ):
+                        self.data_dict[ instruments[i] ]['gray_cloud'] = True
                         if self.verbose:
-                            print(f"Adding a gray cloud deck for instrument {self.instruments[i]}.")
+                            print(f"Adding a gray cloud deck for instrument {instruments[i]}.")
 
                 if pri.split('_')[0].lower() in ('tauc', 'cbp', 'cth'):
                     ## Finite gray deck: total vertical optical depth (tauc) and bottom (cbp: pressure; cth: thickness in
                     ## scale heights), see clouds.py.
-                    if ( self.instruments[i] in pri.split('_') ) or ( len(pri.split('_')) == 1 ):
+                    if ( instruments[i] in pri.split('_') ) or ( len(pri.split('_')) == 1 ):
                         name = pri.split('_')[0].lower()
                         if name == 'tauc':
-                            self.data_dict[ self.instruments[i] ]['cloud_tau'] = True
-                        elif self.data_dict[ self.instruments[i] ]['cloud_bottom'] not in (None, name):
-                            raise ValueError(f'Give the cloud bottom of instrument {self.instruments[i]} either as a '
+                            self.data_dict[ instruments[i] ]['cloud_tau'] = True
+                        elif self.data_dict[ instruments[i] ]['cloud_bottom'] not in (None, name):
+                            raise ValueError(f'Give the cloud bottom of instrument {instruments[i]} either as a '
                                              'pressure (cbp) or as a thickness in scale heights (cth), not both.')
                         else:
-                            self.data_dict[ self.instruments[i] ]['cloud_bottom'] = name
+                            self.data_dict[ instruments[i] ]['cloud_bottom'] = name
 
                 if pri[0:7].lower() == 'hazefac':
                     ## This means that the prior is for a haze factor (scaled Rayleight scattering).
-                    if ( self.instruments[i] in pri.split('_') ) or ( len(pri.split('_')) == 1 ):
-                        self.data_dict[ self.instruments[i] ]['haze'] = True
+                    if ( instruments[i] in pri.split('_') ) or ( len(pri.split('_')) == 1 ):
+                        self.data_dict[ instruments[i] ]['haze'] = True
                         if self.verbose:
-                            print(f"Adding a haze factor for instrument {self.instruments[i]}.")
+                            print(f"Adding a haze factor for instrument {instruments[i]}.")
 
                 # Why did I comment this? Well, turns out that we don't need to provide priors for Rayleigh scattering species.
                 # So, I am commenting out the section that handles Rayleigh scattering species.
                 #if pri[0:8].lower() == 'rayleigh':
                 #    ## This means that the prior is for a rayleigh scattering species.
-                #    if ( self.instruments[i] in pri.split('_') ) or ( len(pri.split('_')) == 1 ):
-                #        self.data_dict[ self.instruments[i] ]['rayleigh_species'].append( pri.split('-')[1] )
+                #    if ( instruments[i] in pri.split('_') ) or ( len(pri.split('_')) == 1 ):
+                #        self.data_dict[ instruments[i] ]['rayleigh_species'].append( pri.split('-')[1] )
                 #        if self.verbose:
-                #            print(f"Adding Rayleigh scattering species {pri.split('-')[1]} to instrument {self.instruments[i]}.")
+                #            print(f"Adding Rayleigh scattering species {pri.split('-')[1]} to instrument {instruments[i]}.")
 
 
             ## With equilibrium chemistry, add the line species whose abundances come from the chemistry
             ## (species that also have a line-* prior are free species, and are already included).
             if self.chemistry != 'free':
                 for species in self.line_species:
-                    if species + resolution not in self.data_dict[ self.instruments[i] ]['line_species']:
-                        self.data_dict[ self.instruments[i] ]['line_species'].append( species + resolution )
+                    if species + resolution not in self.data_dict[ instruments[i] ]['line_species']:
+                        self.data_dict[ instruments[i] ]['line_species'].append( species + resolution )
                         if self.verbose:
-                            print(f"Adding line species {species} to instrument {self.instruments[i]} (equilibrium chemistry).")
+                            print(f"Adding line species {species} to instrument {instruments[i]} (equilibrium chemistry).")
 
             ## Add species to the line_species if self.filling_line is not empty.
             ## This means that there are some filling species that should also be treated as line species.
             if len(self.filling_line) > 0:
                 for species in self.filling_line:
-                    if ( self.instruments[i] in species.split('_') ) or ( len(species.split('_')) == 1 ):
-                        self.data_dict[ self.instruments[i] ]['line_species'].append(species + resolution)
-                        self.data_dict[ self.instruments[i] ]['filling_line_species'].append(species + resolution)
+                    if ( instruments[i] in species.split('_') ) or ( len(species.split('_')) == 1 ):
+                        self.data_dict[ instruments[i] ]['line_species'].append(species + resolution)
+                        self.data_dict[ instruments[i] ]['filling_line_species'].append(species + resolution)
 
         # A finite gray deck needs ctp (its top) and tauc (its optical depth); cbp or cth (its bottom) are optional.
-        for ins in self.instruments:
+        for ins in instruments:
             dd = self.data_dict[ins]
             if dd['cloud_tau'] and not dd['gray_cloud']:
                 raise ValueError(f'A tauc prior (finite gray cloud deck) needs a ctp prior (cloud top pressure) for '
@@ -1637,7 +1759,7 @@ class load(object):
                                  f"(the cloud's optical depth) for instrument {ins}; without tauc, ctp is an opaque deck.")
 
         # The isothermal profile with a surface needs both Tatm and Tsurf priors.
-        for ins in self.instruments:
+        for ins in instruments:
             if self.data_dict[ins]['temperature_profile'] == 'isosurf':
                 for name in ('Tatm', 'Tsurf'):
                     if not any( pri.split('_')[0] == name and ( ins in pri.split('_') or len(pri.split('_')) == 1 )
@@ -1800,8 +1922,9 @@ class load(object):
     def _atmosphere_priors(self, ins):
         ## Names of the instrument-specific priors (with an instrument suffix) of instrument ins, without those that only
         ## act on its own spectrum after the radiative transfer: offset, sigma_w, linear models (theta), GP, line scale
-        ## ('crosscorr' likelihood), and stellar contamination. Any other instrument-specific prior (including non-linear model parameters, which cannot be
-        ## told apart) prevents sharing the spectrum with instruments that do not have the same prior.
+        ## ('crosscorr' likelihood), stellar contamination, and the Doppler shifts and broadening of high-resolution data.
+        ## Any other instrument-specific prior (including non-linear model parameters, which cannot be told apart) prevents
+        ## sharing the spectrum with instruments that do not have the same prior.
         names = []
         for pri in self.priors:
             vec = pri.split('_')
@@ -1809,7 +1932,8 @@ class load(object):
                 continue
             first = vec[0]
             if first in ('offset', 'sigma', 'GP', crosscorr.LINE_SCALE) or first.lower().startswith('theta') or \
-                    first in tlse.STELLAR_CONTAMINATION_PRIORS:
+                    first in tlse.STELLAR_CONTAMINATION_PRIORS or \
+                    ( ins in self.highres_instruments and first in highres_model.PARAMETERS ):
                 continue
             names.append(pri)
         return tuple(sorted(names))
@@ -1820,7 +1944,7 @@ class load(object):
         self.spectrum_group, self.spectrum_members = {}, {}
         resolution = self.resolution if isinstance(self.resolution, dict) else {}
         keyed = {}
-        for ins in self.instruments:
+        for ins in self.instruments + self.highres_instruments:
             if self.data_dict[ins]['temperature_profile'] is None:
                 continue
             if not self.share_spectra and self.code != 'bear-native':
@@ -2018,6 +2142,9 @@ class load(object):
         spectra to forward_highres_<ins>.txt."""
         if not self.highres:
             raise ValueError('generate_highres_models needs high-resolution data: chatak.load(..., highres={name: HighResData}).')
+        if self.highres_instruments:
+            raise ValueError('load.generate_highres_models is for forward runs; for fits, use model.generate_highres_models (fit.model, '
+                             'or chatak.model(data)), with the parameter values.')
         post = { name: prior['hyperparameters'] for name, prior in self.priors.items() }
         out = model(self).generate_highres_models(post)
         if save:
@@ -2411,7 +2538,7 @@ class fit(object):
             self.model.generate(self.posteriors, True)
             if self.model.modelOK:
                 log_likelihood += self.model.get_loglikelihood(self.posteriors)
-            else:
+            if not self.model.modelOK:
                 return -1e101
         
         # This is an extra check if the log-likelihood is non-nan
@@ -2560,11 +2687,12 @@ class model(object):
 
         self.model_spec = {}
 
-        for ins in self.instruments:
+        for ins in self.instruments + self.data.highres_instruments:
             ## Loading the 
-            self.model_spec[ins] = {}
-
-            if self.data.mode[ins][0:7] != 'forward':
+            if ins in self.data.highres_instruments:
+                pass                        # no spectrum on data wavelengths: only the names of its priors are needed
+            elif self.data.mode[ins][0:7] != 'forward':
+                self.model_spec[ins] = {}
                 self.model_spec[ins]['wavelength'] = np.zeros_like( self.data.depth[ins] )
                 self.model_spec[ins]['spectrum'] = np.zeros_like( self.data.depth[ins] )
                 self.model_spec[ins]['variances'] = np.zeros_like( self.data.depth_err[ins] )
@@ -2574,6 +2702,7 @@ class model(object):
                 self.model_spec[ins]['NLM'] = np.zeros_like( self.data.depth[ins] )
                 self.model_spec[ins]['GP'] = np.zeros_like( self.data.depth[ins] )
             else:
+                self.model_spec[ins] = {}
                 self.model_spec[ins]['wavelength'] = np.zeros( 1000 )  # Placeholder wavelength array for forward runs; actual wavelengths will depend on the forward model setup.
                 self.model_spec[ins]['spectrum'] = np.zeros( 1000 )  # Placeholder spectrum array for forward runs; actual values will be computed by the forward model.
                 self.model_spec[ins]['variances'] = np.zeros( 1000 )  # Placeholder variances array for forward runs; actual values will be computed by the forward model.
@@ -2825,6 +2954,8 @@ class model(object):
         # If return_err is True, then it will also return the error on the model spectrum (which can be calculated using a simple Monte Carlo approach by generating multiple spectra with parameters). 
         # If alpha is provided, then it will return the credible interval corresponding to that alpha value.
         
+        if instrument in self.data.highres_instruments:
+            raise ValueError(f'{instrument} are high-resolution data: use generate_highres_models.')
         ## ------------------ 
         ##.  First if statement: if parameter_values are given then we will generate the model spectrum for those parameter values.
         ##.        else statement: if parameter_values are not given, the model spectrum is generated for the posteriors
@@ -3171,24 +3302,56 @@ class model(object):
                 self.model_spec[ins]['variances'] = self.data.depth_err[ins] ** 2 + parameter_values['sigma_w_' + ins ] ** 2
 
 
-    def generate_highres_models(self, parameter_values):
-        """High-resolution models of all high-resolution data sets, {ins: dict} (see highres_model.HighResModel.generate).
-        Stellar contamination is not included."""
-        self.generate_forward_models(dict(parameter_values), rebin=False)
-        if not self.modelOK:
-            raise ValueError(f'Invalid forward model: {self.invalid_reason or "the model could not be computed"}.')
-        wavelength, spectrum, star_flux = self._highres_spectrum('FORWARD')
-        return { ins: hr.generate(wavelength, spectrum, star_flux=star_flux, **self.data.highres_parameters(ins, parameter_values))
-                 for ins, hr in self.data.highres_models.items() }
+    def generate_highres_models(self, parameter_values=None):
+        """High-resolution models of all high-resolution data sets, {ins: dict} (see highres_model.HighResModel.generate), for the
+        parameter values (default: the posterior medians after a fit). Stellar contamination is not included."""
+        if not self.data.highres_models:
+            raise ValueError('There are no high-resolution data (highres).')
+        if parameter_values is None:
+            if self.posteriors is None:
+                raise ValueError('generate_highres_models needs the parameter values.')
+            parameter_values = self.median_posterior_samples
+        fixed = { name: prior['hyperparameters'] for name, prior in self.priors.items() if prior['distribution'].lower() == 'fixed' }
+        parameter_values = {**fixed, **self.internal_parameter_names(parameter_values)}
+        self.modelOK, self.invalid_reason, self._native = True, None, {}
+        self._set_composition(parameter_values)
+        out = {}
+        for ins, hr in self.data.highres_models.items():
+            spectrum = self._highres_spectrum(ins, parameter_values)
+            if spectrum is None:
+                raise ValueError(f'Invalid forward model: {self.invalid_reason or "the model could not be computed"}.')
+            out[ins] = hr.generate(*spectrum[:2], star_flux=spectrum[2], **self.data.highres_parameters(ins, parameter_values))
+        return out
 
-    def _highres_spectrum(self, leader):
-        ## The last spectrum of the model of instrument leader, before any convolution: (wavelength [micron], depth [ppm],
-        ## stellar flux (occultations) or None).
-        native = self._native[leader]
-        value, star_flux = native['value'], native.get('star_flux', None)
+    def _highres_spectrum(self, ins, parameter_values):
+        ## Spectrum of the high-resolution data set ins, before any convolution: (wavelength [micron], depth [ppm], stellar
+        ## flux (occultations) or None), or None for an invalid model. In fits, it is the data set's part of the spectrum of
+        ## its group (see load._spectrum_groups); forward runs have one spectrum.
+        group = ins if ins in self.data.highres_instruments else 'FORWARD'
+        leader = self.data.spectrum_group[group]
+        if self.modelOK and leader not in self._native:
+            self._native[leader] = self._native_spectrum(leader, parameter_values)
+        if not self.modelOK:
+            return None
+        native, dd = self._native[leader], self.data_dict[group]
+        part = slice(np.searchsorted(native['wavelength'], dd['wav_min'], side='left'),
+                     np.searchsorted(native['wavelength'], dd['wav_max'], side='right'))
+        value, star_flux = native['value'][part], native.get('star_flux', None)
         if self.data.code == 'petit':
             value = value * 1e6 if star_flux is not None else ( value / native['rst_cm'] )**2 * 1e6
-        return native['wavelength'], value, star_flux
+        return native['wavelength'][part], value, None if star_flux is None else star_flux[part]
+
+    def highres_loglikelihood(self, parameter_values):
+        """Log-likelihood of each high-resolution data set, {ins: value} (see highres_model), or None for an invalid model. Call
+        generate_forward_models with the same parameter values first."""
+        out = {}
+        for ins in self.data.highres_instruments:
+            spectrum = self._highres_spectrum(ins, parameter_values)
+            if spectrum is None:
+                return None
+            out[ins] = self.data.highres_models[ins].loglike(*spectrum[:2], star_flux=spectrum[2],
+                                                             **self.data.highres_parameters(ins, parameter_values))
+        return out
 
     def _add_continuum(self, ins):
         ## 'crosscorr' likelihood: add the continuum of the last binned model to the current model of instrument ins, which
@@ -3444,7 +3607,7 @@ class model(object):
         ## composition, and equilibrium chemistry. Returns a dict over the modelled instruments (or the profiles of
         ## instrument); the entry is None for an invalid model (e.g., invalid abundances or chemistry).
         parameter_values = self.internal_parameter_names(dict(parameter_values))
-        instruments = self.instruments if instrument is None else [instrument]
+        instruments = self.instruments + self.data.highres_instruments if instrument is None else [instrument]
         instruments = [ins for ins in instruments if self.data_dict[ins]['temperature_profile'] is not None]
         self.modelOK = True
         self.invalid_reason = None
@@ -3884,6 +4047,13 @@ class model(object):
                         'ERROR: Failed to compute GP log-likelihood for instrument ' +
                         ins + '.\n' + str(e)
                     )
+
+        ## High-resolution data. Their spectra are computed here, since only the likelihood needs them.
+        if self.data.highres_instruments:
+            highres_log_like = self.highres_loglikelihood(parameter_values)
+            if highres_log_like is None:
+                return -1e101                   # invalid model (modelOK is False)
+            log_like += sum(highres_log_like.values())
 
         return log_like
 

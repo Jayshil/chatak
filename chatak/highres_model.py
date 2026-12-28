@@ -309,6 +309,7 @@ class HighResModel(object):
             self._level_norm[self._used] = 1. / np.add.reduceat(self._background**2, first[self._used], axis=1).T
         self._template = None if not self.transmission else -1e-6 * self.weight[:, None] * self._background
         self._star = None
+        self._checked_size = None
 
     def _phase_weight(self, function):
         phase = self.data.phase
@@ -342,6 +343,9 @@ class HighResModel(object):
             raise ValueError(f'The model spectrum covers {wavelength[0]:.5f}-{wavelength[-1]:.5f} micron, but the '
                              f'high-resolution data {self.name} need {lo:.5f}-{hi:.5f} micron (with the Doppler shifts and '
                              'the broadening).')
+        if self._checked_size == wavelength.size:
+            return                          # (only once for each model grid)
+        self._checked_size = wavelength.size
         inside = ( wavelength >= lo ) & ( wavelength <= hi )
         resolution = 1. / np.median(np.diff(np.log(wavelength[inside])))
         if resolution < MIN_OVERSAMPLING * self.data.resolving_power * 0.99:

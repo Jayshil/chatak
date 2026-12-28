@@ -602,7 +602,7 @@ def _bear_contribution_spectra(mod, instrument, bear, dd, wavelength, total, spe
 def _line_species(data):
     ## Line species (chemical formulas) of all instruments, in the order of the priors.
     out = []
-    for ins in data.instruments:
+    for ins in data.instruments + data.highres_instruments:
         for ls in data.data_dict[ins]['line_species']:
             base = chem.species_basename(ls)
             if base not in out:
@@ -1028,6 +1028,9 @@ class RetrievalPlots(object):
 
         self.atmosphere_instruments = [ins for ins in self.instruments
                                        if self.data.data_dict[ins]['temperature_profile'] is not None]
+        ## Only high-resolution data have an atmosphere: atmosphere() and the derived quantities use theirs.
+        self.highres_atmosphere = [] if self.atmosphere_instruments else list(self.data.highres_instruments)
+        self.atmosphere_instruments += self.highres_atmosphere
         self.instrument_colors = { ins: PALETTE[i % len(PALETTE)] for i, ins in enumerate(self.instruments) }
         self.line_species = _line_species(self.data)
         self.colors = species_colors(self.line_species)
@@ -1091,7 +1094,7 @@ class RetrievalPlots(object):
             instruments = list(self.atmosphere_instruments if atmosphere else self.instruments)
         elif isinstance(instruments, str):
             instruments = [instruments]
-        unknown = [ins for ins in instruments if ins not in self.instruments]
+        unknown = [ins for ins in instruments if ins not in self.instruments + ( self.highres_atmosphere if atmosphere else [] )]
         if unknown:
             raise ValueError(f'Unknown instruments {unknown}; available: {self.instruments}.')
         if atmosphere:
@@ -1171,13 +1174,16 @@ class RetrievalPlots(object):
                 out[ins]['offset'].append(float(p['offset_' + ins]))
                 out[ins]['sigma_w'].append(float(p['sigma_w_' + ins]))
             for ins in self.atmosphere_instruments:
-                atmospheres[ins].append(self.model.current_atmosphere(ins))
+                atmospheres[ins].append(self.model.get_atmosphere(p, instrument=ins) if ins in self.highres_atmosphere
+                                        else self.model.current_atmosphere(ins))
         if len(used) == 0:
             raise RuntimeError('None of the posterior samples gives a valid model.')
         for ins in self.instruments:
             out[ins] = { key: np.array(value) for key, value in out[ins].items() }
             if ins in atmospheres:
                 out[ins]['atmosphere'] = _stack_atmospheres(atmospheres[ins])
+        for ins in self.highres_atmosphere:
+            out[ins] = {'atmosphere': _stack_atmospheres(atmospheres[ins])}
         return {'version': CACHE_VERSION, 'indices': np.array(used), 'nposterior': self.nposterior,
                 'instruments': self.instruments, 'samples': out}
 
@@ -1713,6 +1719,8 @@ class RetrievalPlots(object):
         save : bool
             Save the figure(s) as <pout>/opacity_contributions[_<mode>].<format>.
         """
+        if self.highres_atmosphere:
+            raise ValueError('opacity_contributions needs an instrument with binned spectra; there are only high-resolution data.')
         p = self.median_parameters if parameter_values is None else parameter_values
         instruments = self._instruments(instruments, atmosphere=True)
         groups = {}

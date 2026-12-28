@@ -98,14 +98,15 @@ def normalize_settings(settings, likelihood):
     return {ins: _check_settings(settings, '') for ins in instruments}
 
 
-def check_priors(priors, likelihood):
-    """Raises an error for priors that do not work with the likelihoods of the instruments."""
+def check_priors(priors, likelihood, highres=()):
+    """Raises an error for priors that do not work with the likelihoods of the instruments. highres: names of high-resolution
+    data, which also have a line scale."""
     crosscorr = [ins for ins, value in likelihood.items() if value == 'crosscorr']
     for pri in priors:
         vec = pri.split('_')
         if vec[0] == LINE_SCALE:
             others = [ins for ins in likelihood if ins in vec[1:] and ins not in crosscorr]
-            if others or not crosscorr:
+            if others or not ( crosscorr or highres ):
                 raise ValueError(f"The prior {pri} (line scale) is only for instruments with the 'crosscorr' likelihood"
                                  + ( f', not {", ".join(others)}.' if others else '.' ))
         for ins in crosscorr:
