@@ -399,8 +399,10 @@ class NativeRetrieval(object):
         ## for the sampler's worker processes).
         self.terms = []
         self._plan_planet(data)
+        first = len(self.terms)
         self._plan_chemistry(data)
         self._plan_temperature(data)
+        self.atmosphere_terms = self.terms[first:]
         self._plan_clouds(data)
         self._plan_stellar_contamination(data)
         self._plan_highres(data)
@@ -415,7 +417,7 @@ class NativeRetrieval(object):
         ## No BeAR objects yet (in this process)
         self._retrieval, self._retrieval_pid = None, None
         self._grid_wavelengths, self._grid_order = None, None
-        self._highres_object = None
+        self._highres_object, self._structure_object = None, None
         self._highres_parts, self._star_nodes = {}, {}
 
     # ------------------------------------------------------------------------------------------------ checks
@@ -1113,7 +1115,7 @@ class NativeRetrieval(object):
 
     def __getstate__(self):
         state = self.__dict__.copy()
-        state.update(_retrieval=None, _retrieval_pid=None, _highres_object=None, _highres_parts={}, _star_nodes={})
+        state.update(_retrieval=None, _retrieval_pid=None, _highres_object=None, _structure_object=None, _highres_parts={}, _star_nodes={})
         return state
 
     @property
@@ -1307,24 +1309,46 @@ class NativeRetrieval(object):
         ## BeAR returns -1e30 for the models it rejects
         return None if log_like <= -1e30 else float(log_like)
 
+    @property
+    def structure_object(self):
+        """The object that gives the atmospheric structure: this one, or, for occultations (BeAR returns nothing for them), a copy with
+        BeAR's transmission model and the same temperatures and chemistry (built at its first use, on the CPU; no spectra)."""
+        if self.mode == 'transmission' and not self.use_folder:
+            return self
+        if self._structure_object is None:
+            other = copy.copy(self)
+            other._reset()
+            other.output_dir = os.path.join(self.output_dir, 'structure')
+            os.makedirs(other.output_dir, exist_ok=True)
+            other.mode, other.likelihood, other.use_folder, other.error_inflation, other.use_gpu = 'transmission', 'chatak', False, False, False
+            other.instruments, other.resolution, other.stellar_check, other.cloud_names = [], FORWARD_BIN_RESOLUTION, None, None
+            other.cloud_models, other.modules = [], []
+            ## (the radii and the reference pressure only set the altitudes, which are not used)
+            other.reference_pressure = float(self.pressures[self.pressures.size // 2])
+            other.terms = [ term for term in self.terms if term[0] == 'log_g' ] + \
+                          [('reference_radius', 'constant', (RSUN_CM / 10.,)), ('star_radius', 'constant', (RSUN_CM,))] + self.atmosphere_terms
+            lower = min([ np.min(o['lower']) for o in self.observations ] + [ self.ranges[ins][0] for ins in self.highres ])
+            other.observations = [self._grid_observation('structure', lower, 1.01 * lower)]
+            self._structure_object = other
+        return self._structure_object
+
     def atmosphere(self, parameter_values, species):
         """Atmospheric structure of BeAR's model: {'pressures' [bar], 'temperatures' [K], 'vmr': {species: VMR}} over
         the levels (ascending pressures), or None for invalid parameters."""
         vector, _ = self.parameter_vector(parameter_values, shifts=False)
         if vector is None:
             return None
-        out = self.retrieval.computeAtmosphereStructure(vector, list(species))
+        structure = self.structure_object
+        if structure is not self:
+            vector, _ = structure.parameter_vector(parameter_values, shifts=False)
+        out = structure.retrieval.computeAtmosphereStructure(vector, list(species))
         if out.neglect_model:
             return None
         pressures = np.asarray(out.pressure, dtype=float)
         order = np.argsort(pressures)
         mixing = np.asarray(out.mixing_ratios, dtype=float)
-        if mixing.size == 0:
-            ## (BeAR's occultation model returns the temperatures, but no mixing ratios)
-            vmr = {}
-        else:
-            if mixing.shape[0] != len(species):
-                mixing = mixing.T
-            vmr = { sp: mixing[k][order] for k, sp in enumerate(species) }
+        if mixing.shape[0] != len(species):
+            mixing = mixing.T
+        vmr = { sp: mixing[k][order] for k, sp in enumerate(species) }
         return {'pressures': pressures[order], 'temperatures': np.asarray(out.temperature, dtype=float)[order],
                 'vmr': vmr}

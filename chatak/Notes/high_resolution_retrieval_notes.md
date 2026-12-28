@@ -233,7 +233,20 @@ $\chi^2(\alpha)=\sum_i[\mathbf F(\mathbf d-\alpha\mathbf g)]_i^2/\sigma_i^2$:
 
 **Cluster**, from tests/: `bsub < cluster/submit_crosscorr_retrievals_gpu.lsf` (6 injection retrievals, bear-native,
 GPU) and `bsub < cluster/submit_crosscorr_retrievals_petit.lsf` (4, petitRADTRANS, CPU), then
-`python Retrieval_crosscorr_injection.py --compare`. Results: submitted 2026-12-28.
+`python Retrieval_crosscorr_injection.py --compare`.
+
+**Cluster results** (2026-12-28; all 10 jobs finished; BeAR on a V100: 0.2-0.6 h, petitRADTRANS: 1.3-1.8 h)
+- Continuum systematics bias `'gaussian'`: log H2O -3.4 sigma (BeAR) and -3.2 sigma (petitRADTRANS). `'crosscorr'` gives the same posteriors
+  with and without them (BeAR: medians of the abundances within 0.04 dex), all within 2.2 sigma (BeAR) and 1.5 sigma (petitRADTRANS).
+- All BeAR runs have T ~ 2 sigma low and CO2 ~ 1.8 sigma high. This is the noise realisation: to first order it predicts -2.0 and +1.5 sigma
+  (gaussian; crosscorr -2.0, +1.3); all 7 shifts together have chi2 = 6.8 (7 expected).
+- `'regressors'` should equal `'crosscorr-fixed'`, but its uncertainties are 5-12% smaller (rprs: 27%), its medians differ by 0.2-0.3 sigma,
+  and lnZ is 1.3 too high (4 sigma). The likelihoods are the same (checked); the cause is the sampler: dynesty's random slices with the
+  default number of steps (3 + number of parameters) do not explore the long, curved radius-continuum degeneracy. A toy with this
+  degeneracy shows the same: lnZ too high by 4, 1.5, 0.7 (+-0.6) with 5, 20, 60 steps, and correct widths from 20 steps on. A plain
+  Gaussian in 13 dimensions is fine with the default. So: prefer `'crosscorr-fixed'` to continuum regressors, or use `slices=60` in `fit`.
+- Bug fixed: with sampler='dynesty' (static) and dynesty 3, `fit` ignored the options of the sampler (`slices`, `bound`, `sample`), without a
+  warning. Results with the defaults do not change.
 
 ## 8b. Stage 2: high-resolution data container
 
@@ -408,6 +421,57 @@ mean IGRINS spectrum are at +2 km/s, which agrees with the file's $v_{\rm sys}$ 
   and measures the times (the ones in section 5 are BeAR's and an estimate). Run it before retrievals with `bear-native`.
 - BeAR's `highResLayout` crashes in CPU builds (`totalPixels()` is only set with the GPU memory); chatak does not use it.
 
+## 8f. Stage 6: validation
+
+**Cluster retrievals** (`tests/Retrieval_highres.py`, `tests/cluster/submit_highres_retrievals_gpu.lsf`; results: not yet run)
+- `code='bear-native'` on the GPU, WASP-77 A b IGRINS night. 13 free parameters: H2O, CO, CO2, CH4, the Madhusudhan & Seager profile (6), `Kp`,
+  `dv`, `linescale_IGRINS`. Priors of BeAR's paper. `log10Pset = -6` (fixed) makes `Tref` the temperature at the top, as T0 in the papers.
+- Configurations: 1 real planet, `'chatak'`; 2 `'bear'`; 3 eight components; 4 R = 125,000; 5, 6 simulated planet injected into the real
+  night at ($K_p$, $\Delta v$) = (-200, -20) and (-150, 50); 7 the same with white noise; 8 as 5 with a simulated LR eclipse spectrum.
+- Injection as in Appendix C of BeAR's paper: observed fluxes $\times(1+p)$ at velocities away from the real planet, new patterns; $p$ at R = 500,000.
+- `python Retrieval_highres.py --compare`: table with the published values. Not included, unlike in the papers: 13CO, H2S, NH3, HCN (`--species`).
+- 9: as 2 with `--slices 40`, to test whether the default steps of the sampler are enough (see the `'regressors'` result in 8a).
+- GPU check of stage 5 passed (V100, 2026-12-28): the lnL of `'bear'`, and of `'bear-native'` with chatak's likelihood, agree to 0.01-0.02 on the
+  GPU and the CPU; BeAR's own likelihood is 11 higher (it subtracts a quadratic), with similar changes. Time per likelihood: 0.12 s
+  (chatak, mostly CPU), 0.008 s (BeAR). Estimated run times: 6-20 h (chatak), 2-6 h (bear).
+
+Published results for this night:
+
+| | BeAR's paper (2026) | Smith et al. 2024a | Line et al. 2021 |
+|---|---|---|---|
+| log H2O | -3.74 (+0.15 -0.12) | -3.97 (+0.11 -0.10) | (range of the mixing ratio: 0.95-1.5e-4) |
+| log CO | -3.65 (+0.22 -0.20) | -3.81 (+0.19 -0.17) | (1.2-2.6e-4) |
+| C/O | 0.57 ± 0.07 | 0.59 ± 0.07 | 0.59 ± 0.08 |
+| [(C+O)/H] | -0.29 (+0.17 -0.15) | -0.53 (+0.16 -0.13) | -0.48 ± 0.14 |
+| $K_p-192.06$, $\Delta v$ (km/s) | -0.45 ± 0.9, -6.6 ± 0.6 | -1.26 ± 0.85, -5.3 ± 0.5 | |
+
+**Are the uncertainties right?** (`tests/Check_highres_uncertainties.py`, run on the laptop 2026-12-28; no retrievals)
+50 injections at different velocities. For each, the shift of the best fit from the injected values to first order (score and Fisher
+matrix), divided by its quoted uncertainty. The scatter of this ratio should be 1 (mean of 7 parameters; one parameter: ± 10%):
+
+| Noise | 4 components | 8 components |
+|---|---|---|
+| white | 1.11 | 1.11 |
+| real (IGRINS) | **1.40** (1.3 to 1.5) | 1.48 (1.4 to 1.6) |
+
+- With real noise, the quoted uncertainties are too small by a factor of about 1.4. BeAR's paper: 1.5 to 2.2 from four retrievals.
+- Most of it comes from correlated noise in neighbouring pixels: correlation 0.37 one pixel apart, 0.02 to 0.03 for 2 to 10 pixels
+  (white noise: 0). The likelihood counts every pixel as independent. This correlation alone predicts factors of 1.24 to 1.33.
+- With real noise there are also shifts of the temperature gradient and the line scale (degenerate with each other): +0.6 sigma on average with
+  4 components, -0.9 with 8; none with white noise. H2O, CO: +0.2 and +0.1 with 4, -0.4 with 8. Four components are the better choice here.
+- "Quoted" means the uncertainty from the same (linearised) fit, not a published value. Uncertainties of the real retrievals should be like those of
+  BeAR's paper, which has the same likelihood and the same problem: it says so itself (Sect. 6.1, App. C.2), and names correlated
+  residuals as the likely cause. It did not correct its results; it recommends calibration with injections.
+- The planet injected here is weaker than the real one (lnL gain 180; BeAR's paper: lnZ 382), so its uncertainties are ~1.5 times larger.
+- Limits: linearised model; the 50 injections share the noise of one night, so they are not fully independent; other nights and instruments can differ.
+- Until there is a correction in the likelihood, multiply uncertainties from this night by ~1.4. Possible correction (not implemented; to be
+  decided): divide $\ln\mathcal L_{\rm HR}$ by a factor for the correlation, measured from the residuals or given by the user (here $1.4^2\approx2$).
+  It also matters for joint fits, where HR data now have too much weight against the LR data.
+
+**Bug fixed**: with `code='bear-native'` and eclipses, all retrieval plots and `get_atmosphere` failed (`KeyError`): BeAR's occultation model does not
+return its atmosphere. It now comes from BeAR's transmission model with the same temperatures and chemistry (`NativeRetrieval.structure_object`;
+no spectra are computed with it). Likelihoods are unchanged. Test: `test_atmosphere_of_eclipses`.
+
 ## 9. Plan
 
 | Stage | Content | Status |
@@ -416,8 +480,8 @@ mean IGRINS spectrum are at +2 km/s, which agrees with the file's $v_{\rm sys}$ 
 | 2 | `HighResData` container: masking, PCA/SysRem/basis, projection, save/restore | implemented 2026-12-27 |
 | 3 | HR model and likelihood in chatak (numpy reference, then numba), `generate_highres_models()` | implemented 2026-12-28 |
 | 4 | Joint and HR-only fits with `code='bear'` and `'petit'`; LR results must not change | implemented 2026-12-28; no complete retrieval yet |
-| 5 | HR in `bear-native` with both likelihood options; checked against each other and `code='bear'` | implemented 2026-12-28 (CPU); GPU check to be run |
-| 6 | Validation on the cluster: WASP-77 A b emission, injection tests, model resolution | |
+| 5 | HR in `bear-native` with both likelihood options; checked against each other and `code='bear'` | implemented 2026-12-28 (CPU); GPU check submitted 2026-12-28 |
+| 6 | Validation on the cluster: WASP-77 A b emission, injection tests, model resolution | scripts and uncertainty check done 2026-12-28 (section 8f); cluster retrievals to be run |
 | 7 | Diagnostics and plots: $K_p$–$\Delta v$ maps, trails, dependence on the number of components | |
 | Later | smearing within exposures, JWST time series as HR data | |
 

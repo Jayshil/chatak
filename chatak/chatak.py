@@ -1,5 +1,6 @@
 import numpy as np
 import ast
+import inspect
 
 try:
     from petitRADTRANS.spectral_model import SpectralModel
@@ -2292,7 +2293,7 @@ class fit(object):
                 if self.nthreads is None:
                     # As with the other samplers, first extract list of possible args (try-except for back-compatibility with prior dynesty versions):
                     try:
-                        args = vars(DynestySampler)['__init__'].__code__.co_varnames
+                        args = list(inspect.signature(DynestySampler).parameters)      # (NestedSampler has no __init__ of its own in dynesty 3)
                     except:
                         args = vars(DynestySampler).keys()
 
@@ -2344,7 +2345,7 @@ class fit(object):
                     # Before running the whole multithread magic, match kwargs with functional arguments (try-except 
                     # for back-compatibility with prior dynesty versions):
                     try: 
-                        args = vars(DynestySampler)['__init__'].__code__.co_varnames
+                        args = list(inspect.signature(DynestySampler).parameters)      # (NestedSampler has no __init__ of its own in dynesty 3)
                     except:
                         args = vars(DynestySampler).keys()
 
