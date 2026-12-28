@@ -240,7 +240,7 @@ def _sums_loop(spectrum, start, step, shifts, x, offsets, template, background, 
 
 
 if numba is not None:
-    _jit = numba.njit(cache=True, fastmath={'reassoc', 'contract', 'nsz', 'arcp'})
+    _jit = numba.njit(cache=True, nogil=True, fastmath={'reassoc', 'contract', 'nsz', 'arcp'})
     _convolve_loop, _sums_loop = _jit(_convolve_loop), _jit(_sums_loop)
 
 
@@ -275,7 +275,7 @@ class HighResModel(object):
         self._good = [np.where(good)[0] for good in data.good]
         self._offsets = np.concatenate([[0], np.cumsum([i.size for i in self._good])]).astype(np.int64)
         ## (C order: the fast loops run over the pixels of one exposure)
-        pack = lambda values: np.ascontiguousarray(np.concatenate([values[k][..., i] for k, i in enumerate(self._good)], axis=-1))
+        pack = self._pack
         self._x = C_KMS * np.log(pack(data.wavelength))
         self._background, f = pack(data.background), pack(data.filtered)
         self._weighted = data.flux_err is not None
@@ -310,6 +310,10 @@ class HighResModel(object):
         self._template = None if not self.transmission else -1e-6 * self.weight[:, None] * self._background
         self._star = None
         self._checked_size = None
+
+    def _pack(self, values):
+        ## The used pixels of all orders of an array (orders, ..., pixels), one after the other
+        return np.ascontiguousarray(np.concatenate([values[k][..., i] for k, i in enumerate(self._good)], axis=-1))
 
     def _phase_weight(self, function):
         phase = self.data.phase
@@ -421,9 +425,14 @@ class HighResModel(object):
         processed model G: chi2(alpha) = chi2_null - 2 alpha sum(f G / sigma^2) + alpha^2 sum(G^2 / sigma^2)."""
         if self.backend == 'numpy':
             return self._sums_numpy(wavelength, spectrum, Kp, dv, vrot, sigwind, star_flux)
-        flux, start, step, shifts = self._prepare(wavelength, spectrum, Kp, dv, vrot, sigwind, star_flux)
-        return _sums_loop(flux, start, step, shifts, self._x, self._offsets, self._template, self._background,
-                          self._level_norm, self._wf, self._w, self._weighted, self._left, self._right, self._ncomp, self._poly, self._inverse)
+        return self._sums_at(*self._prepare(wavelength, spectrum, Kp, dv, vrot, sigwind, star_flux))
+
+    def _sums_at(self, flux, start, step, shifts, wf=None, time_filter=True):
+        ## sums() (numba) from the result of _prepare. wf: other data / sigma^2 (packed pixels); time_filter=False: the time patterns
+        ## are not removed from the model
+        return _sums_loop(flux, start, step, shifts, self._x, self._offsets, self._template, self._background, self._level_norm,
+                          self._wf if wf is None else wf, self._w, self._weighted, self._left, self._right,
+                          self._ncomp if time_filter else np.zeros_like(self._ncomp), self._poly, self._inverse)
 
     def loglike_from_sums(self, cross, power, linescale=1.):
         """lnL of each spectrum (orders, exposures). linescale=None: the line scale that maximises the likelihood of each

@@ -31,11 +31,15 @@ Expected results:
 
 Other modes:
     --check      no retrieval: a few likelihoods and their time
+    --plots      velocity maps, trail, dependence on the time patterns, noise test, and calibrated uncertainties of a finished retrieval
+                 (give the options of the retrieval, --gpu included; a few minutes on a CPU); results in the folder plots/. Retrievals
+                 make them at their end, in retrieval/
     --compare    table of the results of all finished retrievals (Analysis/HighRes_*/)
 
 Examples:
     python Retrieval_highres.py --data wasp77 --gpu
     python Retrieval_highres.py --data injection --track -200 -20 --joint --gpu
+    python Retrieval_highres.py --data wasp77 --gpu --plots
     python Retrieval_highres.py --compare
 
 Environment: BEAR_PATH, BEAR_MOLECULE_PATH, BEAR_CIA_PATH, BEAR_OPACITY_FOLDERS (see cluster/bear_env.sh).
@@ -45,6 +49,7 @@ import copy
 import gc
 import json
 import os
+import shutil
 import sys
 import time
 from glob import glob
@@ -95,6 +100,7 @@ def parse_args():
     parser.add_argument('--out', default=None, help='output folder (default: Analysis/HighRes_<configuration>)')
     parser.add_argument('--restart', action='store_true', help='ignore an existing checkpoint')
     parser.add_argument('--check', action='store_true', help='a few likelihoods; no retrieval')
+    parser.add_argument('--plots', action='store_true', help='figures of the high-resolution data for a finished retrieval')
     parser.add_argument('--compare', action='store_true', help='table of the finished retrievals')
     args = parser.parse_args()
     if args.joint and args.data == 'wasp77':
@@ -302,8 +308,48 @@ def plots(res, args):
         figures.corner(save=True)
         if args.joint:
             figures.full_model(save=True)
+        highres_plots(figures, args)
     except Exception as e:
         print(f'Plots not made: {e!r}')
+
+
+def highres_plots(figures, args):
+    """Velocity maps, trail, dependence on the time patterns, and noise test (chatak/highres_maps.py), and calibrated_errors.txt: the
+    uncertainties of the retrieval, and multiplied by the factor of the noise test."""
+    threads, q = max(args.nthreads, 4), figures.data.highres_parameters('IGRINS', figures.median_parameters)
+    figures.velocity_map(nthreads=threads, save=True)
+    for species in ('H2O', 'CO'):
+        figures.velocity_map(species=species, Kp=q['Kp'] + np.arange(-96., 97., 8.), dv=q['dv'] + np.arange(-99., 100., 3.), nthreads=threads, save=True)
+    figures.trail(save=True)
+    figures.components(save=True)
+    _, _, test = figures.noise_test(nthreads=threads, save=True)
+    lines = [f'# scatter of the detections without a planet: {test["factor"]:.2f} +- {test["factor_error"]:.2f} (1 for independent pixels)',
+             f'# {"parameter":<16s} {"median":>10s} {"+1sigma":>10s} {"-1sigma":>10s} {"+calibrated":>12s} {"-calibrated":>12s}']
+    if args.joint:
+        lines.insert(1, '# (joint fit: the factor only applies to what the high-resolution data determine)')
+    for name, values in derived(figures.posterior, args.species).items():
+        q16, q50, q84 = np.percentile(values, [16, 50, 84])
+        lines.append(f'{name.replace(" ", "_"):<18s} {q50:10.5g} {q84 - q50:10.3g} {q50 - q16:10.3g} {test["factor"] * ( q84 - q50 ):12.3g} {test["factor"] * ( q50 - q16 ):12.3g}')
+    print('\n'.join(lines))
+    with open(os.path.join(figures.pout, 'calibrated_errors.txt'), 'w') as f:
+        f.write('\n'.join(lines) + '\n')
+
+
+def plots_only(args, out, prefix):
+    ## --plots: from the saved posterior samples, in the folder plots (the results of the retrieval are not changed)
+    import matplotlib
+    matplotlib.use('Agg')
+    from chatak import RetrievalPlots
+    posteriors, folder = os.path.join(out, 'retrieval', prefix + 'posteriors.pkl'), os.path.join(out, 'plots')
+    if not os.path.exists(posteriors):
+        sys.exit(f'No finished retrieval: {posteriors} does not exist.')
+    if args.data != 'wasp77' and not os.path.exists(os.path.join(out, 'simulated.npz')):
+        sys.exit(f'{out} has no simulated.npz (the simulated data of the retrieval).')
+    args.gpu = False                # (only a few spectra)
+    night, depth = make_night(args, out)
+    data = setup(args, night, folder, args.resolution, args.likelihood, depth)
+    shutil.copy(posteriors, folder)
+    highres_plots(RetrievalPlots(data.fit(sampler=args.sampler), cache=False), args)
 
 
 def compare():
@@ -329,10 +375,14 @@ def main():
     if args.compare:
         return compare()
     out = args.out or os.path.join(HERE, 'Analysis', ( 'HighResCheck_' if args.check else 'HighRes_' ) + tag(args))
+    if args.plots and not os.path.isdir(out):
+        sys.exit(f'No retrieval in {out}.')
     os.makedirs(out, exist_ok=True)
     if args.check:
         return check(args, out)
     prefix = {'dynamic_dynesty': '_dynesty_DNS_', 'dynesty': '_dynesty_NS_'}.get(args.sampler, args.sampler + '_')
+    if args.plots:
+        return plots_only(args, out, prefix)
     resume = os.path.exists(os.path.join(out, 'retrieval', prefix + '_checkpoint.pkl')) and not args.restart
     print(f'Configuration: {tag(args)}; output: {out}; nthreads: {args.nthreads}; resume: {resume}', flush=True)
     night, depth = make_night(args, out)

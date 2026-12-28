@@ -27,7 +27,7 @@ import matplotlib.pyplot as plt
 from matplotlib import font_manager, ticker
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
-from matplotlib.colors import to_rgba
+from matplotlib.colors import LinearSegmentedColormap, to_rgba
 from cycler import cycler
 import astropy.units as u
 from tqdm import tqdm
@@ -36,9 +36,10 @@ from . import chemistry as chem
 from . import composition
 from . import clouds
 from . import bear_utils as bu
+from . import highres_maps
 
 __all__ = ['ForwardPlots', 'RetrievalPlots', 'STYLE', 'PALETTE', 'use_style', 'styled', 'bin_spectrum',
-           'contribution_spectra']
+           'contribution_spectra', 'plot_velocity_map', 'plot_trail', 'plot_components', 'plot_noise_test']
 
 # --------------------------------------------------------------------------------------------------------------------
 #                                                   Style
@@ -314,6 +315,137 @@ def _savefig(fig, pout, name, fmt):
     path = os.path.join(pout, f'{name}.{fmt}')
     fig.savefig(path)
     return path
+
+
+# --------------------------------------------------------------------------------------------------------------------
+#                                     High-resolution data (results of highres_maps.py)
+# --------------------------------------------------------------------------------------------------------------------
+
+#: Diverging colours of detections: negative (orange), 0 (neutral), positive (blue).
+DETECTION_CMAP = LinearSegmentedColormap.from_list('chatak_detection', ['#8a3410', '#eb6834', '#f3b79c', '#f4f3f0', '#9dc1ec',
+                                                                        '#2a78d6', '#123c70'])
+_KMS = r'km s$^{-1}$'
+_DETECTION = r'Detection [$\sigma$, white noise]'
+
+
+def _detection_image(fig, ax, x, y, values):
+    limit = np.nanmax(np.abs(values))
+    image = ax.pcolormesh(x, y, values, cmap=DETECTION_CMAP, vmin=-limit, vmax=limit, shading='nearest', rasterized=True)
+    bar = fig.colorbar(image, ax=ax, pad=0.02, aspect=30)
+    bar.outline.set_linewidth(0.6)
+    return bar
+
+
+@styled
+def plot_velocity_map(result, mark=None, label=None):
+    """Map of the detection in Kp and dv (from highres_maps.velocity_map), and its cut through the Kp of `mark`. mark: (Kp, dv) of
+    the planet, e.g. the posterior medians (default: the highest point); label: a title. Returns the figure and the axes."""
+    Kp, dv, z = result['Kp'], result['dv'], result['detection']
+    best = highres_maps.peak(result)
+    mark = best[:2] if mark is None else mark
+    fig, (ax, cut) = plt.subplots(2, 1, figsize=(0.75 * WIDTH, 0.72 * WIDTH), sharex=True, layout='constrained',
+                                  gridspec_kw={'height_ratios': [2.6, 1.]})
+    _detection_image(fig, ax, dv, Kp, z).set_label(_DETECTION)
+    ## Cross hairs that leave the planet visible
+    width, height = np.ptp(dv), np.ptp(Kp)
+    for lo, hi in ((dv[0], mark[1] - 0.09 * width), (mark[1] + 0.09 * width, dv[-1])):
+        ax.plot([lo, hi], [mark[0]] * 2, color=INK, lw=0.8, ls=(0, (4, 3)))
+    for lo, hi in ((Kp[0], mark[0] - 0.13 * height), (mark[0] + 0.13 * height, Kp[-1])):
+        ax.plot([mark[1]] * 2, [lo, hi], color=INK, lw=0.8, ls=(0, (4, 3)))
+    ax.set_ylabel(rf'$K_{{\rm p}}$ [{_KMS}]')
+    ax.set_title(( f'{label}: ' if label else '' ) + rf'{"highest" if label else "Highest"} detection {best[2]:.1f}$\,\sigma$ at $K_{{\rm p}}$ = {best[0]:.0f}, $\Delta v$ = {best[1]:.0f} {_KMS}')
+    ax.set_xlim(dv[0], dv[-1])
+    ax.set_ylim(Kp[0], Kp[-1])
+    row = np.argmin(np.abs(Kp - mark[0]))
+    cut.axhspan(-1., 1., color=MUTED, alpha=0.25, lw=0)
+    cut.plot(dv, z[row], color=PALETTE[0])
+    cut.axvline(mark[1], color=INK, lw=0.8, ls=(0, (4, 3)), zorder=0)
+    cut.set_xlabel(rf'$\Delta v$ [{_KMS}]')
+    cut.set_ylabel(r'Detection [$\sigma$]')
+    cut.text(0.015, 0.93, rf'$K_{{\rm p}}$ = {Kp[row]:.0f} {_KMS}', transform=cut.transAxes, va='top', color=INK2, fontsize=9)
+    return fig, (ax, cut)
+
+
+@styled
+def plot_trail(result, Kp, dv=0., half_width=100., label=None):
+    """Cross-correlation of each exposure (from highres_maps.trail) with the track of a planet with Kp and dv, and the sum of all
+    exposures in its rest frame, within half_width (km/s) of the planet. Returns the figure and the axes."""
+    v, phase = result['velocity'], result['phase']
+    order = np.argsort(phase)
+    fig, (ax, total) = plt.subplots(1, 2, figsize=(WIDTH, 0.45 * WIDTH), layout='constrained', gridspec_kw={'width_ratios': [1.45, 1.]})
+    _detection_image(fig, ax, v, phase[order], result['detection'][order]).set_label(r'Detection per exposure [$\sigma$]')
+    ## The track is between the two lines
+    for side in (-1., 1.):
+        ax.plot(Kp * np.sin(2. * np.pi * phase[order]) + dv + 12. * side, phase[order], color=INK, lw=0.9, ls=(0, (4, 3)))
+    ax.set_xlim(v[0], v[-1])
+    ax.set_ylim(phase.min(), phase.max())
+    ax.set_xlabel(rf'Velocity relative to the star [{_KMS}]')
+    ax.set_ylabel('Orbital phase')
+    ax.set_title(label or 'Exposures')
+    grid = dv + np.arange(-half_width, half_width + 0.5, 1.)
+    z = highres_maps.coadd(result, Kp, grid)
+    total.axhspan(-1., 1., color=MUTED, alpha=0.25, lw=0)
+    total.plot(grid, z, color=PALETTE[0])
+    total.axvline(dv, color=INK, lw=0.8, ls=(0, (4, 3)), zorder=0)
+    total.set_xlim(grid[0], grid[-1])
+    total.set_xlabel(rf'Velocity in the rest frame of the planet [{_KMS}]')
+    total.set_ylabel(r'Sum of all exposures [$\sigma$]')
+    total.set_title(rf'$K_{{\rm p}}$ = {Kp:.1f} {_KMS}')
+    return fig, (ax, total)
+
+
+@styled
+def plot_components(result, used=None, linescale=None):
+    """Detection and best line scale for different numbers of time patterns (from highres_maps.component_scan). used: the number
+    used in the fit; linescale: that of the model. Returns the figure and the axes."""
+    n = result['n_components']
+    fig, (ax, scale) = plt.subplots(1, 2, figsize=(WIDTH, 0.4 * WIDTH), layout='constrained')
+    ax.plot(n, result['expected'], color=INK2, ls='--', label='Expected from the model')
+    ax.errorbar(n, result['detection'], yerr=1., color=PALETTE[0], marker='o', ms=5, lw=1.4, elinewidth=1., label='Data')
+    ax.set_ylabel(r'Detection [$\sigma$, white noise]')
+    ax.set_ylim(bottom=min(0., np.min(result['detection']) - 1.5))
+    ax.legend(loc='lower left')
+    scale.errorbar(n, result['scale'], yerr=result['scale_error'], color=PALETTE[0], marker='o', ms=5, lw=1.4, elinewidth=1.)
+    if linescale is not None:
+        scale.axhline(linescale, color=INK2, ls='--', lw=1.4, zorder=0)
+    scale.set_ylabel('Best line scale')
+    for a in (ax, scale):
+        a.set_xlabel('Time patterns removed')
+        a.xaxis.set_major_locator(ticker.MaxNLocator(integer=True))
+        a.xaxis.set_minor_locator(ticker.NullLocator())
+        if used is not None:
+            a.axvline(used, color=MUTED, lw=6., alpha=0.25, zorder=0)
+    if used is not None:
+        ax.set_title(f'Grey bar: {used}, used in the fit')
+    return fig, (ax, scale)
+
+
+@styled
+def plot_noise_test(result):
+    """Detections at velocities without a planet, compared with what the likelihood assumes, and the correlation of
+    neighbouring pixels (from highres_maps.noise_test). Returns the figure and the axes."""
+    z, factor = result['detection'], result['factor']
+    fig, (ax, corr) = plt.subplots(1, 2, figsize=(WIDTH, 0.4 * WIDTH), layout='constrained')
+    limit = max(4., 1.05 * np.max(np.abs(z)))
+    x = np.linspace(-limit, limit, 400)
+    ax.hist(z, bins=np.linspace(-limit, limit, 26), density=True, color=PALETTE[0], alpha=0.35, edgecolor='white', lw=1., label='Data')
+    ax.plot(x, np.exp(-0.5 * x**2) / np.sqrt(2. * np.pi), color=INK2, ls='--', label='Independent pixels (assumed)')
+    ax.plot(x, np.exp(-0.5 * ( x / factor )**2) / np.sqrt(2. * np.pi) / factor, color=PALETTE[0], label=f'Scatter {factor:.2f}')
+    ax.set_ylim(top=0.58)
+    ax.set_xlim(-limit, limit)
+    ax.set_xlabel(r'Detection without a planet [$\sigma$, white noise]')
+    ax.set_ylabel('Probability density')
+    ax.set_title(rf'Uncertainties too small by a factor of {factor:.2f} $\pm$ {result["factor_error"]:.2f}')
+    ax.legend(loc='upper left')
+    lag = 1 + np.arange(result['correlation'].size)
+    corr.axhline(0., color=INK2, lw=0.8)
+    corr.vlines(lag, 0., result['correlation'], color=PALETTE[0], lw=2.)
+    corr.plot(lag, result['correlation'], 'o', color=PALETTE[0], ms=6)
+    corr.set_xlabel('Distance [pixels]')
+    corr.set_ylabel('Correlation of the residuals')
+    corr.xaxis.set_major_locator(ticker.MaxNLocator(integer=True))
+    corr.xaxis.set_minor_locator(ticker.NullLocator())
+    return fig, (ax, corr)
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -1003,6 +1135,9 @@ class RetrievalPlots(object):
         Mixing ratio and temperature profiles.
     opacity_contributions(species=None, mode='only')
         Opacity contributions of the posterior median model.
+    velocity_map(species=None), trail(species=None), components(), noise_test()
+        High-resolution data with the posterior median model: detection in Kp and dv, cross-correlation of each exposure, dependence
+        on the number of time patterns, and a test of the noise that the likelihood assumes.
     """
     _skip = ('unnamed', 'loglike')
 
@@ -1223,6 +1358,112 @@ class RetrievalPlots(object):
             systematics = systematics + np.median(q['continuum'], axis=0)
         errors = np.sqrt(self.data.depth_err[instrument]**2 + np.median(q['sigma_w'])**2)
         return np.asarray(self.data.wavelength[instrument]), self.data.depth[instrument] - systematics, errors
+
+    # ----------------------------------------------------------------------------------------- high-resolution data
+    def highres_inputs(self, instrument=None, species=None, Kp=None, dv=None):
+        """What the functions of highres_maps.py need, for the posterior median model: (HighResModel, (wavelength, spectrum), dict with
+        vrot, sigwind and star_flux, parameters of the high-resolution model). species: only the lines of these species, e.g.
+        ['H2O']. Kp, dv: ranges (km/s) that the spectrum must cover, if they are larger than the default (1.4 times the Kp of the
+        planet, both signs, and 150 km/s around its dv). The first call sets up the model for these ranges."""
+        names = list(self.data.highres_instruments)
+        if not names:
+            raise ValueError('There are no high-resolution data (highres).')
+        instrument = names[0] if instrument is None else instrument
+        if instrument not in names:
+            raise ValueError(f'Unknown high-resolution data {instrument!r}; available: {names}.')
+        p = self.median_parameters
+        parameters = { ins: self.data.highres_parameters(ins, p) for ins in names }
+        limit, shifts = max(1.4 * abs(q['Kp']) for q in parameters.values()), [ q['dv'] for q in parameters.values() ]
+        ranges = [( -limit, limit ), ( min(shifts) - 150., max(shifts) + 150. )]
+        for i, given in enumerate((Kp, dv)):
+            if given is not None:
+                ranges[i] = ( min(ranges[i][0], np.min(given)), max(ranges[i][1], np.max(given)) )
+        old = getattr(self, '_wide', None)
+        if old is None or any(new[0] < have[0] or new[1] > have[1] for new, have in zip(ranges, old[0])):
+            from .chatak import model
+            with _quiet():
+                self._wide, self._wide_spectra = ( ranges, model(self.data.highres_copy(*ranges)) ), {}
+        key = None if species is None else tuple([species] if isinstance(species, str) else species)
+        if key not in self._wide_spectra:
+            with _quiet():
+                self._wide_spectra[key] = self._wide[1].highres_spectra(p, species=species)
+        wavelength, spectrum, star = self._wide_spectra[key][instrument]
+        q = parameters[instrument]
+        return self._wide[1].data.highres_models[instrument], ( wavelength, spectrum ), \
+               dict(vrot=q['vrot'], sigwind=q['sigwind'], star_flux=star), q
+
+    def _save_highres(self, fig, result, name, instrument, species, save):
+        if save:
+            if species is not None:
+                name += '_' + '-'.join([species] if isinstance(species, str) else species)
+            if len(self.data.highres_instruments) > 1:
+                name += '_' + ( instrument or self.data.highres_instruments[0] )
+            self._save(fig, name, True)
+            np.savez(os.path.join(self.pout, name + '.npz'), **result)
+
+    def _species_title(self, species):
+        return None if species is None else ' + '.join(species_label(s) for s in ( [species] if isinstance(species, str) else species ))
+
+    def velocity_map(self, instrument=None, species=None, Kp=None, dv=None, nthreads=4, save=False):
+        """Detection of the planet as a function of Kp and dv.
+
+        Parameters
+        ----------
+        instrument : str or None
+            High-resolution data set (the first one if None).
+        species : str, list of str or None
+            Only the lines of these species (free chemistry only), with the median temperatures; all if None.
+        Kp, dv : arrays or None
+            Velocities of the map (km/s); within 100 km/s of the posterior medians, in steps of 4 and 2 km/s, if None.
+        nthreads : int
+            Number of threads (a map of 5000 points takes about 1 minute with 4).
+        save : bool
+            Save the figure and the map as <pout>/velocity_map[_<species>][_<instrument>].<format> and .npz.
+
+        Returns the figure, the axes, and the result of highres_maps.velocity_map.
+        """
+        hr, spectrum, settings, q = self.highres_inputs(instrument, species, Kp, dv)
+        Kp = q['Kp'] + np.arange(-100., 101., 4.) if Kp is None else Kp
+        dv = q['dv'] + np.arange(-100., 101., 2.) if dv is None else dv
+        result = highres_maps.velocity_map(hr, *spectrum, Kp, dv, linescale=q['linescale'], nthreads=nthreads, **settings)
+        fig, axes = plot_velocity_map(result, mark=( q['Kp'], q['dv'] ), label=self._species_title(species))
+        self._save_highres(fig, result, 'velocity_map', instrument, species, save)
+        return fig, axes, result
+
+    def trail(self, instrument=None, species=None, velocity=None, save=False):
+        """Cross-correlation of each exposure with the model, and their sum in the rest frame of the planet. velocity: array
+        (km/s, relative to the star); the others as in velocity_map. Returns the figure, the axes, and the result of
+        highres_maps.trail; saved as trail."""
+        q = self.data.highres_parameters(instrument or self.data.highres_instruments[0], self.median_parameters) if self.data.highres_instruments else None
+        if velocity is None and q is not None:
+            night = self.data.highres[instrument or self.data.highres_instruments[0]]
+            track = q['Kp'] * np.sin(2. * np.pi * night.phase) + q['dv']
+            velocity = np.arange(np.floor(track.min()) - 105., track.max() + 106., 2.)
+        hr, spectrum, settings, q = self.highres_inputs(instrument, species, dv=velocity)
+        result = highres_maps.trail(hr, *spectrum, velocity, **settings)
+        fig, axes = plot_trail(result, q['Kp'], q['dv'], label=self._species_title(species))
+        self._save_highres(fig, result, 'trail', instrument, species, save)
+        return fig, axes, result
+
+    def components(self, instrument=None, n_components=range(1, 13), save=False):
+        """Detection and line scale of the median model for different numbers of time patterns removed by the filter (the atmosphere is
+        not fitted again). Returns the figure, the axes, and the result of highres_maps.component_scan; saved as components."""
+        hr, spectrum, settings, q = self.highres_inputs(instrument)
+        result = highres_maps.component_scan(hr.data, *spectrum, q['Kp'], q['dv'], n_components, linescale=q['linescale'], **settings, **hr.settings)
+        used = hr.data.filter_settings['n_components']
+        fig, axes = plot_components(result, used if np.ndim(used) == 0 else None, q['linescale'])
+        self._save_highres(fig, result, 'components', instrument, None, save)
+        return fig, axes, result
+
+    def noise_test(self, instrument=None, n=200, nthreads=4, save=False):
+        """Is the noise as the likelihood assumes? The scatter of the detections at n velocities without a planet, after subtracting the
+        median model (with its best line scale): the uncertainties of the high-resolution parameters are too small by about this factor. Returns the
+        figure, the axes, and the result of highres_maps.noise_test; saved as noise_test."""
+        hr, spectrum, settings, q = self.highres_inputs(instrument)
+        result = highres_maps.noise_test(hr, *spectrum, q['Kp'], q['dv'], n=n, nthreads=nthreads, **settings)
+        fig, axes = plot_noise_test(result)
+        self._save_highres(fig, result, 'noise_test', instrument, None, save)
+        return fig, axes, result
 
     # ----------------------------------------------------------------------------------------- full model
     @styled

@@ -1,5 +1,6 @@
 import numpy as np
 import ast
+import copy
 import inspect
 
 try:
@@ -639,6 +640,31 @@ class load(object):
                                  'range of the model.')
         lo, hi = self.highres_models[ins].wavelength_range(**ranges)
         return float(lo), float(hi)
+
+    def highres_copy(self, Kp, dv, folder='highres_maps'):
+        """A copy of this object with only its high-resolution data, whose model covers the velocities Kp and dv (ranges, km/s; for all
+        values of vrot and sigwind that the priors allow) instead of only those in the priors. For velocity maps after a fit; its
+        models are set up again (the opacities are read again), in the sub-folder `folder` of pout."""
+        if not self.highres_instruments:
+            raise ValueError('highres_copy needs a fit with high-resolution data (highres).')
+        out = copy.copy(self)
+        out.pout = os.path.join(self.pout, folder)
+        os.makedirs(out.pout, exist_ok=True)
+        out.instruments, out.mode, out.resolution = [], {}, {}
+        out.wavelength, out.depth, out.depth_err, out.wav_band, out.res_func = {}, {}, {}, {}, {}
+        out.likelihood, out.crosscorr_settings = {}, {}
+        if self.code in BEAR_CODES:
+            out.bear_settings = {**self.bear_settings, 'likelihood': 'chatak'}
+        out._init_highres()
+        for ins, hr in out.highres_models.items():
+            wide = { name: self._prior_support(self.priors[pri]) for name, pri in out.highres_names[ins].items() if name in ('vrot', 'sigwind') }
+            wide = { name: value if np.all(np.isfinite(value)) else (0., 50.) for name, value in wide.items() }
+            lo, hi = hr.wavelength_range(Kp=Kp, dv=dv, **wide)
+            out._highres_ranges[ins] = ( min(lo * ( 1. - 1e-4 ), self._highres_ranges[ins][0]), max(hi * ( 1. + 1e-4 ), self._highres_ranges[ins][1]) )
+        out.datadict_preparation()
+        out._set_wavelength_ranges()
+        out.init_models()
+        return out
 
     def highres_parameters(self, ins, parameter_values):
         """Parameters of the high-resolution model of data set ins ({Kp, dv, vrot, sigwind, linescale: value})."""
@@ -3337,16 +3363,41 @@ class model(object):
             if self.posteriors is None:
                 raise ValueError('generate_highres_models needs the parameter values.')
             parameter_values = self.median_posterior_samples
+        parameter_values = self._highres_values(parameter_values)
+        return { ins: self.data.highres_models[ins].generate(*spectrum[:2], star_flux=spectrum[2], **self.data.highres_parameters(ins, parameter_values))
+                 for ins, spectrum in self.highres_spectra(parameter_values).items() }
+
+    def _highres_values(self, parameter_values):
+        ## Internal names, and the fixed parameters
         fixed = { name: prior['hyperparameters'] for name, prior in self.priors.items() if prior['distribution'].lower() == 'fixed' }
-        parameter_values = {**fixed, **self.internal_parameter_names(parameter_values)}
+        return {**fixed, **self.internal_parameter_names(parameter_values)}
+
+    def highres_spectra(self, parameter_values, species=None):
+        """Spectra of the planet for the high-resolution data sets, before any convolution or shift: {ins: (wavelength [micron], depth [ppm],
+        stellar flux (occultations) or None)}. species: keep only the lines of these species, e.g. ['H2O'] (the others get a mixing
+        ratio of 1e-12; only with free chemistry, i.e. line-<species> or line-log<species> priors)."""
+        parameter_values = self._highres_values(parameter_values)
+        if species is not None:
+            if self.data.chemistry != 'free' or self.composition is not None:
+                raise NotImplementedError('Spectra of single species need free chemistry with line-<species> or line-log<species> priors.')
+            species, found = [species] if isinstance(species, str) else list(species), set()
+            for name in parameter_values:
+                if name.startswith('line-'):
+                    base, log = name[5:].split('_')[0], name.startswith('line-log')
+                    base = base[3:] if log else base
+                    if base in species:
+                        found.add(base)
+                    else:
+                        parameter_values[name] = -12. if log else 1e-12
+            if set(species) - found:
+                raise ValueError(f'There are no line- priors of {", ".join(sorted(set(species) - found))}.')
         self.modelOK, self.invalid_reason, self._native = True, None, {}
         self._set_composition(parameter_values)
         out = {}
-        for ins, hr in self.data.highres_models.items():
-            spectrum = self._highres_spectrum(ins, parameter_values)
-            if spectrum is None:
+        for ins in self.data.highres_models:
+            out[ins] = self._highres_spectrum(ins, parameter_values)
+            if out[ins] is None:
                 raise ValueError(f'Invalid forward model: {self.invalid_reason or "the model could not be computed"}.')
-            out[ins] = hr.generate(*spectrum[:2], star_flux=spectrum[2], **self.data.highres_parameters(ins, parameter_values))
         return out
 
     def _highres_spectrum(self, ins, parameter_values):

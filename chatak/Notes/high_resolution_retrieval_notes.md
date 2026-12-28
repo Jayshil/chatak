@@ -472,17 +472,49 @@ matrix), divided by its quoted uncertainty. The scatter of this ratio should be 
 return its atmosphere. It now comes from BeAR's transmission model with the same temperatures and chemistry (`NativeRetrieval.structure_object`;
 no spectra are computed with it). Likelihoods are unchanged. Test: `test_atmosphere_of_eclipses`.
 
+## 8g. Stage 7: diagnostics and plots
+
+The code is in `chatak/highres_maps.py` (calculations for any planet spectrum) and `chatak/plots.py` (`RetrievalPlots` methods; median model of a fit):
+
+```python
+figures = chatak.RetrievalPlots(res)
+figures.velocity_map(save=True)                     # detection in Kp and dv; species='H2O': only its lines
+figures.trail(save=True)                            # cross-correlation of each exposure, and their sum in the planet's rest frame
+figures.components(save=True)                       # detection and line scale for 1 to 12 time patterns
+figures.noise_test(save=True)                       # factor by which the uncertainties are too small
+```
+
+- With $X=\sum q\,\mathbf f\cdot\mathbf G$, $Y=\sum q\,\mathbf G\cdot\mathbf G$, $q=N/\chi^2(0)$: best line scale $X/Y\pm Y^{-1/2}$, detection $X/\sqrt Y$ (its
+  uncertainties, for white noise). Each point of a map is processed like a likelihood of the fit. The sum along the trail is $X$ to ~1%.
+- After a fit, the model only covers the velocities of the priors: `load.highres_copy` sets up a model for wider ranges (once per session).
+- **Noise test**: the planet is subtracted, and the same spectrum is searched at 200 velocities without a planet. The scatter of the detections is
+  1 for independent pixels. **Calibrated uncertainties** = those of the fit times this factor. Approximate: one factor for all
+  parameters; not for the parameters that low-resolution data determine in a joint fit.
+- `sigma_w` cannot do this. It measures the noise of the single pixels, which the likelihood already gets right (the noise scale is eliminated), not their
+  correlation. Toy (lines in 4000 pixels, 3000 repetitions), scatter / uncertainty without and with a fitted `sigma_w`: given errors 1.4 times too
+  small: 1.42, 1.01; correlation of 0.37 between neighbours: 1.25, 1.24 (median `sigma_w` = 0).
+- Number of time patterns: choose it with the *expected* detection or injections, not with the highest measured one.
+
+WASP-77 A b with a model close to the published one (`tests/Check_highres_maps.py`, no retrieval, laptop, 2026-12-28):
+- Detection 26 at $K_p$ = 192, $\Delta v$ = -6.6 km/s (grid 4 x 2 km/s); H2O alone 24, CO alone 9.
+- Noise test: 1.43 and 1.50 (± 0.08; two sets of velocities), white noise 1.06 ± 0.05. The injections of section 8f gave 1.40 (real), 1.11 (white).
+  In units of the real scatter, the detection is ~18.
+- 3 to 6 time patterns give nearly the same detection and line scale (within 0.02); the expected detection is highest for 2-3 and falls slowly.
+
+`tests/Retrieval_highres.py` makes the figures and `calibrated_errors.txt` at the end of a retrieval; `--plots` makes them for finished ones.
+Tests: tests/test_highres_maps.py (9).
+
 ## 9. Plan
 
 | Stage | Content | Status |
 |---|---|---|
-| 1 | `'crosscorr'` likelihood for LR (JWST) depths | implemented 2026-12-27; cluster retrievals to be run |
+| 1 | `'crosscorr'` likelihood for LR (JWST) depths | implemented 2026-12-27; passed on the cluster 2026-12-28 |
 | 2 | `HighResData` container: masking, PCA/SysRem/basis, projection, save/restore | implemented 2026-12-27 |
 | 3 | HR model and likelihood in chatak (numpy reference, then numba), `generate_highres_models()` | implemented 2026-12-28 |
 | 4 | Joint and HR-only fits with `code='bear'` and `'petit'`; LR results must not change | implemented 2026-12-28; no complete retrieval yet |
-| 5 | HR in `bear-native` with both likelihood options; checked against each other and `code='bear'` | implemented 2026-12-28 (CPU); GPU check submitted 2026-12-28 |
+| 5 | HR in `bear-native` with both likelihood options; checked against each other and `code='bear'` | implemented 2026-12-28; GPU check passed 2026-12-28 |
 | 6 | Validation on the cluster: WASP-77 A b emission, injection tests, model resolution | scripts and uncertainty check done 2026-12-28 (section 8f); cluster retrievals to be run |
-| 7 | Diagnostics and plots: $K_p$–$\Delta v$ maps, trails, dependence on the number of components | |
+| 7 | Diagnostics and plots: $K_p$–$\Delta v$ maps, trails, dependence on the number of components, noise test | implemented 2026-12-28 (section 8g) |
 | Later | smearing within exposures, JWST time series as HR data | |
 
 **Points to remember in the code**
