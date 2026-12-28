@@ -66,8 +66,24 @@ Translation of chatak's model (what is not listed raises an error when the data 
       at each end of each instrument (likelihood weight 0, removed from the binned spectra). With convolution, BeAR
       also extends its grid by 5 sigma beyond the data, so the grid differs from that of the model without convolution.
       The high-resolution spectrum (rebin=False) is not convolved.
+
+Ground-based high-resolution data (highres, see highres_model.py):
+    - Route 'chatak': one BeAR model for all data, whose grid also covers the high-resolution data (through observations
+      without data, which only define the grid), so all data have the same model resolution. chatak shifts, broadens, and
+      filters the spectrum and computes the likelihood, as for code='bear'.
+    - Route 'bear': BeAR computes the whole likelihood. It reads high-resolution data only from files, so chatak writes a
+      BeAR folder (<pout>/bear_native/folder; see _write_folder) with all data and settings. The high-resolution spectrum
+      has its own grid and resolution. Differences from chatak's likelihood: BeAR
+        * does not remove the level of the planet signal (HighResData.filter has remove_level=False for this), and subtracts
+          a quadratic polynomial in pixel (unweighted; masked pixels are left out) from each filtered spectrum
+          (row_degree=2);
+        * keeps the star at rest in the observatory frame (chatak: at v_sys + v_bary), and interpolates linearly.
+      Not possible: clouds (BeAR's high-resolution spectra are always clear), planet velocities beyond ~280 km/s, and
+      different velocities, broadening, line scales, or resolving powers of several high-resolution data sets.
 """
 import copy
+import hashlib
+import json
 import os
 
 import numpy as np
@@ -78,6 +94,8 @@ from . import bear_model
 from . import bear_utils as bu
 from . import chemistry as chem
 from . import clouds
+from . import crosscorr
+from . import highres_model
 from . import stellar_contamination as tlse
 from .utils import bin_edges_from_centres
 
@@ -110,6 +128,14 @@ FORWARD_BIN_RESOLUTION = 100.
 ## FastChem settings of chatak's FastChem (pyfastchem's defaults), written into BeAR's FastChem parameter file.
 FASTCHEM_PARAMETERS = {'chem_accuracy': 1e-5, 'element_conserve_accuracy': 1e-4, 'max_chem_iterations': 3000,
                        'max_solver_iterations': 3000}
+
+## High-resolution data on route 'bear': BeAR's grid covers the data and Doppler shifts up to this velocity (km/s; hard-coded
+## in retrieval_load_observations.cpp), and its GPU likelihood has at most this number of exposures.
+BEAR_HIGHRES_VELOCITY = 300.
+BEAR_HIGHRES_EXPOSURES = 512
+## BeAR's parameters of the high-resolution data: of its velocity broadening module, and of the likelihood
+BEAR_BROADENING_PARAMETERS = ('vsini', 'sigma_inst', 'epsilon', 'v_wind')
+BEAR_VELOCITY_PARAMETERS = ('kp', 'vsys', 'dphi', 'alpha')
 
 RSUN_CM = ( 1. * u.R_sun ).to(u.cm).value
 GM_EARTH_CGS = ( con.G * u.M_earth ).to(u.cm**3 / u.s**2).value
@@ -156,6 +182,93 @@ def write_fastchem_parameter_file(path, abundance_file, logK_file):
                 f"#max number of chemistry iterations\n{p['max_chem_iterations']}\n\n"
                 f"#max number internal solver iterations\n{p['max_solver_iterations']}\n")
     return path
+
+
+def _write_file(path, text):
+    ## Other processes (MPI, worker processes) can write or read the same file: it is replaced in one step.
+    temporary = f'{path}.{os.getpid()}.tmp'
+    with open(temporary, 'w') as f:
+        f.write(text)
+    os.replace(temporary, path)
+
+
+def _rows(values):
+    ## Text of a 2D array, one line per row
+    values = np.atleast_2d(values)
+    line = ' '.join(['%.9g'] * values.shape[1])
+    return ''.join(line % tuple(row) + '\n' for row in values.tolist())
+
+
+def _toml(value):
+    ## A string, a boolean, a number, or a list of strings in TOML
+    return json.dumps(value) if isinstance(value, (str, bool, list)) else repr(value)
+
+
+def _models_toml(name, models):
+    return f'{name} = [' + ', '.join('{ model = ' + _toml(m) + ', params = ' + _toml([str(p) for p in params]) + ' }'
+                                     for m, params in models) + ']\n'
+
+
+def highres_patterns(night, order):
+    """Time patterns of an order of a HighResData object, as BeAR needs them (exposures, patterns): linearly independent of
+    each other and of a constant, which BeAR adds itself. They span, with the constant, the same space as night.basis."""
+    u = np.asarray(night.basis[order], dtype=float)
+    u = u / np.where(np.any(u != 0, axis=0), np.linalg.norm(u, axis=0), 1.)
+    q, s, _ = np.linalg.svd(u - np.mean(u, axis=0), full_matrices=False)
+    return q[:, s > 1e-8]
+
+
+def write_highres_files(folder, name, night, model):
+    """Writes a HighResData object (after its filter()) to files in BeAR's high-resolution format, and returns their names:
+    one file for each number of time patterns (BeAR has one number per file; its likelihood is the sum over the files). Only
+    the used pixels are written. model: the HighResModel (weights of the exposures). BeAR multiplies its model spectrum with
+    the background S_hat times these weights: it computes the background from the data (#reinject_model) and has the
+    dayside phase function (#phase_function); other weights (transits) are in a #model_scale section."""
+    patterns = { k: highres_patterns(night, k) for k in night.orders }
+    own = not model.transmission and model.settings['phase_function'] in ('dayside', None)
+    names = []
+    for n in sorted({ u.shape[1] for u in patterns.values() }):
+        orders = [k for k in night.orders if patterns[k].shape[1] == n]
+        path = os.path.join(folder, f'highres_{name}_{n}.dat')
+        header = (f'#name\n{name}\n#resolving_power\n{night.resolving_power!r}\n#nb_orders\n{len(orders)}\n#nb_exposures\n'
+                  f'{night.n_exposures}\n#orbital_phases\n' + ' '.join(repr(float(v)) for v in night.phase) +
+                  f'\n#kp_ref\n0\n#vsys_ref\n{night.v_sys!r}\n#barycentric_velocities\n' +
+                  ' '.join(repr(float(v)) for v in night.v_bary) + f'\n#filter_model\n1\n#reinject_model\n{int(own)}\n'
+                  f"#phase_function\n{int(own and model.settings['phase_function'] == 'dayside')}\n")
+
+        ## The files are large: they are only written if the data have changed
+        digest = hashlib.sha1(header.encode())
+        for values in (night.good[orders], night.wavelength[orders], night.flux[orders], night.flux_err, model.weight):
+            digest.update(b'none' if values is None else np.ascontiguousarray(values).tobytes())
+        for k in orders:
+            digest.update(np.ascontiguousarray(night.basis[k]).tobytes())
+        digest, record = digest.hexdigest(), path + '.sha1'
+        names.append(os.path.basename(path))
+        if os.path.isfile(path) and os.path.isfile(record):
+            with open(record, 'r') as f:
+                if f.read().strip() == digest:
+                    continue
+            _write_file(record, '')
+
+        text = [header]
+        for i, k in enumerate(orders):
+            use = night.good[k]
+            text += [f'#order {i}\n#wavelengths\n', ' '.join(repr(float(v)) for v in 1e3 * night.wavelength[k, use]), '\n#flux\n',
+                     _rows(night.flux[k][:, use])]
+            if night.flux_err is not None:
+                text += ['#flux_uncertainties\n', _rows(night.flux_err[k][:, use])]
+        text.append(f'#filtering_basis\n#nb_basis_vectors\n{n}\n')
+        for i, k in enumerate(orders):
+            text += [f'#order {i}\n#basis_vectors\n'] + [' '.join(repr(float(v)) for v in row) + '\n' for row in patterns[k]]
+            if night.flux_err is not None:
+                text += ['#uncertainties\n', ' '.join(repr(float(v)) for v in 1. / night._time_weights[k]), '\n']
+        if not own:
+            text.append('#model_scale\n')
+            for i, k in enumerate(orders):
+                text += [f'#order {i}\n#scale\n', _rows(model.weight[:, None] * night.background[k][:, night.good[k]])]
+        _write_file(path, ''.join(text))
+        _write_file(record, digest)
+    return names
 
 
 def grid_slice(wavelength, lo, hi):
@@ -272,10 +385,13 @@ class NativeRetrieval(object):
         os.makedirs(self.output_dir, exist_ok=True)
 
         self._check_instruments(data)
-        self.leader = self.instruments[0]
+        self.leader = ( self.instruments + self.highres )[0]
         self.dd = data.data_dict[self.leader]
         self.resolution = float(data.resolution[self.leader])
+        self.highres_resolution = float(data.resolution[self.highres[0]]) if self.highres else None
         self.forward = 'FORWARD' in data.mode
+        ## High-resolution data in BeAR's likelihood: BeAR reads all data and settings from a folder
+        self.use_folder = self.likelihood == 'bear' and len(self.highres) > 0
 
         ## Translation of the parameters: BeAR's parameter vector is [general | chemistry | temperature | clouds |
         ## modules | observation shifts | error inflation] (BeAR's TransmissionModel::extractParameters); each term is
@@ -287,35 +403,42 @@ class NativeRetrieval(object):
         self._plan_temperature(data)
         self._plan_clouds(data)
         self._plan_stellar_contamination(data)
+        self._plan_highres(data)
         self._plan_observations(data)
+        self._plan_highres_velocities()
         self._plan_noise(data)
         self.opacity = self._opacity(data)
 
-        self._retrieval = None
-        self._retrieval_pid = None
-        self._grid_wavelengths = None
-        self._grid_order = None
+        self._reset()
+
+    def _reset(self):
+        ## No BeAR objects yet (in this process)
+        self._retrieval, self._retrieval_pid = None, None
+        self._grid_wavelengths, self._grid_order = None, None
+        self._highres_object = None
+        self._highres_parts, self._star_nodes = {}, {}
 
     # ------------------------------------------------------------------------------------------------ checks
     def _check_instruments(self, data):
-        self.instruments = list(data.instruments)
-        missing = [ins for ins in self.instruments if data.data_dict[ins]['temperature_profile'] is None]
+        self.instruments, self.highres = list(data.instruments), list(data.highres_instruments)
+        instruments = self.instruments + self.highres
+        missing = [ins for ins in instruments if data.data_dict[ins]['temperature_profile'] is None]
         if missing:
             raise BeARNativeError(f"code='bear-native' needs a planet model for every instrument, but instruments "
                                   f"{missing} have no temperature profile prior.")
-        modes = { ins: 'transmission' if data.data_dict[ins]['petitTrans'] else 'occultation' for ins in self.instruments }
+        modes = { ins: 'transmission' if data.data_dict[ins]['petitTrans'] else 'occultation' for ins in instruments }
         if len(set(modes.values())) > 1:
             raise BeARNativeError("code='bear-native' computes one BeAR model for all instruments, so they must all be "
                                   f"transmission or all occultation spectra (modes: {modes}); use code='bear' to fit "
                                   "both together.")
-        self.mode = modes[self.instruments[0]]
+        self.mode = modes[instruments[0]]
         if len(data.spectrum_members) != 1:
             groups = '; '.join(', '.join(members) for members in data.spectrum_members.values())
             raise BeARNativeError("code='bear-native' computes one atmosphere for all instruments (one BeAR model), but "
                                   f"the instruments have different atmospheres or model settings (groups: {groups}). "
                                   "Use the same priors (without instrument suffixes) and settings for all instruments, "
                                   "or code='bear'.")
-        for ins in self.instruments:
+        for ins in instruments:
             dd = data.data_dict[ins]
             if dd['photometric'] or dd['stellar_weighting']:
                 raise NotImplementedError(f"code='bear-native' does not support photometric data or stellar_weighting "
@@ -384,7 +507,8 @@ class NativeRetrieval(object):
         if folder is None or teff is None:
             raise BeARNativeError("Occultations with code='bear-native' need the stellar grid (bear_settings"
                                   "['stellar_grid']) and star_effective_temperature.")
-        grid = data.bear_stellar_spectra().grid
+        self.stellar_spectra, self.star_temperature = data.bear_stellar_spectra(), float(teff)
+        grid = self.stellar_spectra.grid
         logg = float(grid.logg[0] if self.settings['star_logg'] is None else self.settings['star_logg'])
         metallicity = float(grid.metallicity[0] if self.settings['star_metallicity'] is None
                             else self.settings['star_metallicity'])
@@ -416,9 +540,9 @@ class NativeRetrieval(object):
             self.chemistry_models = [('iso', list(dd['line_species'])), ('bg', ['H2He'])]
             for ls in dd['line_species']:
                 if ls in dd['log_line_species']:
-                    self.terms.append(('chem_' + ls + '_mr', 'pow10', (self._prior_name(data, 'line-log' + ls),)))
+                    self.terms.append((f'chem_{ls.lower()}_mr', 'pow10', (self._prior_name(data, 'line-log' + ls),)))
                 else:
-                    self.terms.append(('chem_' + ls + '_mr', 'value', (self._prior_name(data, 'line-' + ls),)))
+                    self.terms.append((f'chem_{ls.lower()}_mr', 'value', (self._prior_name(data, 'line-' + ls),)))
             self.fastchem_parameter_file = None
             return
 
@@ -556,7 +680,7 @@ class NativeRetrieval(object):
                                   f"(BeAR's stellar contamination module): use priors without instrument suffixes "
                                   f"(not {specific}).")
         folder = self.settings['stellar_grid']
-        spectra = data.bear_stellar_spectra()
+        spectra = self.stellar_spectra = data.bear_stellar_spectra()
         grid = spectra.grid
         logg = float(grid.logg[0] if self.settings['star_logg'] is None else self.settings['star_logg'])
         metallicity = float(grid.metallicity[0] if self.settings['star_metallicity'] is None
@@ -575,29 +699,100 @@ class NativeRetrieval(object):
         self.terms.append(('tls_fraction_faculae', 'stellar', ('f_fac',)))
         self.terms.append(('tls_fraction_spot', 'stellar', ('f_spot',)))
 
+    def _plan_highres(self, data):
+        ## Route 'bear' with high-resolution data: the checks of what BeAR's likelihood cannot do, and BeAR's velocity
+        ## broadening module (it only acts on the high-resolution spectrum).
+        self.highres_data = {}
+        if not self.use_folder:
+            return
+        hint = "; use bear_settings['likelihood'] = 'chatak'"
+        if self.dd['gray_cloud']:
+            raise BeARNativeError("BeAR's high-resolution spectra have no clouds, so cloud priors are not possible with "
+                                  "high-resolution data and bear_settings['likelihood'] = 'bear'" + hint + '.')
+        first = self.highres[0]
+        models, names = data.highres_models, data.highres_names
+        self.highres_data = { ins: ( data.highres[ins], models[ins] ) for ins in self.highres }
+        for ins in self.highres[1:]:
+            different = [f'{name} priors' for name in highres_model.PARAMETERS if names[ins].get(name) != names[first].get(name)]
+            if data.highres[ins].resolving_power != data.highres[first].resolving_power:
+                different.append('resolving powers')
+            different += [f"highres_settings['{key}']" for key in ('limb_darkening', 'star_smoothing')
+                          if models[ins].settings[key] != models[first].settings[key]]
+            if different:
+                raise BeARNativeError(f"With bear_settings['likelihood'] = 'bear', all high-resolution data have the same velocities, "
+                                      f"broadening, and line scale, but {first} and {ins} have different "
+                                      f"{', '.join(different)}{hint}.")
+        used = [data.highres[ins].wavelength[data.highres[ins].good] for ins in self.highres]
+        limits = ( min(np.min(w) for w in used) * ( 1. - BEAR_HIGHRES_VELOCITY / highres_model.C_KMS ),
+                   max(np.max(w) for w in used) * ( 1. + BEAR_HIGHRES_VELOCITY / highres_model.C_KMS ) )
+        for ins in self.highres:
+            lo, hi = data.highres_model_range(ins)
+            if lo < limits[0] or hi > limits[1]:
+                raise BeARNativeError(f"The priors of the high-resolution data {ins} need a model from {lo:.5f} to {hi:.5f} micron, but "
+                                      f"BeAR's ends at {limits[0]:.5f} and {limits[1]:.5f} micron ({BEAR_HIGHRES_VELOCITY:g} km/s "
+                                      f"beyond the data): use narrower Kp, dv, vrot, or sigwind priors, or{hint[1:]}.")
+            if self.use_gpu and data.highres[ins].n_exposures > BEAR_HIGHRES_EXPOSURES:
+                raise BeARNativeError(f"BeAR's GPU likelihood has at most {BEAR_HIGHRES_EXPOSURES} exposures, but {ins} has "
+                                      f"{data.highres[ins].n_exposures}: divide the data into several data sets{hint}.")
+        settings = [data.highres[ins].filter_settings for ins in self.highres]
+        if self.verbose or any(f.get('remove_level', True) or f['row_degree'] != 2 for f in settings):
+            print("BeAR's likelihood of the high-resolution data has the time patterns of their filter(), but always a quadratic "
+                  'polynomial in pixel (row_degree=2), and it does not remove the level of the planet signal (remove_level=False).')
+
+        ## chatak's stellar flux has the resolution of the instrument; BeAR smooths it with sigma in points of its grid.
+        settings = models[first].settings
+        sigma = np.hypot(models[first].sigma_inst, settings['star_smoothing'] or 0.)
+        self.star_smoothing_points = float(sigma / highres_model.C_KMS * self.highres_resolution)
+        self.highres_names = dict(names[first])
+        value = lambda name: ('abs', (names[first][name],)) if name in names[first] else ('constant', (0.,))
+        self.modules.append(('velocity_broadening', []))
+        self.terms.append(('vsini', *value('vrot')))
+        self.terms.append(('sigma_inst', 'constant', (float(models[first].sigma_inst),)))
+        self.terms.append(('epsilon', 'constant', (float(settings['limb_darkening']),)))
+        self.terms.append(('v_wind', *value('sigwind')))
+
+    def _plan_highres_velocities(self):
+        ## Route 'bear': BeAR's parameters of the high-resolution likelihood. vsys is relative to the v_sys of the data.
+        if not self.use_folder:
+            return
+        names = self.highres_names
+        self.terms.append(('kp', 'value', (names['Kp'],)))
+        self.terms.append(('vsys', 'value', (names['dv'],)) if 'dv' in names else ('vsys', 'constant', (0.,)))
+        self.terms.append(('dphi', 'constant', (0.,)))
+        scale = names.get(crosscorr.LINE_SCALE, None)
+        self.terms.append(('alpha', 'constant', (1.,)) if scale is None else ('alpha', 'value', (scale,)))
+
+    @staticmethod
+    def _grid_observation(name, lo, hi):
+        ## An observation without data that makes BeAR's model grid cover lo to hi (micron).
+        n = max(int(np.ceil(np.log(hi / lo) * FORWARD_BIN_RESOLUTION)), 2)
+        edges = np.geomspace(lo, hi, n + 1)
+        return {'name': name, 'lower': edges[:-1], 'upper': edges[1:], 'data': np.zeros(n), 'error': np.ones(n),
+                'response': None, 'fwhm': None, 'padded': False, 'highres': False}
+
     def _plan_observations(self, data):
         ## One BeAR observation per instrument: the data bins (edges at the midpoints between the data wavelengths, as
         ## chatak's band integration), the data, and their errors. Forward runs have one observation whose bins define
-        ## the model's wavelength range.
+        ## the model's wavelength range, and so do high-resolution data (route 'chatak'; 'highres' marks them).
         self.observations = []
+        self.ranges = { ins: ( float(data.data_dict[ins]['wav_min']), float(data.data_dict[ins]['wav_max']) )
+                        for ins in self.instruments + self.highres }
         for ins in self.instruments:
             if self.forward:
-                lo, hi = data.data_dict[ins]['wav_min'], data.data_dict[ins]['wav_max']
-                n = max(int(np.ceil(np.log(hi / lo) * FORWARD_BIN_RESOLUTION)), 2)
-                edges = np.geomspace(lo, hi, n + 1)
-                lower, upper = edges[:-1], edges[1:]
-                values, errors = np.zeros(n), np.ones(n)
-            else:
-                lower, upper = bin_edges_from_centres(data.wavelength[ins])
-                values = np.asarray(data.depth[ins], dtype=float)
-                errors = np.asarray(data.depth_err[ins], dtype=float)
+                self.observations.append(self._grid_observation(ins, *self.ranges[ins]))
+                continue
+            lower, upper = bin_edges_from_centres(data.wavelength[ins])
+            values = np.asarray(data.depth[ins], dtype=float)
+            errors = np.asarray(data.depth_err[ins], dtype=float)
             response = None
-            if not self.forward and isinstance(data.wav_band, dict) and ins in data.wav_band:
+            if isinstance(data.wav_band, dict) and ins in data.wav_band:
                 response = (np.asarray(data.wav_band[ins], dtype=float), np.asarray(data.res_func[ins], dtype=float),
                             data.data_dict[ins]['detector_type'])
             self.observations.append({'name': ins, 'lower': np.asarray(lower, dtype=float),
                                       'upper': np.asarray(upper, dtype=float), 'data': values, 'error': errors,
-                                      'response': response, 'fwhm': None, 'padded': False})
+                                      'response': response, 'fwhm': None, 'padded': False, 'highres': False})
+        if not self.use_folder:
+            self.observations += self._highres_observations()
         ## Route 'bear': BeAR adds the offsets (shift_const of every observation).
         self.shift_names = []
         if self.likelihood == 'bear':
@@ -605,6 +800,9 @@ class NativeRetrieval(object):
                 name = 'offset_' + ins if 'offset_' + ins in data.priors else None
                 self.shift_names.append(name)
                 self.terms.append((f'spectrum_shift_{k + 1}', 'shift', (name,)))
+
+    def _highres_observations(self):
+        return [dict(self._grid_observation(ins, *self.ranges[ins]), highres=True) for ins in self.highres]
 
     def _plan_noise(self, data):
         ## Route 'bear': BeAR's error inflation (10**x added to all variances) from sigma_w (one instrument only).
@@ -627,6 +825,8 @@ class NativeRetrieval(object):
         settings = dict(self.settings)
         settings['backend'] = 'python'          # only the opacity list is used (no BeAR object is built)
         ranges = [[min(o['lower']), max(o['upper'])] for o in self.observations]
+        if self.use_folder:
+            ranges += [list(self.ranges[ins]) for ins in self.highres]
         reference = bear_model.BeARSpectralModel(
             mode='transmission', pressures=self.pressures, wavelength_boundaries=ranges, resolution=self.resolution,
             settings=settings, line_species=self.dd['line_species'], cia=data.cia, rayleigh_species=data.rayleigh_species,
@@ -641,6 +841,8 @@ class NativeRetrieval(object):
 
     def _build(self):
         bear = bu.import_bear(self.settings['bear_path'])
+        if self.use_folder:
+            return self._build_from_folder(bear)
         config = bear.Config()
         config.use_gpu = self.use_gpu
         config.forward_model_type = 'transmission' if self.mode == 'transmission' else 'secondary_eclipse'
@@ -687,15 +889,92 @@ class NativeRetrieval(object):
         return {'retrieval': retrieval, 'config': config, 'model': model, 'observations': observations,
                 'priors': priors, 'normalisation': normalisation}
 
+    def _build_from_folder(self, bear):
+        ## Route 'bear' with high-resolution data
+        folder = self._write_folder()
+        config = bear.Config(folder)
+        ## (as in _build: the opacity folders are absolute paths)
+        config.cross_section_file_path = ''
+        config.wavenumber_file_path = ''
+        config.output_path = self.output_dir.rstrip('/') + '/'
+        retrieval = bear.Retrieval(config)
+        ## BeAR's order of the parameters, which it writes to a file
+        with open(os.path.join(self.output_dir, 'cube_parameters.dat'), 'r') as f:
+            names = [line.rstrip('\n').split('\t', 1)[1] for line in f if line.strip() and not line.startswith('#')]
+        if names != self.parameter_names:
+            raise RuntimeError(f"BeAR's parameters {names} are not those that chatak gives ({self.parameter_names}).")
+        self._check_gpu_convolution(bear, retrieval)
+        normalisation = self._bin_normalisation(bear, retrieval) if self.observations else None
+        return {'retrieval': retrieval, 'config': config, 'normalisation': normalisation}
+
+    def _write_folder(self):
+        ## The folder that BeAR reads with high-resolution data (route 'bear'), with the same model settings as in _build:
+        ## retrieval.toml, forward_model.toml, priors.config, observations.list, and the data files.
+        folder = os.path.join(os.path.abspath(self.output_dir), 'folder') + '/'
+        os.makedirs(folder, exist_ok=True)
+        _write_file(folder + 'retrieval.toml',
+                    f'[general]\nuse_gpu = {_toml(self.use_gpu)}\nnb_omp_threads = {int(self.settings["nb_omp_processes"])}\n\n'
+                    f'[retrieval]\nforward_model_type = "{"transmission" if self.mode == "transmission" else "phase_curve"}"\n'
+                    f'spectral_discretisation = "const_resolution"\nspectral_resolution = {self.resolution!r}\n'
+                    f'spectral_resolution_highres = {self.highres_resolution!r}\nopacity_data_folder = "/"\n'
+                    f'use_error_inflation = {_toml(self.error_inflation)}\n')
+
+        atmosphere = (f'nb_grid_points = {self.pressures.size}, bottom_pressure = {float(self.pressures[-1])!r}, '
+                      f'top_pressure = {float(self.pressures[0])!r}')
+        model = lambda name, params: f'model = {_toml(name)}, params = {_toml([str(p) for p in params])}'
+        if self.mode == 'transmission':
+            text = (f'fit_mode = "no"\natmosphere = {{ {atmosphere}, reference_pressure = {float(self.reference_pressure)!r} }}\n')
+        else:
+            text = (f'atmosphere = {{ {atmosphere} }}\nradiative_transfer = {{ {model("scm", [])} }}\n'
+                    f'stellar_spectrum = {{ {model(*self.stellar_model)}, highres_stellar_smooth_sigma = '
+                    f'{self.star_smoothing_points!r} }}\n')
+        text += f'temperature = {{ {model(*self.temperature_model)} }}\n'
+        text += _models_toml('clouds', self.cloud_models) + _models_toml('modules', self.modules)
+        ## (BeAR puts its folder in front of the path of the FastChem parameter file)
+        chemistry = [( name, [os.path.relpath(p, folder) if p == self.fastchem_parameter_file else p for p in params] )
+                     for name, params in self.chemistry_models]
+        text += _models_toml('chemistry', chemistry)
+        text += 'opacity = [' + ', '.join(f'{{ species = {_toml(s)}, folder = {_toml(f)} }}' for s, f in self.opacity) + ']\n'
+        _write_file(folder + 'forward_model.toml', text)
+
+        ## (BeAR adds the prior of its error inflation itself)
+        _write_file(folder + 'priors.config', ''.join(f'uniform {name} {BEAR_PRIOR_BOUNDS[0]:g} {BEAR_PRIOR_BOUNDS[1]:g}\n'
+                                                      for name in self.parameter_names if name != 'error exponent'))
+
+        files = []
+        for k, obs in enumerate(self._padded_observations()):
+            response = 'None'
+            if obs['response'] is not None:
+                wavelength, values, detector = obs['response']
+                response = f'response_{k + 1}.dat'
+                _write_file(folder + response, f'#filter response of {obs["name"]}\n\n#detector type\n{detector}\n' + ''.join(
+                    f'{w!r} {v!r}\n' for w, v in zip(wavelength.tolist(), values.tolist())))
+            columns = [obs['lower'], obs['upper'], obs['data'], obs['error']]
+            if obs['fwhm'] is not None:
+                columns += [np.asarray(obs['fwhm'], dtype=float), obs['weight']]
+            _write_file(folder + f'data_{k + 1}.dat',
+                        f'#observation\n#name\n{obs["name"]}\n\n#type\nband-spectroscopy\n\n#filter response\n{response}\n\n'
+                        '#lower upper data error (fwhm weight)\n' + ''.join(
+                            ' '.join(repr(v) for v in row) + '\n' for row in np.column_stack(columns).tolist()))
+            files.append(f'data_{k + 1}.dat shift_const')
+        for ins, (night, model_) in self.highres_data.items():
+            files += [name + ' high_resolution' for name in write_highres_files(folder, ins, night, model_)]
+        _write_file(folder + 'observations.list', '\n'.join(files) + '\n')
+        return folder
+
     def _padded_observations(self):
-        ## The bins as BeAR gets them (_bear_observations): {'name', 'lower', 'upper', 'fwhm'}, padding bins included.
+        ## The observations as BeAR gets them: with padding bins (likelihood weight 0) of the width of the outermost bins
+        ## at both ends when convolving.
         out = []
         for obs in self.observations:
-            lower, upper = obs['lower'], obs['upper']
+            lower, upper, data, error = obs['lower'], obs['upper'], obs['data'], obs['error']
+            weight = np.ones(lower.size)
             if obs['padded']:
                 lower, upper = ( np.concatenate([[2 * lower[0] - upper[0]], lower, [upper[-1]]]),
                                  np.concatenate([[lower[0]], upper, [2 * upper[-1] - lower[-1]]]) )
-            out.append({'name': obs['name'], 'lower': lower, 'upper': upper, 'fwhm': obs['fwhm']})
+                data, error = np.concatenate([[0.], data, [0.]]), np.concatenate([[1.], error, [1.]])
+                weight = np.concatenate([[0.], weight, [0.]])
+            out.append(dict(obs, lower=lower, upper=upper, data=data, error=error, weight=weight))
         return out
 
     def _check_gpu_convolution(self, bear, retrieval):
@@ -727,20 +1006,12 @@ class NativeRetrieval(object):
 
     def _bear_observations(self, bear):
         ## BeAR's observations (bear.Observation, i.e. ObservationInput): bins, data, errors, and the filter response
-        ## and instrument profile; with padding bins (likelihood weight 0) at both ends when convolving.
+        ## and instrument profile.
         observations = []
-        for obs in self.observations:
-            lower, upper, data, error = obs['lower'], obs['upper'], obs['data'], obs['error']
-            weight = np.ones(lower.size)
-            if obs['padded']:
-                ## one bin of the width of the outermost bin beyond each end
-                lower, upper = ( np.concatenate([[2 * lower[0] - upper[0]], lower, [upper[-1]]]),
-                                 np.concatenate([[lower[0]], upper, [2 * upper[-1] - lower[-1]]]) )
-                data, error = np.concatenate([[0.], data, [0.]]), np.concatenate([[1.], error, [1.]])
-                weight = np.concatenate([[0.], weight, [0.]])
-            edges = np.column_stack([upper, lower]).tolist()
-            o = bear.Observation(obs['name'], 'band-spectroscopy', edges, data.tolist(), error.tolist())
-            o.likelihood_weight = weight.tolist()
+        for obs in self._padded_observations():
+            edges = np.column_stack([obs['upper'], obs['lower']]).tolist()
+            o = bear.Observation(obs['name'], 'band-spectroscopy', edges, obs['data'].tolist(), obs['error'].tolist())
+            o.likelihood_weight = obs['weight'].tolist()
             if obs['fwhm'] is not None:
                 o.instrument_profile_fwhm = np.asarray(obs['fwhm'], dtype=float).tolist()
             if obs['response'] is not None:
@@ -797,13 +1068,15 @@ class NativeRetrieval(object):
         lambda / FWHM: resolving_power is a number (forward runs), or {ins: number or array with one value per data
         point} (see the module docstring). The copy has its own BeAR objects (built at its first use)."""
         other = copy.copy(self)
-        other._retrieval, other._retrieval_pid = None, None
-        other._grid_wavelengths, other._grid_order = None, None
+        other._reset()
         other.output_dir = os.path.join(self.output_dir, 'convolved')
         os.makedirs(other.output_dir, exist_ok=True)
         other.observations = []
         for obs in self.observations:
             ins = obs['name']
+            if obs['highres']:
+                other.observations.append(obs)          # (chatak convolves high-resolution data)
+                continue
             if self.forward:
                 value = resolving_power
             else:
@@ -840,8 +1113,7 @@ class NativeRetrieval(object):
 
     def __getstate__(self):
         state = self.__dict__.copy()
-        state['_retrieval'] = None
-        state['_retrieval_pid'] = None
+        state.update(_retrieval=None, _retrieval_pid=None, _highres_object=None, _highres_parts={}, _star_nodes={})
         return state
 
     @property
@@ -863,6 +1135,8 @@ class NativeRetrieval(object):
         ## Value of one parameter of BeAR's vector from chatak's parameter values pv.
         if kind == 'value':
             return float(pv[args[0]])
+        if kind == 'abs':
+            return abs(float(pv[args[0]]))
         if kind == 'pow10':
             return 10.**float(pv[args[0]])
         if kind == 'log10':
@@ -957,6 +1231,8 @@ class NativeRetrieval(object):
         normalisation = self._retrieval['normalisation']
         spectra = {}
         for k, obs in enumerate(self.observations):
+            if obs['highres']:
+                continue
             values = np.asarray(output.spectrum_obs[k], dtype=float)
             if obs['padded']:
                 values = values[1:-1]
@@ -970,6 +1246,57 @@ class NativeRetrieval(object):
         if high_resolution:
             high = np.asarray(output.spectrum, dtype=float)[self._grid_order]
         return spectra, high, None
+
+    # ------------------------------------------------------------------------------------------------ high-resolution data
+    @property
+    def highres_object(self):
+        """The object that computes the spectra of the high-resolution data for chatak: this one, or, on route 'bear' (whose
+        BeAR object only returns likelihoods), a copy with BeAR's model on their grid (built at its first use)."""
+        if not self.use_folder:
+            return self
+        if self._highres_object is None:
+            other = copy.copy(self)
+            other._reset()
+            other.output_dir = os.path.join(self.output_dir, 'highres')
+            os.makedirs(other.output_dir, exist_ok=True)
+            other.likelihood, other.use_folder, other.error_inflation = 'chatak', False, False
+            other.instruments, other.resolution = [], self.highres_resolution
+            own = BEAR_BROADENING_PARAMETERS + BEAR_VELOCITY_PARAMETERS + ('error exponent',)
+            other.terms = [term for term in self.terms if term[0] not in own and term[1] != 'shift']
+            other.modules = [module for module in self.modules if module[0] != 'velocity_broadening']
+            other.observations = self._highres_observations()
+            self._highres_object = other
+        return self._highres_object
+
+    def _star(self, ins, part, temperature):
+        ## Flux of the stellar grid at the part of the model grid that belongs to high-resolution data ins, as BeAR computes
+        ## it: linear interpolation in the wavelength of the grid spectra, which are kept.
+        spectra = self.stellar_spectra
+        nodes, flux = self._star_nodes.setdefault(ins, {}), 0.
+        for node, weight in spectra.grid.weights(temperature, spectra.logg, spectra.metallicity):
+            if node not in nodes:
+                nodes[node] = np.interp(self._grid_wavelengths[part], spectra.grid.wavelength, spectra.grid._load(node))
+            flux = flux + weight * nodes[node]
+        return flux
+
+    def highres_part(self, ins, parameter_values, spectrum):
+        """Part of the spectrum on BeAR's grid (from model) that belongs to high-resolution data ins ('FORWARD' in forward runs):
+        (wavelength, depth [ppm], stellar flux (occultations) or None), without the stellar contamination."""
+        if ins not in self._highres_parts:
+            self._highres_parts[ins] = grid_slice(self.grid_wavelengths, *self.ranges[ins])
+        part = self._highres_parts[ins]
+        value, star = spectrum[part], None
+        if self.mode == 'occultation':
+            star = self._star(ins, part, self.star_temperature)
+        elif self.stellar_check is not None:
+            ## BeAR's module divides the spectrum by this factor
+            p = self._stellar_parameters(parameter_values)
+            photosphere, factor = self._star(ins, part, p['T_phot']), 1.
+            for fraction, temperature in ((p['f_spot'], p['T_spot']), (p['f_fac'], p['T_fac'])):
+                if fraction:
+                    factor = factor - fraction * ( 1. - self._star(ins, part, temperature) / photosphere )
+            value = value * factor
+        return self._grid_wavelengths[part], value, star
 
     def loglike(self, parameter_values):
         """BeAR's log-likelihood (route 'bear'), or None for invalid parameters."""

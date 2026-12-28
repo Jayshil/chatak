@@ -347,7 +347,7 @@ unless its priors name data sets (`isotemp_IGRINS`).
 - **Saved in the output folder**: `highres_<ins>.npz` (data, mask, filter; 49 MB for WASP-77 A b); `highres_settings` and
   `highres_resolution` in setup.txt. `load(pin=...)` restores them. A `phase_function` given as a function is saved as its values.
 - Not for HR data: `evaluate`, `opacity_contributions`, `check_sampling` (it compares the binned spectra of the LR data).
-- `code='bear-native'`: stage 5.
+- `code='bear-native'`: section 8e.
 
 **Checks** (tests/test_highres_fit.py; tests/Check_highres_fit.py)
 - Joint $\ln\mathcal L$ = that of a separate LR run + that of each night; restored runs give identical values (both codes).
@@ -358,6 +358,56 @@ unless its priors name data sets (`isotemp_IGRINS`).
 - The HR likelihood depends slightly on the first wavelength of the pRT model (every 4th opacity point is used): 0.05 in
   $\ln\mathcal L$ in the simulated nights.
 
+## 8e. Stage 5: high-resolution data with `code='bear-native'`
+
+```python
+data = chatak.load(..., highres={'IGRINS': night}, code='bear-native', bear_settings={..., 'use_gpu': True, 'likelihood': 'bear'})
+```
+
+**`'likelihood': 'chatak'`** (default). One BeAR object for all data. Observations without data make its grid cover the HR range; one
+`computeModel` call gives the binned LR spectra and the spectrum on the grid. chatak then does the same as with `code='bear'`.
+- All data have the same resolution: 250,000 if none is given (a message says so); different values are an error.
+- $F_\star$ (eclipses) is interpolated from the stellar grid as BeAR does it. BeAR's stellar contamination is divided out of the HR
+  part (it applies to the LR data only, as with the other codes).
+
+**`'likelihood': 'bear'`**. BeAR computes everything. chatak writes the folder `<pout>/bear_native/folder` (65 MB for
+WASP-77 A b, written again only if the data change): settings, LR data, and one file per HR data set and number of patterns.
+- Only used pixels are written. The patterns are made independent of a constant, which BeAR adds itself.
+- Eclipses: `#reinject_model 1` and `#phase_function 1`. Transits, and other phase functions: `#model_scale` $=W_j\hat S_{ji}$.
+- `kp` = `Kp`, `vsys` = `dv` (relative to `#vsys_ref` $=v_{\rm sys}$), `alpha` = `linescale`, `sigma_inst` from $\mathcal R$.
+- LR and HR data have their own resolutions.
+- Errors for: clouds; `Kp`, `dv`, `vrot`, `sigwind`, `linescale` priors, resolving powers, or `limb_darkening`/`star_smoothing` that differ
+  between HR data sets; velocities beyond ~280 km/s (BeAR's grid ends at 300); more than 512 exposures on the GPU.
+- The default line scale prior is one for all HR data (`linescale_A_B`).
+- `generate_highres_models` and the plots use a second BeAR object with the `'chatak'` option (built when needed).
+
+**Differences between the two likelihoods.** To compare them, use `night.filter(..., row_degree=2, remove_level=False)`; BeAR's
+likelihood always has these. What remains:
+
+| Cause | Change of $\ln\mathcal L$, WASP-77 A b |
+|---|---|
+| BeAR keeps the star at rest in the observatory frame (chatak: $v_{\rm sys}+v_{\rm bary}$, here 1.7 km/s) | +9.8 |
+| BeAR's quadratic counts only the used pixels | +0.9 |
+| Linear interpolation, kernels on the grid points | +2 |
+| Total (339.3 instead of 326.6) | +12.7 |
+
+The effect on *changes* of $\ln\mathcal L$ is up to ~9 (for 1 dex in H$_2$O), i.e. not negligible: for eclipses with $v_{\rm bary}$ of tens of
+km/s it can be larger. Transits have no star in the model, and agree to 0.2 in the simulated nights. The stellar lines in the
+mean IGRINS spectrum are at +2 km/s, which agrees with the file's $v_{\rm sys}$ (chatak's convention).
+
+**Checks** (tests/test_highres_native.py; `tests/Check_highres_fit.py --bear-filter`, then `--compare`)
+- `'chatak'` against `code='bear'`: 0.02 (simulated transits), 0.005 (WASP-77 A b) in $\ln\mathcal L$.
+- `'bear'` against `'chatak'`: transits 0.2 to 0.3 without uncertainties (0.1% of large changes); with them ~1 to 2 and 1% of the changes (BeAR's polynomial is
+  unweighted); eclipses 1% for a star without lines.
+- The file that chatak writes for WASP-77 A b gives the same as BeAR's own example file: $4\times10^{-7}$ (without the exposure
+  blurring of BeAR's file, which changes $\ln\mathcal L$ by 0.6 to 1.4).
+- LR part of joint fits = LR fit (both options; offsets, `sigma_w`, convolution, response functions, contamination); all
+  temperature profiles; FastChem; restored runs; short sampler runs. LR results without HR data are unchanged (difference 0).
+- Time per joint likelihood on the laptop CPU: ~1.5 s for both options (`code='bear'`: 2.0 s).
+- **Not yet checked: the GPU.** `tests/cluster/submit_highres_native_check.lsf` compares all options on the GPU with `code='bear'` on the CPU,
+  and measures the times (the ones in section 5 are BeAR's and an estimate). Run it before retrievals with `bear-native`.
+- BeAR's `highResLayout` crashes in CPU builds (`totalPixels()` is only set with the GPU memory); chatak does not use it.
+
 ## 9. Plan
 
 | Stage | Content | Status |
@@ -366,7 +416,7 @@ unless its priors name data sets (`isotemp_IGRINS`).
 | 2 | `HighResData` container: masking, PCA/SysRem/basis, projection, save/restore | implemented 2026-12-27 |
 | 3 | HR model and likelihood in chatak (numpy reference, then numba), `generate_highres_models()` | implemented 2026-12-28 |
 | 4 | Joint and HR-only fits with `code='bear'` and `'petit'`; LR results must not change | implemented 2026-12-28; no complete retrieval yet |
-| 5 | HR in `bear-native` with both likelihood options; checked against each other and `code='bear'` | |
+| 5 | HR in `bear-native` with both likelihood options; checked against each other and `code='bear'` | implemented 2026-12-28 (CPU); GPU check to be run |
 | 6 | Validation on the cluster: WASP-77 A b emission, injection tests, model resolution | |
 | 7 | Diagnostics and plots: $K_p$–$\Delta v$ maps, trails, dependence on the number of components | |
 | Later | smearing within exposures, JWST time series as HR data | |

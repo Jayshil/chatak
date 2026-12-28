@@ -286,7 +286,7 @@ class load(object):
         #             which a new polynomial starts, and 'noise_scale': 'free' (default; the noise scale is integrated
         #             out) or 'fixed' (the uncertainties are taken as they are).
         # highres: ground-based high-resolution data, {ins: HighResData} (after their filter(); see highres.py and
-        #             highres_model.py), with code='bear' or 'petit'. In fits, their cross-correlation log-likelihood is added
+        #             highres_model.py). In fits, their cross-correlation log-likelihood is added
         #             to that of the spectra in wavelength/depth/depth_err (leave these out to fit only high-resolution data).
         #             They are not part of instruments, and do not need a mode (HighResData has it). Forward runs: see
         #             generate_highres_models.
@@ -298,6 +298,9 @@ class load(object):
         #             Their model has resolution=250000 ('bear') or 'lbl' with lbl_line_sampling=4 ('petit', the same resolving
         #             power). A resolution for all instruments does not change this in joint fits; use {ins: resolution} with
         #             the names of high-resolution data for other values. (lbl_line_sampling is the same for all instruments.)
+        #             code='bear-native': with bear_settings['likelihood'] = 'chatak', all data have the same resolution (250000
+        #             by default); with 'bear', BeAR computes the cross-correlation likelihood, too (without clouds, and the
+        #             same Kp, dv, vrot, sigwind, and linescale priors for all high-resolution data). See bear_native.py.
         # highres_settings: one dict for all of them or {ins: dict}: 'phase_function' of the dayside flux ('dayside', default;
         #             None: constant; a function of the phase; or one value per exposure), 'limb_darkening' (default 0) of
         #             the rotation profile, 'star_smoothing' (km/s; default None) of the stellar spectrum.
@@ -357,14 +360,12 @@ class load(object):
         if self.highres:
             if self.pin is not None:
                 raise ValueError('When pin is provided, do not pass highres; the data will be restored from disk.')
-            if code == 'bear-native':
-                raise NotImplementedError("High-resolution data (highres) are not available with code='bear-native' yet: use 'bear' or 'petit'.")
             self._check_highres()
             if self.mode in FORWARD_MODES:
                 resolution = self._check_highres_resolution(resolution, code)
             else:
-                resolution = self._separate_highres(resolution, code)
-            if code != 'bear' and lbl_line_sampling is None:
+                resolution = self._separate_highres(resolution, code, (bear_settings or {}).get('likelihood', None) == 'bear')
+            if code not in BEAR_CODES and lbl_line_sampling is None:
                 passed_setup['lbl_line_sampling'] = HIGHRES_LBL_SAMPLING
         self.resolution = resolution
 
@@ -508,16 +509,17 @@ class load(object):
 
     def _check_highres_resolution(self, resolution, code):
         ## Resolution of the model of high-resolution data, with its default (None).
-        if code == 'bear':
+        if code in BEAR_CODES:
             return HIGHRES_RESOLUTION if resolution is None else resolution
         if resolution not in (None, 'lbl'):
             raise ValueError("High-resolution data (highres) need line-by-line opacities with petitRADTRANS: "
                              f"resolution='lbl', not {resolution!r}.")
         return 'lbl'
 
-    def _separate_highres(self, resolution, code):
+    def _separate_highres(self, resolution, code, bear_likelihood):
         ## Fits with high-resolution data: leaves only the other data in self.mode, sets highres_resolution, and returns the
         ## resolution of the other data. Fits of high-resolution data alone get empty wavelength, depth, and depth_err.
+        ## bear_likelihood: bear_settings['likelihood'] = 'bear'.
         if self.wavelength is None and self.depth is None and self.depth_err is None:
             self.wavelength, self.depth, self.depth_err = {}, {}, {}
         alone = not self.wavelength
@@ -529,6 +531,18 @@ class load(object):
         if isinstance(self.mode, dict) or alone:
             self.mode = { ins: value for ins, value in modes.items() if ins not in self.highres }
 
+        if code == 'bear-native' and not bear_likelihood:
+            ## One BeAR spectrum, so one resolution, for all data
+            values = set(resolution.values()) if isinstance(resolution, dict) else {resolution}
+            if len(values) > 1:
+                raise ValueError("code='bear-native' computes one spectrum for all data, so they need the same resolution, not "
+                                 f"{resolution} (with bear_settings['likelihood'] = 'bear', high-resolution data have their own).")
+            value = self._check_highres_resolution(values.pop() if values else None, code)
+            if resolution is None and not alone:
+                print(f"The model of all data has resolution {value}, which the high-resolution data need (code='bear-native').")
+            self.highres_resolution = { ins: value for ins in sorted(self.highres) }
+            return None if alone else value
+
         given = {}
         if isinstance(resolution, dict):
             given = { ins: value for ins, value in resolution.items() if ins in self.highres }
@@ -536,6 +550,8 @@ class load(object):
         elif alone:
             given, resolution = { ins: resolution for ins in self.highres }, None
         self.highres_resolution = { ins: self._check_highres_resolution(given.get(ins, None), code) for ins in sorted(self.highres) }
+        if code == 'bear-native' and len(set(self.highres_resolution.values())) > 1:
+            raise ValueError(f"code='bear-native' needs the same resolution for all high-resolution data, not {self.highres_resolution}.")
         return resolution
 
     def _init_highres(self):
@@ -592,13 +608,21 @@ class load(object):
         names = highres_model.parameter_names(self.priors, self.highres)
         missing = [ins for ins in sorted(self.highres) if crosscorr.LINE_SCALE not in names[ins]]
         if missing:
+            if self.code == 'bear-native' and self.bear_settings['likelihood'] == 'bear':
+                missing = ['_'.join(missing)]           # (BeAR's likelihood has one line scale for all of them)
             self.priors = {**self.priors, **{ f'{crosscorr.LINE_SCALE}_{ins}': {'distribution': 'loguniform',
                                               'hyperparameters': list(HIGHRES_LINE_SCALE)} for ins in missing }}
             print(f'Added log-uniform line scale priors from {HIGHRES_LINE_SCALE[0]} to {HIGHRES_LINE_SCALE[1]} for the '
                   'high-resolution data without one: ' + ', '.join(f'{crosscorr.LINE_SCALE}_{ins}' for ins in missing) + '.')
 
     def _highres_range(self, ins):
-        ## Wavelength range (micron) of the model that high-resolution data set ins needs for all values its priors allow.
+        ## Wavelength range (micron) of the model of high-resolution data set ins: what it needs (highres_model_range), and
+        ## a margin of 30 km/s (the first and last points of a model grid can be just inside its range).
+        lo, hi = self.highres_model_range(ins)
+        return lo * ( 1. - 1e-4 ), hi * ( 1. + 1e-4 )
+
+    def highres_model_range(self, ins):
+        """Wavelength range (micron) that the model of high-resolution data set ins needs for all values its priors allow."""
         ranges = {}
         for name, pri in self.highres_names[ins].items():
             if name == crosscorr.LINE_SCALE:
@@ -613,8 +637,7 @@ class load(object):
                 raise ValueError(f"The {pri} prior needs bounds (e.g., 'uniform' or 'truncatednormal'): they set the wavelength "
                                  'range of the model.')
         lo, hi = self.highres_models[ins].wavelength_range(**ranges)
-        ## (a margin of 30 km/s: the first and last points of a model grid can be just inside its range)
-        return float(lo) * ( 1. - 1e-4 ), float(hi) * ( 1. + 1e-4 )
+        return float(lo), float(hi)
 
     def highres_parameters(self, ins, parameter_values):
         """Parameters of the high-resolution model of data set ins ({Kp, dv, vrot, sigwind, linescale: value})."""
@@ -1950,8 +1973,10 @@ class load(object):
             if not self.share_spectra and self.code != 'bear-native':
                 key = ins
             else:
+                ## (code='bear-native': high-resolution data can have their own resolution, see bear_native.py)
+                first = self.instruments[0] if self.code == 'bear-native' and self.instruments and ins in self.highres_instruments else ins
                 key = (tuple(repr(self.data_dict[ins].get(name, None)) for name in self._SPECTRUM_SETTINGS),
-                       repr(resolution.get(ins, self.resolution)), self._atmosphere_priors(ins))
+                       repr(resolution.get(first, self.resolution)), self._atmosphere_priors(ins))
             keyed.setdefault(key, []).append(ins)
 
         for members in keyed.values():
@@ -3328,6 +3353,16 @@ class model(object):
         ## flux (occultations) or None), or None for an invalid model. In fits, it is the data set's part of the spectrum of
         ## its group (see load._spectrum_groups); forward runs have one spectrum.
         group = ins if ins in self.data.highres_instruments else 'FORWARD'
+        if self.native is not None:
+            ## code='bear-native' (_native has the whole spectrum of BeAR's object for high-resolution data)
+            if self.modelOK and 'highres' not in self._native:
+                _, spectrum, reason = self.native.highres_object.model(parameter_values, high_resolution=True)
+                if spectrum is None:
+                    self._set_invalid(reason)
+                self._native['highres'] = spectrum
+            if not self.modelOK:
+                return None
+            return self.native.highres_object.highres_part(group, parameter_values, self._native['highres'])
         leader = self.data.spectrum_group[group]
         if self.modelOK and leader not in self._native:
             self._native[leader] = self._native_spectrum(leader, parameter_values)
@@ -3366,7 +3401,12 @@ class model(object):
         ## retrieval object; with rebin, BeAR's binned spectra (at the data wavelengths), otherwise the instrument's part
         ## of BeAR's model grid (see native_indices).
         self._native_parameters = dict(parameter_values)
-        spectra, high, reason = self.native.model(parameter_values, high_resolution=not rebin)
+        highres_too = self.data.highres_instruments and self.native.highres_object is self.native
+        if not self.native.instruments and not highres_too:
+            return                          # only high-resolution data, with BeAR's likelihood
+        spectra, high, reason = self.native.model(parameter_values, high_resolution=not rebin or bool(highres_too))
+        if highres_too and high is not None:
+            self._native['highres'] = high  # (for _highres_spectrum)
         if spectra is None:
             self._set_invalid(reason)
             for ins in self.native.instruments:

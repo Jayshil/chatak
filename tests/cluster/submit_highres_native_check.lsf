@@ -1,0 +1,38 @@
+#!/bin/bash
+# High-resolution data with code='bear-native' on the GPU (tests/Check_highres_fit.py): likelihoods of the WASP-77 A b IGRINS
+# night (it comes with BeAR: $BEAR_PATH/WASP-77Ab_highres) together with a simulated low-resolution spectrum, computed by
+# BeAR's likelihood and by chatak's on the GPU, and by code='bear' on the GPU and the CPU, and the time per likelihood of each.
+# Short job (no retrieval), one process.
+#
+# Expected (compare_highres_native.txt; on a laptop CPU): the three columns with chatak's likelihood agree to ~0.1; BeAR's differs
+# by ~13 in the first row, and by up to ~10 in the changes (it does not shift the star).
+#
+# Submit from the repository's tests/ folder (edit the queue here, and the environment in cluster/bear_env.sh):
+#     bsub < cluster/submit_highres_native_check.lsf
+# Results: tests/Analysis/HighResFit/summary_*_bearfilter.txt and compare_highres_native.txt
+#
+#BSUB -J chatak-highres-native-check
+#BSUB -q gpudtuspace
+#BSUB -gpu "num=1:mode=exclusive_process"
+#BSUB -n 4
+#BSUB -R "span[hosts=1]"
+#BSUB -R "rusage[mem=8GB]"
+#BSUB -W 3:00
+#BSUB -o chatak-highres-native-check_%J.out
+#BSUB -e chatak-highres-native-check_%J.err
+
+set -eo pipefail
+
+# Environment (modules, conda, BeAR/opacity locations): edit cluster/bear_env.sh
+source /work2/lbuc/japa/Codes/chatak/tests/cluster/bear_env.sh
+TESTS=/work2/lbuc/japa/Codes/chatak/tests
+if [ ! -f "$BEAR_PATH/WASP-77Ab_highres/WASP-77Ab_IGRINS_em.dat" ]; then
+    echo "The WASP-77 A b data are not in $BEAR_PATH/WASP-77Ab_highres (they are in BeAR's repository)."; exit 1
+fi
+
+echo "Host: $(hostname); GPU: $(nvidia-smi --query-gpu=name --format=csv,noheader)"
+python -u $TESTS/Check_highres_fit.py --bear-filter --code bear-native --likelihood bear --gpu
+python -u $TESTS/Check_highres_fit.py --bear-filter --code bear-native --likelihood chatak --gpu
+python -u $TESTS/Check_highres_fit.py --bear-filter --code bear --gpu
+OMP_NUM_THREADS=4 python -u $TESTS/Check_highres_fit.py --bear-filter --code bear
+python $TESTS/Check_highres_fit.py --compare | tee $TESTS/Analysis/HighResFit/compare_highres_native.txt
