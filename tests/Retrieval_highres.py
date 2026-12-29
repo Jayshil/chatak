@@ -12,8 +12,10 @@ cluster/submit_highres_retrievals_gpu.lsf.
 --joint (injection, white) adds a simulated low-resolution eclipse spectrum of the same planet (1.5-2.4 micron, 40 ppm per bin).
 The simulated planet is computed at --truth-resolution, and retrieved at --resolution.
 
---likelihood chatak: chatak's likelihood of BeAR's spectra; bear: BeAR's own (it keeps the star at rest, and always subtracts a
-quadratic from the filtered spectra).
+--likelihood chatak: chatak's likelihood of BeAR's spectra; bear: BeAR's own (it keeps the star at rest, always subtracts a
+quadratic from the filtered spectra, and leaves the level of the planet signal in the model). Because BeAR's stellar lines are not at the
+velocity of the star, they must be smoothed out, as in BeAR's example (--star-smoothing, default 240 km/s with bear): with sharp lines,
+very hot planets (3000 to 60,000 K) had the highest likelihoods.
 
 Free parameters (13): H2O, CO, CO2, CH4; the six of the Madhusudhan & Seager (2009) temperature profile (Tref is the temperature at the
 top of the atmosphere, as T0 in the papers); Kp, dv, and the line scale. The priors are those of the BeAR paper (arXiv:2611.08489), which
@@ -58,10 +60,12 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, '..'), HERE]
 
+from chatak.highres_model import BEAR_STAR_SMOOTHING
 from Check_highres_model import TEFF, stellar_grid
 from Retrieval_bear_injection import opacity_settings
 
 KP_REF = 192.06                                     # published orbital velocity, km/s
+REAL_PLANET = (191.6, -6.7)                         # Kp and dv of the real planet, km/s (it is also in the data of --data injection)
 FIXED = {'surfgrav': 10.**3.474, 'rprs': 0.130202, 'rst': 0.91, 'refP': 0.1, 'log10Pset': -6., 'vrot': 4.52}
 ## The injected planet: about the published atmosphere (T = 1685, 1845, and 2040 K at 0.01, 0.1 and 1 bar)
 TRUTHS = {'line-logH2O': -3.7, 'line-logCO': -3.7, 'Tref': 1400., 'log10P1': 0., 'log10P2': -2., 'log10P3': 1., 'a1': 0.545, 'a2': 0.7}
@@ -85,6 +89,8 @@ def parse_args():
     parser.add_argument('--track', type=float, nargs=2, default=(-200., -20.), metavar=('KP', 'DV'), help='velocities of the simulated planet, km/s')
     parser.add_argument('--joint', action='store_true', help='with a simulated low-resolution eclipse spectrum')
     parser.add_argument('--likelihood', choices=['chatak', 'bear'], default='chatak')
+    parser.add_argument('--star-smoothing', type=float, default=None, help='extra smoothing (sigma, km/s) of the stellar spectrum; '
+                        'default: 0 with chatak, 240 with bear (as in its example)')
     parser.add_argument('--components', type=int, default=4, help='number of time patterns removed from each order')
     parser.add_argument('--species', nargs='+', default=['H2O', 'CO', 'CO2', 'CH4'])
     parser.add_argument('--gpu', action='store_true', help='BeAR on the GPU (with nthreads > 1: needs MPS)')
@@ -103,6 +109,8 @@ def parse_args():
     parser.add_argument('--plots', action='store_true', help='figures of the high-resolution data for a finished retrieval')
     parser.add_argument('--compare', action='store_true', help='table of the finished retrievals')
     args = parser.parse_args()
+    if args.star_smoothing is None:
+        args.star_smoothing = BEAR_STAR_SMOOTHING if args.likelihood == 'bear' else 0.
     if args.joint and args.data == 'wasp77':
         parser.error('--joint uses a simulated low-resolution spectrum: use it with --data injection or white.')
     if not {'H2O', 'CO'} <= set(args.species):
@@ -115,6 +123,7 @@ def tag(args):
     if args.data != 'wasp77':
         name += f'_Kp{args.track[0]:g}_dv{args.track[1]:g}' + ( '_joint' if args.joint else '' )
     return ( f'{name}_{args.likelihood}_n{args.components}_R{args.resolution}' + ( '_gpu' if args.gpu else '' )
+             + ( '' if args.star_smoothing == 0. else f'_star{args.star_smoothing:g}' )
              + ( '' if args.slices is None else f'_slices{args.slices}' )
              + ( '' if args.species == ['H2O', 'CO', 'CO2', 'CH4'] else '_' + '-'.join(args.species) ) )
 
@@ -149,12 +158,15 @@ def setup(args, night, pout, resolution, likelihood, depth=None, truth=None, pri
                        'Kp': prior('uniform', [Kp - 20., Kp + 20.]), 'dv': prior('uniform', [dv - 20., dv + 20.]),
                        'linescale_IGRINS': prior('loguniform', [0.01, 100.])})
         priors.update({ name: prior('fixed', value) for name, value in FIXED.items() })
+    ## The simulated planet always has the sharp stellar lines
+    smoothing = args.star_smoothing if truth is None else 0.
     opacities, has_cia = opacity_settings()
     star = stellar_grid(os.path.join(HERE, 'Analysis', 'HighResStar'), os.path.join(data_folder(), 'PHOENIX_5605_4.33_bear.dat'))
     if likelihood == 'bear' and depth is not None:
         resolution = {'LR': 100000, 'IGRINS': resolution}
     low = {} if depth is None else dict(wavelength={'LR': LR_WAVE}, depth={'LR': depth}, depth_err={'LR': np.full(LR_WAVE.size, LR_ERROR)})
     return load(**low, mode='occultations', priors=priors, pout=pout, highres={'IGRINS': night}, code='bear-native', resolution=resolution,
+                highres_settings={'star_smoothing': smoothing},
                 pressure_range=[-6, 2.6], petit_vmr=True, filling_species={'H2': 0.5, 'He': 0.085114}, cia=['H2--H2', 'H2--He'] if has_cia else [],
                 star_effective_temperature=TEFF, bear_settings=dict(opacities, use_gpu=args.gpu, likelihood=likelihood, stellar_grid=star,
                                                                     star_logg=4.33, star_metallicity=0.))
@@ -282,7 +294,7 @@ def derived(samples, species):
     return out
 
 
-def summarize(res, args, out):
+def summarize(res, args, out, injected_loglike=None):
     samples = derived(res.posteriors['posterior_samples'], args.species)
     truth = None if args.data == 'wasp77' else derived(truth_values(args), args.species)
     lines = [f'# {"parameter":<16s} {"injected":>10s} {"median":>10s} {"+1sigma":>10s} {"-1sigma":>10s} {"(med-inj)/sigma":>16s} {"99.7% below":>12s}']
@@ -293,6 +305,9 @@ def summarize(res, args, out):
             injected, bias = f'{truth[name][0]:.5g}', f'{( q50 - truth[name][0] ) / ( 0.5 * ( q84 - q16 ) ):.2f}'
         lines.append(f'{name.replace(" ", "_"):<18s} {injected:>10s} {q50:10.5g} {q84 - q50:10.3g} {q50 - q16:10.3g} {bias:>16s} {q997:12.5g}')
     lines.append(f'# lnZ = {res.posteriors.get("lnZ", np.nan):.3f}; {len(samples["Kp"])} samples')
+    values = np.asarray(res.posteriors['posterior_samples'].get('loglike', np.nan), dtype=float)
+    lines.append(f'# lnL: highest {np.max(values):.1f}, median {np.median(values):.1f}' + ( '' if injected_loglike is None else
+                 f', injected values {injected_loglike:.1f}' ))
     print('\n'.join(lines))
     with open(os.path.join(out, 'recovery_summary.txt'), 'w') as f:
         f.write('\n'.join(lines) + '\n')
@@ -322,7 +337,7 @@ def highres_plots(figures, args):
         figures.velocity_map(species=species, Kp=q['Kp'] + np.arange(-96., 97., 8.), dv=q['dv'] + np.arange(-99., 100., 3.), nthreads=threads, save=True)
     figures.trail(save=True)
     figures.components(save=True)
-    _, _, test = figures.noise_test(nthreads=threads, save=True)
+    _, _, test = figures.noise_test(nthreads=threads, save=True, planets=[REAL_PLANET] if args.data == 'injection' else ())
     lines = [f'# scatter of the detections without a planet: {test["factor"]:.2f} +- {test["factor_error"]:.2f} (1 for independent pixels)',
              f'# {"parameter":<16s} {"median":>10s} {"+1sigma":>10s} {"-1sigma":>10s} {"+calibrated":>12s} {"-calibrated":>12s}']
     if args.joint:
@@ -393,7 +408,14 @@ def main():
                    dynesty_save_states=True, checkpoint_every=10 * 60, dynesty_resume=resume, resume=resume,
                    **{ name: value for name, value in (('slices', args.slices), ('maxiter', args.maxiter)) if value is not None })
     print(f'Retrieval finished ({( time.time() - t0 ) / 3600.:.2f} h).')
-    summarize(res, args, out)
+    injected = None
+    if args.data != 'wasp77':
+        try:
+            from chatak import model
+            injected = loglike(model(data), truth_values(args))
+        except Exception as e:
+            print(f'Likelihood of the injected values not computed: {e!r}')
+    summarize(res, args, out, injected)
     plots(res, args)
 
 

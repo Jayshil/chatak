@@ -11,7 +11,8 @@
 #     6 the same, Kp = -150, dv = 50 km/s
 #     7 simulated planet with white noise, Kp = -200, dv = -20 km/s (the ideal case)
 #     8 as 5, together with a simulated low-resolution eclipse spectrum
-#     9 as 2, with 2.5 times more steps of the sampler (are its default steps enough?)
+#     9 as 2, 10 as 1, with 2.5 times more steps of the sampler (are its default steps enough?)
+# 2 and 9 smooth the stellar spectrum by 240 km/s, as BeAR's example does (the first runs did not: they found planets of 3000-60,000 K).
 # The simulated planets are computed at R = 500,000 and retrieved at R = 250,000.
 #
 # Sampler processes: one per 4.6 GB of the GPU's memory, at most 8 (6 on a GPU with 32 GB, 3 with 16 GB). BeAR copies each point of the
@@ -19,22 +20,24 @@
 # (R = 250,000, 4 species: ~3000 table points of ~1 MB, and ~1 GB for the rest). With 8 processes, a GPU with 32 GB was full after 30 s.
 # If a job still stops with "GPUassert: out of memory": NPROC=4 bsub < ... (it resumes from its checkpoint, if there is one).
 #
-# Run time (estimated from the GPU check on a V100: 0.12 s per likelihood and process with chatak's likelihood, mostly on the CPU;
-# 0.008 s with BeAR's): 1.5-2.5 million likelihoods, i.e. 8-27 hours with chatak's likelihood, 2-6 hours for 2, 5-14 hours for 9. A job
+# Run time (first runs, 6 processes on a V100 with 32 GB; 1.0-1.6 million likelihoods, 5.5 million for 9): 5.6-6.9 hours with chatak's
+# likelihood, 1 hour for 2, 3 hours for 9; 10: about 14-20 hours (estimate). A job
 # that reaches the time limit is not lost: submit it again, and it resumes from its checkpoint (written every 10 minutes).
 #
 # CPU cores (-n 8): one for each sampler process, and one for the main process. The number of sampler processes is NPROC, not -n.
-# GPU: gpuv100 has nodes with 16 GB and with 32 GB; select[gpu32gb] asks for 32 GB (remove that line for other queues). With 16 GB there
+# GPU: gpuv100 has nodes with 16 GB and with 32 GB; select[gpu32gb] asks for 32 GB. With 16 GB there
 # would only be 3 processes, i.e. twice the run time.
 #
-# Submit from the repository's tests/ folder (edit the queue here, and the environment in cluster/bear_env.sh):
-#     bsub -J "chatak-highres[1,2,5,9]" < cluster/submit_highres_retrievals_gpu.lsf      (the most important ones first)
-#     bsub < cluster/submit_highres_retrievals_gpu.lsf                                   (all)
+# Two scripts, one for each queue (their common part is cluster/highres_retrievals_job.sh). Submit both from the repository's tests/ folder:
+#     bsub < cluster/submit_highres_retrievals_gpu.lsf                 (gpuv100: 6, 7, 8, 9)
+#     bsub < cluster/submit_highres_retrievals_gpudtuspace.lsf         (gpudtuspace: 2, 3, 4, 10)
+# 1 and 5 are finished. Other configurations: bsub -J "chatak-highres[8]" < cluster/...
+# The same configuration must not run in both queues at the same time (both would write to the same folder).
 # When they are finished, print a table of all results, with the published values (on any node; no GPU needed):
 #     python Retrieval_highres.py --compare
 # To start from scratch instead of from the checkpoint: RESTART=1 bsub < ...
 #
-#BSUB -J "chatak-highres[1-9]"
+#BSUB -J "chatak-highres[6-9]"
 #BSUB -q gpuv100
 #BSUB -gpu "num=1:mode=exclusive_process:mps=yes"
 #BSUB -n 8
@@ -46,37 +49,4 @@
 #BSUB -e chatak-highres_%J_%I.err
 
 set -eo pipefail
-
-# Environment (modules, conda, BeAR/opacity locations): edit cluster/bear_env.sh
-source /work2/lbuc/japa/Codes/chatak/tests/cluster/bear_env.sh
-if [ ! -f "$BEAR_PATH/WASP-77Ab_highres/WASP-77Ab_IGRINS_em.dat" ]; then
-    echo "The WASP-77 A b data are not in $BEAR_PATH/WASP-77Ab_highres (they are in BeAR's repository)."; exit 1
-fi
-
-CONFIGS=(
-    "--data wasp77 --likelihood chatak"
-    "--data wasp77 --likelihood bear"
-    "--data wasp77 --likelihood chatak --components 8"
-    "--data wasp77 --likelihood chatak --resolution 125000"
-    "--data injection --track -200 -20"
-    "--data injection --track -150 50"
-    "--data white --track -200 -20"
-    "--data injection --track -200 -20 --joint"
-    "--data wasp77 --likelihood bear --slices 40"
-)
-INDEX="${LSB_JOBINDEX:-1}"
-CONFIG="${CONFIGS[$((INDEX - 1))]}"
-EXTRA=""
-if [ "${RESTART:-0}" = "1" ]; then EXTRA="--restart"; fi
-
-MEMORY="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -n 1)"
-if [ -z "${NPROC:-}" ]; then
-    NPROC=$(( (MEMORY - 2000) / 4600 ))
-    if [ "$NPROC" -gt 8 ]; then NPROC=8; fi
-    if [ "$NPROC" -lt 1 ]; then NPROC=1; fi
-fi
-
-echo "Host: $(hostname); GPU: $(nvidia-smi --query-gpu=name --format=csv,noheader), $MEMORY MiB; configuration $INDEX: $CONFIG; processes: $NPROC"
-CMD="python -u /work2/lbuc/japa/Codes/chatak/tests/Retrieval_highres.py --gpu $CONFIG --nthreads $NPROC $EXTRA"
-echo "Running: $CMD"
-$CMD
+bash /work2/lbuc/japa/Codes/chatak/tests/cluster/highres_retrievals_job.sh

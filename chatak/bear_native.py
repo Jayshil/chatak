@@ -77,7 +77,8 @@ Ground-based high-resolution data (highres, see highres_model.py):
         * does not remove the level of the planet signal (HighResData.filter has remove_level=False for this), and subtracts
           a quadratic polynomial in pixel (unweighted; masked pixels are left out) from each filtered spectrum
           (row_degree=2);
-        * keeps the star at rest in the observatory frame (chatak: at v_sys + v_bary), and interpolates linearly.
+        * keeps the star at rest in the observatory frame (chatak: at v_sys + v_bary), and interpolates linearly. In eclipses,
+          the stellar spectrum is therefore smoothed by 240 km/s by default (highres_settings['star_smoothing']).
       Not possible: clouds (BeAR's high-resolution spectra are always clear), planet velocities beyond ~280 km/s, and
       different velocities, broadening, line scales, or resolving powers of several high-resolution data sets.
 """
@@ -85,6 +86,7 @@ import copy
 import hashlib
 import json
 import os
+import tempfile
 
 import numpy as np
 from astropy import constants as con
@@ -898,11 +900,15 @@ class NativeRetrieval(object):
         ## (as in _build: the opacity folders are absolute paths)
         config.cross_section_file_path = ''
         config.wavenumber_file_path = ''
+        ## BeAR writes its order of the parameters to a file. All sampler processes do this at the same time, so each one uses its own
+        ## folder (otherwise, one may read the file while another one is writing it).
+        with tempfile.TemporaryDirectory(dir=self.output_dir, prefix='process_') as own:
+            config.output_path = own + '/'
+            retrieval = bear.Retrieval(config)
+            with open(os.path.join(own, 'cube_parameters.dat'), 'r') as f:
+                names = [line.rstrip('\n').split('\t', 1)[1] for line in f if line.strip() and not line.startswith('#')]
+            os.replace(os.path.join(own, 'cube_parameters.dat'), os.path.join(self.output_dir, 'cube_parameters.dat'))
         config.output_path = self.output_dir.rstrip('/') + '/'
-        retrieval = bear.Retrieval(config)
-        ## BeAR's order of the parameters, which it writes to a file
-        with open(os.path.join(self.output_dir, 'cube_parameters.dat'), 'r') as f:
-            names = [line.rstrip('\n').split('\t', 1)[1] for line in f if line.strip() and not line.startswith('#')]
         if names != self.parameter_names:
             raise RuntimeError(f"BeAR's parameters {names} are not those that chatak gives ({self.parameter_names}).")
         self._check_gpu_convolution(bear, retrieval)

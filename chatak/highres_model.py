@@ -46,8 +46,14 @@ MIN_OVERSAMPLING = 4.
 HIGHRES_DEFAULTS = {
     'phase_function': 'dayside',    # occultations: A_j; 'dayside', None (1), a function of phase, or one value per exposure
     'limb_darkening': 0.,           # linear limb darkening coefficient of the rotation profile
-    'star_smoothing': None,         # occultations: extra Gaussian smoothing (sigma, km/s) of the stellar flux
+    'star_smoothing': None,         # occultations: extra Gaussian smoothing (sigma, km/s) of the stellar flux; None: 0, or
+                                    # BEAR_STAR_SMOOTHING with BeAR's likelihood
 }
+
+## Default star_smoothing (km/s) of occultations with BeAR's likelihood (code='bear-native'), which does not shift the stellar lines to
+## the velocity of the star. Sharp lines at the wrong velocity leave a signal that favours much too hot planets (see
+## Notes/high_resolution_retrieval_notes.md, 8f). The value is that of BeAR's example: 200 grid points at R = 250,000.
+BEAR_STAR_SMOOTHING = 240.
 
 ## Priors of the high-resolution model with their defaults (None: needed). Each can have instrument suffixes (dv_IGRINS).
 PARAMETERS = {'Kp': None, 'dv': 0., 'vrot': 0., 'sigwind': 0., crosscorr.LINE_SCALE: 1.}

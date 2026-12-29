@@ -405,7 +405,7 @@ likelihood always has these. What remains:
 
 | Cause | Change of $\ln\mathcal L$, WASP-77 A b |
 |---|---|
-| BeAR keeps the star at rest in the observatory frame (chatak: $v_{\rm sys}+v_{\rm bary}$, here 1.7 km/s) | +9.8 |
+| BeAR keeps the star at rest in the observatory frame (chatak: $v_{\rm sys}+v_{\rm bary}$, here 1.7 km/s), without smoothing | +9.8 |
 | BeAR's quadratic counts only the used pixels | +0.9 |
 | Linear interpolation, kernels on the grid points | +2 |
 | Total (339.3 instead of 326.6) | +12.7 |
@@ -429,7 +429,7 @@ mean IGRINS spectrum are at +2 km/s, which agrees with the file's $v_{\rm sys}$ 
 
 ## 8f. Stage 6: validation
 
-**Cluster retrievals** (`tests/Retrieval_highres.py`, `tests/cluster/submit_highres_retrievals_gpu.lsf`; results: not yet run)
+**Cluster retrievals** (`tests/Retrieval_highres.py`, `tests/cluster/submit_highres_retrievals_gpu.lsf`; results of jobs 1, 2, 5, 9 below)
 - `code='bear-native'` on the GPU, WASP-77 A b IGRINS night. 13 free parameters: H2O, CO, CO2, CH4, the Madhusudhan & Seager profile (6), `Kp`,
   `dv`, `linescale_IGRINS`. Priors of BeAR's paper. `log10Pset = -6` (fixed) makes `Tref` the temperature at the top, as T0 in the papers.
 - Configurations: 1 real planet, `'chatak'`; 2 `'bear'`; 3 eight components; 4 R = 125,000; 5, 6 simulated planet injected into the real
@@ -440,6 +440,35 @@ mean IGRINS spectrum are at +2 km/s, which agrees with the file's $v_{\rm sys}$ 
 - GPU check of stage 5 passed (V100, 2026-12-28): the lnL of `'bear'`, and of `'bear-native'` with chatak's likelihood, agree to 0.01-0.02 on the
   GPU and the CPU; BeAR's own likelihood is 11 higher (it subtracts a quadratic), with similar changes. Time per likelihood: 0.12 s
   (chatak, mostly CPU), 0.008 s (BeAR). Estimated run times: 6-20 h (chatak), 2-6 h (bear).
+
+**Results of the first four jobs (2026-12-29)**, V100 32 GB, 6 processes: 6.9 h (1), 0.9 h (2), 5.6 h (5), 3.1 h (9).
+
+| | 1: `'chatak'` | 2: `'bear'` | 9: `'bear'`, 40 slices | 5: injection (injected) |
+|---|---|---|---|---|
+| log H2O | -3.89 (+0.13 -0.12) | -4.40 | -4.20 | -3.74 ± 0.15 (-3.7) |
+| log CO | -3.90 (+0.16 -0.14) | -4.06 | -3.89 | -3.59 ± 0.26 (-3.7) |
+| T(0.1 bar) | 1794 (+184 -111) | 21,600 | 2914 | 1539 (+114 -88) (1846) |
+| log line scale | 0.31 ± 0.42 | -1.12 | 0.37 | 1.14 (+0.21 -0.32) (0) |
+| Kp, dv | 191.6 ± 0.9, -6.7 ± 0.5 | 192.2, -7.3 | 192.5, -7.3 | -197.4 ± 1.4, -21.2 ± 0.8 (-200, -20) |
+| ln Z; highest ln L | 335.2; 363 | 466.4; 502 | 481.6; 534 | 174.7; 200 |
+
+- **1 agrees with the published values.** 2.3% of the posterior has temperatures above 2900 K (the end of the opacity tables), only in the deep
+  atmosphere, so no temperature limit was added. Noise factor 1.54.
+- **2 and 9 are not usable**: 77% of 2 is above 10,000 K, 9 has a narrow temperature peak of ~3000 K near 0.03 bar. The cause is the star, not the
+  sampler or the GPU (lnL reproduced on the laptop to 1.5). BeAR puts the stellar lines at rest in the observatory frame, 1.7 km/s from the star. For a
+  hot, bright planet, $F_p/F_\star$ then has a signal of the shape of shifted stellar lines, which does not move with the planet and fits
+  something in the data (probably small wavelength drifts of the stellar lines). In chatak's likelihood, with BeAR's filter, moving the star by
+  -1.7 km/s changes lnL of 2's best model from 345 to 476. BeAR's example smooths the star by 200 grid points (240 km/s), chatak used the instrument
+  resolution (2.4 points). lnL with BeAR's likelihood, 2.4 / 200 points: best model of 1: 390 / 377; 2: 503 / 383; 9: 534 / 434.
+  240 km/s is now the default for eclipses with BeAR's likelihood (`highres_settings['star_smoothing']`; 0: sharp lines, as in jobs 2 and 9).
+- The level that BeAR leaves in the model adds to it: the best model of 9 without its lines still gains 53 with BeAR's filter, 5 with chatak's.
+- Even with the smoothing, 9's model is better than 1's in BeAR's likelihood (434 / 377). Smoothing the star in chatak's likelihood also raises it above
+  1's (378 / 363). So the temperatures depend on the treatment of the star; sharp lines at the right velocity (chatak's default) are the physical choice.
+- **9 found a better solution than 2** (lnL 534 / 502): the default sampler steps missed it. Job 10 tests the same for 1.
+- **5**: abundances within 0.4 sigma. The temperature gradient is too small (T(1 bar): -3.9 sigma) and the line scale too large (+4.4 sigma): the known
+  degeneracy (weaker gradient x larger scale). With the noise factor of 1.75 this is about 2 sigma. The noise test in the job gave 3.99, because the
+  real planet was in the data; it is now avoided (`planets` of `noise_tracks`).
+- The noise factors of 2 and 9 (3.5, 4.2) are mostly an offset of the mean (-3.3, -4.0; scatter 1.2), from the signals that do not move.
 
 Published results for this night:
 

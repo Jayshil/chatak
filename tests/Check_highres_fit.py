@@ -72,6 +72,9 @@ def main():
 
     def setup(name, depth, highres):
         low = {} if depth is None else dict(wavelength={'LR': WAVE}, depth={'LR': depth}, depth_err={'LR': np.full(WAVE.size, ERROR)})
+        ## Sharp stellar lines with all codes, to compare them (BeAR's likelihood smooths them by default)
+        if highres:
+            settings = {**settings, 'highres_settings': {'star_smoothing': 0.}}
         return load(**low, mode='occultations', priors=priors, pout=os.path.join(out, run, name), highres=highres, **settings)
 
     def loglike(m, p):

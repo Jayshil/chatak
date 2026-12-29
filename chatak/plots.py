@@ -1455,12 +1455,13 @@ class RetrievalPlots(object):
         self._save_highres(fig, result, 'components', instrument, None, save)
         return fig, axes, result
 
-    def noise_test(self, instrument=None, n=200, nthreads=4, save=False):
+    def noise_test(self, instrument=None, n=200, nthreads=4, save=False, planets=()):
         """Is the noise as the likelihood assumes? The scatter of the detections at n velocities without a planet, after subtracting the
-        median model (with its best line scale): the uncertainties of the high-resolution parameters are too small by about this factor. Returns the
+        median model (with its best line scale): the uncertainties of the high-resolution parameters are too small by about this factor.
+        planets: (Kp, dv) of other planet signals in the data, whose velocities are avoided (for injections: the real planet). Returns the
         figure, the axes, and the result of highres_maps.noise_test; saved as noise_test."""
         hr, spectrum, settings, q = self.highres_inputs(instrument)
-        result = highres_maps.noise_test(hr, *spectrum, q['Kp'], q['dv'], n=n, nthreads=nthreads, **settings)
+        result = highres_maps.noise_test(hr, *spectrum, q['Kp'], q['dv'], n=n, nthreads=nthreads, planets=planets, **settings)
         fig, axes = plot_noise_test(result)
         self._save_highres(fig, result, 'noise_test', instrument, None, save)
         return fig, axes, result

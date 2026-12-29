@@ -326,7 +326,8 @@ class load(object):
         #             same Kp, dv, vrot, sigwind, and linescale priors for all high-resolution data). See bear_native.py.
         # highres_settings: one dict for all of them or {ins: dict}: 'phase_function' of the dayside flux ('dayside', default;
         #             None: constant; a function of the phase; or one value per exposure), 'limb_darkening' (default 0) of
-        #             the rotation profile, 'star_smoothing' (km/s; default None) of the stellar spectrum.
+        #             the rotation profile, 'star_smoothing' (km/s) of the stellar spectrum in eclipses (default: 0, but 240 with
+        #             BeAR's likelihood, which does not shift the stellar lines to the velocity of the star).
         # Normal runs save wavelength-space inputs and per-instrument modes.
         # Forward runs only need priors and output location.
         # Model settings (pressure grid, filling/CIA/Rayleigh species, etc.) are saved in setup.txt for every run;
@@ -589,6 +590,13 @@ class load(object):
             if night.mode in OCCULTATION_MODES and self.star_effective_temperature is None:
                 raise ValueError(f'The high-resolution data {ins} (secondary eclipse spectra) require star_effective_temperature.')
         settings = highres_model.normalize_settings(self.highres_settings, self.highres)
+        if not forward and self.code == 'bear-native' and self.bear_settings['likelihood'] == 'bear':
+            smoothed = [ins for ins in sorted(self.highres) if self.highres[ins].mode in OCCULTATION_MODES and settings[ins]['star_smoothing'] is None]
+            for ins in smoothed:
+                settings[ins]['star_smoothing'] = highres_model.BEAR_STAR_SMOOTHING
+            if smoothed:
+                print(f"The stellar spectrum of {', '.join(smoothed)} is smoothed by {highres_model.BEAR_STAR_SMOOTHING:g} km/s, because BeAR's "
+                      "likelihood does not shift the stellar lines to the velocity of the star (highres_settings['star_smoothing']; 0: no smoothing).")
         self._check_highres_priors()
         if not forward:
             self._add_highres_priors()

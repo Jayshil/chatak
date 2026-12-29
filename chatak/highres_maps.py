@@ -117,15 +117,17 @@ def component_scan(night, wavelength, spectrum, Kp, dv=0., n_components=range(1,
     return dict(zip(( 'n_components', 'detection', 'expected', 'scale', 'scale_error', 'loglike' ), map(np.array, zip(*rows))))
 
 
-def noise_tracks(hr, Kp, n=200, dv_range=100., avoid=20., seed=0):
+def noise_tracks(hr, Kp, n=200, dv_range=100., avoid=20., seed=0, planets=()):
     """n random velocity pairs (Kp, dv) of planets similar to the one with this Kp (0.7 to 1.3 times it, both signs), whose
-    velocities stay at least `avoid` km/s away from those of the star and the tellurics in all exposures."""
+    velocities stay at least `avoid` km/s away from those of the star and the tellurics in all exposures; also from those of
+    other planet signals in the data: planets, a list of (Kp, dv), e.g. the real planet if a simulated one was added."""
     rng, out = np.random.default_rng(seed), []
     phase, star = np.sin(2. * np.pi * hr.data.phase), hr.data.v_sys + hr.data.v_bary
     for _ in range(1000 * n):
         a, b = rng.choice([-1., 1.]) * rng.uniform(0.7, 1.3) * Kp, rng.uniform(-dv_range, dv_range)
         v = a * phase + b
-        if min(np.min(np.abs(v)), np.min(np.abs(v + star))) >= avoid:
+        others = [ np.min(np.abs(v - k * phase - d)) for k, d in planets ]
+        if min([np.min(np.abs(v)), np.min(np.abs(v + star))] + others) >= avoid:
             out.append(( a, b ))
             if len(out) == n:
                 break
