@@ -179,7 +179,13 @@ As for the LR data, with `bear_settings['likelihood']`:
 - `highres_stellar_smooth_sigma` (200 in the example) is in pixels of the model grid.
 - Example data `~/BeAR/WASP-77Ab_highres/`: raw IGRINS fluxes, 44 orders × 79 exposures × 1848 pixels, 4 basis vectors
   per order, phases 0.325–0.470, $\mathcal R=45{,}000$, no barycentric velocities, no uncertainties.
-- GPU memory at HR: ~1–2 GB per species and process over H + K (estimate).
+- GPU memory at HR: about 4 GB per process for 4 species over H + K at R = 250,000 (calculated, not measured). BeAR copies each
+  (T, P) point of the opacity tables to the GPU at its first use and never frees it: 185,954 grid points × 4 bytes = 0.74 MB, ~1 MB in
+  the GPU's 2 MB blocks. Draws from the priors use ~2200 points after 100 models and ~2900 after 3000, i.e. 2.3–3 GB; the work arrays
+  and CUDA add ~1 GB. The first stage 6 jobs (31158002, 8 processes) stopped after 13–38 s of sampling for this reason
+  (`GPUassert: out of memory`). The main process also held a copy (chatak computed the live points once more there with static
+  dynesty; fixed), and the pool waited forever for the dead workers (now an error). The job script starts one process per 4.6 GB:
+  6 on 32 GB.
 
 ## 8. Stage 1: `'crosscorr'` for low-resolution depths
 

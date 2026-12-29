@@ -81,6 +81,8 @@ def cached_prior_transform(x):
 class LikelihoodPool(object):
     ## Context manager: with LikelihoodPool(n, loglike, prior_transform) as pool: give pool.loglike,
     ## pool.prior_transform, and pool (for map) to the sampler.
+    check_every = 5.        # seconds between two checks that all workers are alive, while waiting for results
+
     def __init__(self, njobs, loglike, prior_transform, start_method=None):
         self.njobs = self.size = int(njobs)
         self._functions = (loglike, prior_transform)
@@ -91,13 +93,32 @@ class LikelihoodPool(object):
 
     def __enter__(self):
         context = multiprocessing.get_context(self.start_method)
+        if context.get_start_method() == 'fork':
+            ## numba looks through the installed packages at its first compilation. Forked workers that do this at the same
+            ## time share the open files of the main process (zipped packages), and can fail: do it here, before the fork.
+            try:
+                from numba.core.entrypoints import init_all
+                init_all()
+            except Exception:
+                pass
         self.pool = context.Pool(self.njobs, _pool_initializer, self._functions)
+        self._workers = list(getattr(self.pool, '_pool', []))
         ## Also in the main process (used by the sampler outside of the pool, e.g., when restoring a checkpoint).
         _pool_initializer(*self._functions)
         return self
 
     def map(self, F, x):
-        return self.pool.map(F, x, chunksize=1)
+        ## multiprocessing.Pool replaces a worker that ended (e.g., BeAR ends its process if the GPU memory is full), but
+        ## waits forever for the result of its task. Stop with an error instead.
+        result = self.pool.map_async(F, x, chunksize=1)
+        while True:
+            result.wait(self.check_every)
+            if result.ready():
+                return result.get()
+            codes = [ worker.exitcode for worker in self._workers if worker.exitcode is not None ]
+            if codes:
+                raise RuntimeError(f'{len(codes)} of the {self.njobs} sampler processes ended unexpectedly (exit codes {codes}); '
+                                   'see the messages above. If the memory (of the GPU) was full, use fewer processes (nthreads).')
 
     def __exit__(self, exc_type, exc_value, traceback):
         self.pool.terminate()
@@ -2384,15 +2405,16 @@ class fit(object):
                         if arg in kwargs:
                             d_args[arg] = kwargs[arg]
 
-                    # Now define a mock sampler to retrieve variable names:
-                    mock_sampler = DynestySampler(self.loglike,
-                                                  self.prior_transform_r,
-                                                  nfree, **d_args)
-                    # Extract args:
+                    # Extract the arguments of run_nested. This is done without a sampler object if possible: a static sampler
+                    # computes the likelihoods of all live points when it is created, here in the main process (with BeAR on
+                    # the GPU, the main process would then keep its own copy of the opacities in the GPU's memory).
                     try:
+                        args = DynestySampler.run_nested.__code__.co_varnames
+                    except AttributeError:
+                        mock_sampler = DynestySampler(self.loglike,
+                                                      self.prior_transform_r,
+                                                      nfree, **d_args)
                         args = mock_sampler.run_nested.__func__.__code__.co_varnames
-                    except:
-                        args = vars(mock_sampler).keys()
 
                     ds_args = {}
                     # Load ones from kwargs:

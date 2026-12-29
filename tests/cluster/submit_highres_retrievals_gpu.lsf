@@ -14,12 +14,18 @@
 #     9 as 2, with 2.5 times more steps of the sampler (are its default steps enough?)
 # The simulated planets are computed at R = 500,000 and retrieved at R = 250,000.
 #
-# Sampler processes: 8 on GPUs with more than 20 GB, otherwise 4. Each process keeps the opacities of 4 species in the GPU's memory
-# (estimated: ~2.5 GB). If a job fails with a GPU memory error: NPROC=2 bsub < ...
+# Sampler processes: one per 4.6 GB of the GPU's memory, at most 8 (6 on a GPU with 32 GB, 3 with 16 GB). BeAR copies each point of the
+# opacity tables to the GPU when it is first needed, and keeps it: the memory of a process grows during the first minutes, to about 4 GB
+# (R = 250,000, 4 species: ~3000 table points of ~1 MB, and ~1 GB for the rest). With 8 processes, a GPU with 32 GB was full after 30 s.
+# If a job still stops with "GPUassert: out of memory": NPROC=4 bsub < ... (it resumes from its checkpoint, if there is one).
 #
 # Run time (estimated from the GPU check on a V100: 0.12 s per likelihood and process with chatak's likelihood, mostly on the CPU;
-# 0.008 s with BeAR's): 1.5-2.5 million likelihoods, i.e. 6-20 hours with chatak's likelihood, 2-6 hours for 2, 5-14 hours for 9. A job
+# 0.008 s with BeAR's): 1.5-2.5 million likelihoods, i.e. 8-27 hours with chatak's likelihood, 2-6 hours for 2, 5-14 hours for 9. A job
 # that reaches the time limit is not lost: submit it again, and it resumes from its checkpoint (written every 10 minutes).
+#
+# CPU cores (-n 8): one for each sampler process, and one for the main process. The number of sampler processes is NPROC, not -n.
+# GPU: gpuv100 has nodes with 16 GB and with 32 GB; select[gpu32gb] asks for 32 GB (remove that line for other queues). With 16 GB there
+# would only be 3 processes, i.e. twice the run time.
 #
 # Submit from the repository's tests/ folder (edit the queue here, and the environment in cluster/bear_env.sh):
 #     bsub -J "chatak-highres[1,2,5,9]" < cluster/submit_highres_retrievals_gpu.lsf      (the most important ones first)
@@ -29,10 +35,11 @@
 # To start from scratch instead of from the checkpoint: RESTART=1 bsub < ...
 #
 #BSUB -J "chatak-highres[1-9]"
-#BSUB -q gpudtuspace
+#BSUB -q gpuv100
 #BSUB -gpu "num=1:mode=exclusive_process:mps=yes"
 #BSUB -n 8
 #BSUB -R "span[hosts=1]"
+#BSUB -R "select[gpu32gb]"
 #BSUB -R "rusage[mem=8GB]"
 #BSUB -W 24:00
 #BSUB -o chatak-highres_%J_%I.out
@@ -64,7 +71,9 @@ if [ "${RESTART:-0}" = "1" ]; then EXTRA="--restart"; fi
 
 MEMORY="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -n 1)"
 if [ -z "${NPROC:-}" ]; then
-    if [ "$MEMORY" -gt 20000 ]; then NPROC=8; else NPROC=4; fi
+    NPROC=$(( (MEMORY - 2000) / 4600 ))
+    if [ "$NPROC" -gt 8 ]; then NPROC=8; fi
+    if [ "$NPROC" -lt 1 ]; then NPROC=1; fi
 fi
 
 echo "Host: $(hostname); GPU: $(nvidia-smi --query-gpu=name --format=csv,noheader), $MEMORY MiB; configuration $INDEX: $CONFIG; processes: $NPROC"
