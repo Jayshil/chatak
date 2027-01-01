@@ -323,11 +323,13 @@ class load(object):
         #             the names of high-resolution data for other values. (lbl_line_sampling is the same for all instruments.)
         #             code='bear-native': with bear_settings['likelihood'] = 'chatak', all data have the same resolution (250000
         #             by default); with 'bear', BeAR computes the cross-correlation likelihood, too (without clouds, and the
-        #             same Kp, dv, vrot, sigwind, and linescale priors for all high-resolution data). See bear_native.py.
-        # highres_settings: one dict for all of them or {ins: dict}: 'phase_function' of the dayside flux ('dayside', default;
-        #             None: constant; a function of the phase; or one value per exposure), 'limb_darkening' (default 0) of
-        #             the rotation profile, 'star_smoothing' (km/s) of the stellar spectrum in eclipses (default: 0, but 240 with
-        #             BeAR's likelihood, which does not shift the stellar lines to the velocity of the star), and 'noise_factor'
+        #             same Kp, dv, vrot, sigwind, and linescale priors for all high-resolution data; transits only if all
+        #             exposures have the same transit_weight). See bear_native.py.
+        # highres_settings: one dict for all of them or {ins: dict}: 'phase_function' of the dayside flux ('dayside'; None:
+        #             constant; a function of the phase; or one value per exposure. Default: 'dayside', but None with BeAR's
+        #             likelihood, which is wrong if the weights of the exposures change; for the same reason, transits whose
+        #             transit_weight changes are an error with it), 'limb_darkening' (default 0) of the rotation profile,
+        #             'star_smoothing' (km/s) of the stellar spectrum in eclipses (default: 0, but 240 with BeAR's likelihood, which does not shift the stellar lines to the velocity of the star), and 'noise_factor'
         #             (default 1): the log-likelihood of the high-resolution data is divided by it, for noise that is correlated
         #             between pixels. Uncertainties become about sqrt(noise_factor) times larger; it is (the ratio of true to
         #             quoted uncertainties)^2, from injections of planets or about the square of RetrievalPlots.noise_test's factor.
@@ -594,7 +596,17 @@ class load(object):
             if night.mode in OCCULTATION_MODES and self.star_effective_temperature is None:
                 raise ValueError(f'The high-resolution data {ins} (secondary eclipse spectra) require star_effective_temperature.')
         settings = highres_model.normalize_settings(self.highres_settings, self.highres)
-        if not forward and self.code == 'bear-native' and self.bear_settings['likelihood'] == 'bear':
+        bear_likelihood = not forward and self.code == 'bear-native' and self.bear_settings['likelihood'] == 'bear'
+        constant = []
+        for ins in sorted(self.highres):
+            if isinstance(settings[ins]['phase_function'], str) and settings[ins]['phase_function'] == 'default':
+                if bear_likelihood and self.highres[ins].mode in OCCULTATION_MODES:
+                    constant.append(ins)
+                settings[ins]['phase_function'] = None if ins in constant else 'dayside'
+        if constant:
+            print(f"The model of {', '.join(constant)} has no phase function, because BeAR's likelihood only removes the level of the planet "
+                  "signal if it is constant in time (highres_settings['phase_function']).")
+        if bear_likelihood:
             smoothed = [ins for ins in sorted(self.highres) if self.highres[ins].mode in OCCULTATION_MODES and settings[ins]['star_smoothing'] is None]
             for ins in smoothed:
                 settings[ins]['star_smoothing'] = highres_model.BEAR_STAR_SMOOTHING
@@ -612,6 +624,8 @@ class load(object):
             if settings[ins]['phase_function'] is not None and not isinstance(settings[ins]['phase_function'], str):
                 settings[ins]['phase_function'] = None if hr.transmission else [float(value) for value in hr.weight]
                 hr.settings['phase_function'] = settings[ins]['phase_function']
+        if bear_likelihood:
+            self._check_highres_weights()
         self.highres_settings = settings
 
         ranges = { ins: self._highres_range(ins) for ins in self.highres }
@@ -624,6 +638,23 @@ class load(object):
         for ins in self.highres_instruments:
             self.mode[ins] = self.highres[ins].mode
             self.resolution[ins] = self.highres_resolution[ins]
+
+    def _check_highres_weights(self):
+        ## BeAR's likelihood leaves the level of the planet signal (transit depth, continuum of Fp/Fs) in the model. If the weights of the
+        ## exposures change, the time filter does not remove it: false lines at all stellar and telluric lines, which normalised data
+        ## do not have (Notes/high_resolution_retrieval_notes.md, 8f).
+        for ins, hr in sorted(self.highres_models.items()):
+            lo, hi = np.min(hr.weight), np.max(hr.weight)
+            if hi - lo <= highres_model.BEAR_MAX_WEIGHT_CHANGE * np.max(np.abs(hr.weight)):
+                continue
+            reason = ( f"bear_settings['likelihood'] = 'bear' leaves the level of the planet signal in the model, and the time filter only removes "
+                       f"it if all exposures have the same weight, but the {'transit weights' if hr.transmission else 'phase function'} of {ins} "
+                       f"{'go' if hr.transmission else 'goes'} from {lo:.3g} to {hi:.3g}" )
+            if hr.transmission:
+                raise ValueError(f"{reason}. The model would have false signals at the stellar and telluric lines: use "
+                                 "bear_settings['likelihood'] = 'chatak'.")
+            warnings.warn(f"{reason}. This favours too hot planets and too large line scales: use highres_settings['phase_function'] = None "
+                          "(the default with this likelihood), or bear_settings['likelihood'] = 'chatak'.")
 
     def _check_highres_priors(self):
         ## Priors with the name of a high-resolution data set that have no meaning for it, and priors of the high-resolution

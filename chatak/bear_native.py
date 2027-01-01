@@ -79,6 +79,10 @@ Ground-based high-resolution data (highres, see highres_model.py):
           (row_degree=2);
         * keeps the star at rest in the observatory frame (chatak: at v_sys + v_bary), and interpolates linearly. In eclipses,
           the stellar spectrum is therefore smoothed by 240 km/s by default (highres_settings['star_smoothing']).
+      The level that BeAR leaves in the model passes the time filter if the weights of the exposures change: it then looks like a
+      signal at all stellar and telluric lines, which the (normalised) data do not have. Eclipses therefore have no phase
+      function by default (highres_settings['phase_function']; a warning otherwise), and transits whose transit_weight changes
+      (exposures out of transit) are an error: they need route 'chatak'.
       Not possible: clouds (BeAR's high-resolution spectra are always clear), planet velocities beyond ~280 km/s, and
       different velocities, broadening, line scales, noise factors, or resolving powers of several high-resolution data sets.
 """

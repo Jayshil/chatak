@@ -308,7 +308,7 @@ out = data.generate_highres_models()['IGRINS']
 - **Broadening**: rotation profile (Gray 2005) and Gaussian in one kernel, in velocity, on the irregular grid of the model;
   then cubic interpolation at the shifted pixels.
 - **Emission**: $F_p$ and $F_\star$ are broadened separately and shifted with $v_j$ and $v_{\star,j}$ (Eq. 4). $A(\varphi)$ is
-  BeAR's $[(1-\cos2\pi\varphi)/2]^2$ by default (`phase_function=None`: constant). It is 0.53 at $\varphi=0.325$.
+  BeAR's $[(1-\cos2\pi\varphi)/2]^2$ by default (`phase_function=None`: constant; the default with BeAR's likelihood, see 8f). It is 0.53 at $\varphi=0.325$.
 - Likelihood: Eq. 15 with uncertainties, Eq. 16 without. `linescale=None` in `HighResModel.loglike` is Eq. 17.
 - Stellar contamination is not applied to the high-resolution model.
 - Two implementations: `backend='numpy'` (reference) and `'numba'` (default). They agree to 1e-9.
@@ -397,6 +397,7 @@ WASP-77 A b, written again only if the data change): settings, LR data, and one 
 - LR and HR data have their own resolutions.
 - Errors for: clouds; `Kp`, `dv`, `vrot`, `sigwind`, `linescale` priors, resolving powers, or `limb_darkening`/`star_smoothing` that differ
   between HR data sets; velocities beyond ~280 km/s (BeAR's grid ends at 300); more than 512 exposures on the GPU.
+- No phase function by default, and an error for transits whose weights change (8f).
 - The default line scale prior is one for all HR data (`linescale_A_B`).
 - `generate_highres_models` and the plots use a second BeAR object with the `'chatak'` option (built when needed).
 
@@ -566,6 +567,18 @@ spectra are normalised, so they have no such signal. chatak's likelihood removes
 
 With a constant weight, $\hat S_{ji}$ x level is a combination of the removed patterns; with $W_j$ it is not. **BeAR's likelihood must not be used for transits with
 exposures out of transit** (see also section 8c), nor for eclipses with a phase function.
+
+**In the code** (2027-01-01), for `code='bear-native'` with `'likelihood': 'bear'` (fits only; forward runs and the other likelihoods are unchanged):
+- Eclipses: `highres_settings['phase_function']` is None by default (a message says so). One that changes in time can be given, with a warning; restored runs keep theirs.
+- Transits: an error if `transit_weight` changes by more than 0.1% of its maximum.
+- `Retrieval_highres.py --phase-function dayside|none`; default: none with BeAR's likelihood (folder tag `_nophase`), dayside with chatak's. Simulated planets always have the dayside one.
+- Single likelihoods of the real planet (laptop, `--check`) without phase function: 351.6 (chatak's) and 354.3 (BeAR's), and the changes with each parameter agree to 1.3. With
+  the dayside one, BeAR's likelihood prefers hotter planets (+20 for +200 K) and larger line scales (+21 for +0.2).
+- The simulated transits of `test_highres_native.py` now have constant weights. BeAR's and chatak's ln L differ by up to 0.8 there (R = 100,000), and by 0.2 at 45,000: BeAR computes line profiles on
+  its grid points, and its grid cannot be finer than the opacity tables (~0.7 km/s). Before, this was hidden by the level, which made ln L ~ -580 instead of -25.
+
+**Jobs 11 to 13** (written 2027-01-01, not yet run): 11: job 1 without phase function; 12: job 2 without phase function (replaces 2 and 9); 13: job 8 with the noise factor 2. All in gpuv100.
+Questions: does 12 agree with 11 and the paper; is the 3000 K solution gone; is ln Z of 11 higher than that of 1 (335.2); are Kp, dv, and the line scale of 13 within ~1 sigma.
 
 **`highres_settings['noise_factor']`** (2027-01-01; default 1): $\ln\mathcal L_{\rm HR}$ of a data set is divided by it. All codes. Errors grow by about its square root, so it is the square of
 the ratio (true / quoted uncertainty). With BeAR's likelihood, which only returns LR + HR, the LR points get the weight $f$ and the sum is divided by $f$; one value for all HR data.

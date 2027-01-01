@@ -17,6 +17,11 @@ quadratic from the filtered spectra, and leaves the level of the planet signal i
 velocity of the star, they must be smoothed out, as in BeAR's example (--star-smoothing, default 240 km/s with bear): with sharp lines,
 very hot planets (3000 to 60,000 K) had the highest likelihoods.
 
+--phase-function dayside: the planet signal grows towards the eclipse as [(1 - cos 2 pi phase) / 2]^2; none: the same in all exposures (then
+the line scale is relative to the average brightness in the night). Default: dayside with chatak's likelihood, none with BeAR's: because it
+leaves the level of the planet signal in the model, it is wrong if this level changes in time (too hot planets, too large line scales).
+The simulated planets always have the dayside phase function.
+
 Free parameters (13): H2O, CO, CO2, CH4; the six of the Madhusudhan & Seager (2009) temperature profile (Tref is the temperature at the
 top of the atmosphere, as T0 in the papers); Kp, dv, and the line scale. The priors are those of the BeAR paper (arXiv:2611.08489), which
 also has 13CO, H2S, NH3 and HCN; these can be added with --species (if there are opacities: 13CO is 13C16O).
@@ -91,6 +96,8 @@ def parse_args():
     parser.add_argument('--likelihood', choices=['chatak', 'bear'], default='chatak')
     parser.add_argument('--star-smoothing', type=float, default=None, help='extra smoothing (sigma, km/s) of the stellar spectrum; '
                         'default: 0 with chatak, 240 with bear (as in its example)')
+    parser.add_argument('--phase-function', choices=['dayside', 'none'], default=None, help='brightness of the planet in the model as a '
+                        'function of phase; default: dayside with chatak, none (constant) with bear')
     parser.add_argument('--noise-factor', type=float, default=1., help='the log-likelihood of the high-resolution data is divided by this '
                         'number, for correlated noise (default 1: independent pixels; about 2 for this night)')
     parser.add_argument('--components', type=int, default=4, help='number of time patterns removed from each order')
@@ -113,6 +120,8 @@ def parse_args():
     args = parser.parse_args()
     if args.star_smoothing is None:
         args.star_smoothing = BEAR_STAR_SMOOTHING if args.likelihood == 'bear' else 0.
+    if args.phase_function is None:
+        args.phase_function = 'none' if args.likelihood == 'bear' else 'dayside'
     if args.joint and args.data == 'wasp77':
         parser.error('--joint uses a simulated low-resolution spectrum: use it with --data injection or white.')
     if not {'H2O', 'CO'} <= set(args.species):
@@ -126,6 +135,7 @@ def tag(args):
         name += f'_Kp{args.track[0]:g}_dv{args.track[1]:g}' + ( '_joint' if args.joint else '' )
     return ( f'{name}_{args.likelihood}_n{args.components}_R{args.resolution}' + ( '_gpu' if args.gpu else '' )
              + ( '' if args.star_smoothing == 0. else f'_star{args.star_smoothing:g}' )
+             + ( '' if args.phase_function == 'dayside' else '_nophase' )
              + ( '' if args.noise_factor == 1. else f'_f{args.noise_factor:g}' )
              + ( '' if args.slices is None else f'_slices{args.slices}' )
              + ( '' if args.species == ['H2O', 'CO', 'CO2', 'CH4'] else '_' + '-'.join(args.species) ) )
@@ -161,15 +171,16 @@ def setup(args, night, pout, resolution, likelihood, depth=None, truth=None, pri
                        'Kp': prior('uniform', [Kp - 20., Kp + 20.]), 'dv': prior('uniform', [dv - 20., dv + 20.]),
                        'linescale_IGRINS': prior('loguniform', [0.01, 100.])})
         priors.update({ name: prior('fixed', value) for name, value in FIXED.items() })
-    ## The simulated planet always has the sharp stellar lines
+    ## The simulated planet always has the sharp stellar lines and the phase function
     smoothing = args.star_smoothing if truth is None else 0.
+    phase_function = 'dayside' if truth is not None or args.phase_function == 'dayside' else None
     opacities, has_cia = opacity_settings()
     star = stellar_grid(os.path.join(HERE, 'Analysis', 'HighResStar'), os.path.join(data_folder(), 'PHOENIX_5605_4.33_bear.dat'))
     if likelihood == 'bear' and depth is not None:
         resolution = {'LR': 100000, 'IGRINS': resolution}
     low = {} if depth is None else dict(wavelength={'LR': LR_WAVE}, depth={'LR': depth}, depth_err={'LR': np.full(LR_WAVE.size, LR_ERROR)})
     return load(**low, mode='occultations', priors=priors, pout=pout, highres={'IGRINS': night}, code='bear-native', resolution=resolution,
-                highres_settings={'star_smoothing': smoothing, 'noise_factor': args.noise_factor},
+                highres_settings={'star_smoothing': smoothing, 'phase_function': phase_function, 'noise_factor': args.noise_factor},
                 pressure_range=[-6, 2.6], petit_vmr=True, filling_species={'H2': 0.5, 'He': 0.085114}, cia=['H2--H2', 'H2--He'] if has_cia else [],
                 star_effective_temperature=TEFF, bear_settings=dict(opacities, use_gpu=args.gpu, likelihood=likelihood, stellar_grid=star,
                                                                     star_logg=4.33, star_metallicity=0.))

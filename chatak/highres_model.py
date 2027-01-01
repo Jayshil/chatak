@@ -44,7 +44,8 @@ _GRID_STEP = 0.25
 MIN_OVERSAMPLING = 4.
 
 HIGHRES_DEFAULTS = {
-    'phase_function': 'dayside',    # occultations: A_j; 'dayside', None (1), a function of phase, or one value per exposure
+    'phase_function': 'default',    # occultations: A_j; 'dayside', None (1), a function of phase, or one value per exposure.
+                                    # 'default': 'dayside', or None with BeAR's likelihood (code='bear-native')
     'limb_darkening': 0.,           # linear limb darkening coefficient of the rotation profile
     'star_smoothing': None,         # occultations: extra Gaussian smoothing (sigma, km/s) of the stellar flux; None: 0, or
                                     # BEAR_STAR_SMOOTHING with BeAR's likelihood
@@ -56,6 +57,10 @@ HIGHRES_DEFAULTS = {
 ## the velocity of the star. Sharp lines at the wrong velocity leave a signal that favours much too hot planets (see
 ## Notes/high_resolution_retrieval_notes.md, 8f). The value is that of BeAR's example: 200 grid points at R = 250,000.
 BEAR_STAR_SMOOTHING = 240.
+
+## BeAR's likelihood leaves the level of the planet signal in the model. The time filter removes it only if the weights of the exposures
+## (phase function, transit weight) are constant: larger relative changes than this are an error (transits) or give a warning (eclipses).
+BEAR_MAX_WEIGHT_CHANGE = 1e-3
 
 ## Priors of the high-resolution model with their defaults (None: needed). Each can have instrument suffixes (dv_IGRINS).
 PARAMETERS = {'Kp': None, 'dv': 0., 'vrot': 0., 'sigwind': 0., crosscorr.LINE_SCALE: 1.}
@@ -81,7 +86,7 @@ def _check_settings(settings, where):
     if isinstance(factor, (bool, str)) or not np.isscalar(factor) or not ( np.isfinite(factor) and factor > 0. ):
         raise ValueError(f"highres_settings['noise_factor'] must be a positive number, not {factor!r}{where}.")
     out['noise_factor'] = float(factor)
-    if isinstance(out['phase_function'], str) and out['phase_function'] != 'dayside':
+    if isinstance(out['phase_function'], str) and out['phase_function'] not in ('default', 'dayside'):
         raise ValueError(f"highres_settings['phase_function'] must be 'dayside', None, a function, or one value per exposure, "
                          f"not {out['phase_function']!r}{where}.")
     return out
@@ -280,6 +285,8 @@ class HighResModel(object):
         self.backend = backend or ( 'numpy' if numba is None else 'numba' )
         self.sigma_inst = C_KMS / data.resolving_power * FWHM_TO_SIGMA
         self.transmission = data.mode == 'transmission'
+        if isinstance(self.settings['phase_function'], str):
+            self.settings['phase_function'] = 'dayside'
         self.weight = data.transit_weight if self.transmission else self._phase_weight(self.settings['phase_function'])
 
         ## The used pixels of all orders, one after the other

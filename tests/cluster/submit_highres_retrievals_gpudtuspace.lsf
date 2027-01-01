@@ -1,10 +1,10 @@
 #!/bin/bash
-# High-resolution retrievals in the queue gpudtuspace: configurations 2, 3, 4 and 10. The others run in gpuv100. All explanations
+# High-resolution retrievals in the queue gpudtuspace: only needed if gpuv100 is full, where 11 to 13 run by default. Give the configuration. All explanations
 # (configurations, memory, run times) are in cluster/submit_highres_retrievals_gpu.lsf.
 # Submit from the repository's tests/ folder:
-#     bsub < cluster/submit_highres_retrievals_gpudtuspace.lsf
+#     bsub -J "chatak-highres[13]" < cluster/submit_highres_retrievals_gpudtuspace.lsf
 #
-#BSUB -J "chatak-highres[2-4,10]"
+#BSUB -J "chatak-highres[13]"
 #BSUB -q gpudtuspace
 #BSUB -gpu "num=1:mode=exclusive_process:mps=yes"
 #BSUB -n 8
