@@ -470,6 +470,108 @@ mean IGRINS spectrum are at +2 km/s, which agrees with the file's $v_{\rm sys}$ 
   real planet was in the data; it is now avoided (`planets` of `noise_tracks`).
 - The noise factors of 2 and 9 (3.5, 4.2) are mostly an offset of the mean (-3.3, -4.0; scatter 1.2), from the signals that do not move.
 
+**Results of jobs 6, 7, 8 and of 9 with the smoothed star (2026-12-30)**, V100 32 GB, 6 processes: 4.8 h (6), 5.0 h (7), 6.7 h (8).
+
+| | 6: injection (injected) | 7: white noise (injected) | 8: injection, HR + LR (injected) | 9: real planet, `'bear'`, star 240 km/s |
+|---|---|---|---|---|
+| log H2O | -3.57 (+1.09 -0.40) (-3.7) | -3.70 (+0.47 -0.25) (-3.7) | -3.76 ± 0.09 (-3.7) | -3.94 (+0.17 -0.13) |
+| log CO | -5.08 (+1.03 -2.92) (-3.7) | -3.79 (+0.49 -0.35) (-3.7) | -3.62 ± 0.20 (-3.7) | -3.79 (+0.23 -0.20) |
+| C/O | 0.22 (+0.09 -0.15) (0.5) | 0.45 ± 0.11 (0.5) | 0.58 ± 0.09 (0.5) | 0.58 ± 0.08 |
+| T(0.1 bar) | 1933 (+230 -208) (1846) | 2074 (+252 -141) (1846) | 1845 (+343 -15) (1846) | 1999 (+98 -91) |
+| log line scale | 0.29 ± 0.50 (0) | 0.00 ± 0.27 (0) | 0.060 ± 0.033 (0) | 0.67 ± 0.07 |
+| Kp, dv | -150.3 ± 1.7, 49.9 ± 1.0 (-150, 50) | -198.6 ± 1.4, -20.3 ± 0.8 (-200, -20) | -197.4 ± 1.4, -21.1 ± 0.8 (-200, -20) | 191.6 ± 1.0, -6.8 ± 0.6 |
+| ln Z; highest ln L; ln L of the injected values | 113.4; 136.5; 121.8 | 156.0; 178.8; 173.7 | -276.2; -247.5; -252.1 | 387.8; 415.6 |
+| noise factor | 1.68 ± 0.08 | 1.20 ± 0.06 | 1.70 ± 0.09 | 1.45 ± 0.07 |
+
+Deviation of the injected values in Gaussian sigma, from their quantile in the posterior (right for lopsided posteriors, unlike the column
+`(med-inj)/sigma` of the summaries). $f$: $\ln\mathcal L_{\rm HR}$ divided by $f$, calculated by re-weighting the saved nested samples:
+
+| Job, $f$ | H2O | CO | T(0.1 bar) | Kp | dv | line scale | C/O | rms of 10 |
+|---|---|---|---|---|---|---|---|---|
+| 7 (white), 1 | 0.0 | 0.3 | -1.6 | -1.2 | 0.5 | 0.0 | 0.5 | 0.9 |
+| 5, 1 | 0.3 | -0.4 | 2.1 | -1.8 | 1.5 | -2.4 | -0.7 | 1.5 |
+| 5, 2 | 0.1 | -0.4 | 1.7 | -1.4 | 1.2 | -1.9 | -0.5 | 1.2 |
+| 5, 2.9 | 0.0 | -0.3 | 1.4 | -1.2 | 1.0 | -1.7 | -0.4 | 1.0 |
+| 6, 1 | -0.3 | 1.2 | -0.4 | 0.2 | 0.1 | -0.5 | **3.5** | 1.2 |
+| 6, 2 | -0.6 | 1.1 | -0.4 | 0.0 | 0.2 | -0.5 | 2.7 | 1.0 |
+| 6, 2.9 | -0.8 | 1.0 | -0.4 | 0.0 | 0.2 | -0.4 | 2.3 | 0.9 |
+| 8 (joint), 1 | 0.7 | -0.4 | 0.1 | -1.9 | 1.5 | -1.7 | -0.9 | 1.0 |
+
+(The 10 are H2O, CO, T at 0.01, 0.1 and 1 bar, Kp, dv, line scale, C/O, [(C+O)/H]; they are not independent, and 5 and 8 have the same HR data.)
+- **7: the method is unbiased with white noise.**
+- **5**: the offsets of T and the line scale are 2.1 and 2.4 sigma, not 3.9 and 4.4 as given above.
+- **6**: H2O, temperatures, and velocities are right. CO is not detected at these velocities (2 sigma at the planet, 4 sigma peaks elsewhere in its map),
+  and C/O is wrong by 3.5 sigma: the noise problem in its clearest form.
+- **8**: LR data fix the line scale (error 0.03 instead of 0.26 dex) and the temperatures at 0.01-0.1 bar. 22% of the posterior is a second family of
+  profiles with T(0.1 bar) of ~2200 K and the same ln L, hence the lopsided error. The parameters that only HR determines (Kp, dv) and the line scale are 1.5-1.9 sigma off.
+- **9** agrees with job 1 and the published values in H2O, CO, C/O, Kp, dv; lnZ 388 (paper: 382). Its temperatures and line scale are not reliable:
+  (1) without its lines, its best model still gains 60 of 408 in ln L in BeAR's likelihood (chatak's: -9 of 341); (2) the sampler did not find the best solution, although
+  it had 40 slices: the ~3000 K model of the first job 9 has ln L = 434.5 in the same smoothed likelihood, the best model of the new run 408.2 (laptop, both).
+  The weight of the hot solution could not be measured (re-weighting the first job 9: ln Z ~ 391, one effective sample; new job 9, same way: 386).
+  In chatak's likelihood the order is right: job 1's best model 357.5, new 9 340.6, first 9 330.4. So `'chatak'` is the one for results, `'bear'` a cross-check.
+
+**Correlated-noise correction** (to be decided): divide $\ln\mathcal L_{\rm HR}$ by $f\approx2$, which makes the errors ~1.4 times larger. The noise test gives 1.7 for
+the injections, but also 1.2 with white noise; 1.7 / 1.2 = 1.4, as in the 50 injections below. With $f=2$ the rms deviation is 1.2 (job 5) and 1.0 (job 6).
+What it does to the joint fit could not be found by re-weighting job 8 (too few samples in the region of the new posterior): it needs a new run.
+
+**Results of jobs 2 (star smoothed), 3, 4, 10 (2026-12-31)**, real planet, V100 32 GB, 6 processes: 0.7 h (2), 5.8 h (3), 4.1 h (4), 14.6 h (10).
+
+| | 1: reference | 10: 40 slices | 4: R = 125,000 | 3: 8 components | 2: BeAR's likelihood |
+|---|---|---|---|---|---|
+| log H2O | -3.89 (+0.13 -0.12) | -3.90 (+0.14 -0.12) | -3.92 (+0.14 -0.10) | -3.88 (+0.13 -0.11) | -3.95 (+0.18 -0.13) |
+| log CO | -3.90 (+0.16 -0.14) | -3.89 (+0.20 -0.18) | -3.92 (+0.22 -0.19) | -3.91 (+0.22 -0.23) | -3.79 (+0.23 -0.19) |
+| C/O | 0.49 (+0.09 -0.06) | 0.51 ± 0.08 | 0.50 ± 0.08 | 0.48 ± 0.11 | 0.59 ± 0.08 |
+| T(0.01 bar) | 1606 (+85 -147) | 1605 (+87 -110) | 1590 (+90 -125) | 1577 (+88 -87) | 1948 (+81 -77) |
+| T(0.1 bar) | 1794 (+184 -111) | 1779 (+144 -98) | 1785 (+258 -96) | 1806 (+275 -98) | 2004 (+105 -91) |
+| log line scale | 0.31 ± 0.42 | 0.24 (+0.46 -0.28) | 0.20 (+0.44 -0.24) | 0.12 (+0.25 -0.17) | 0.67 ± 0.07 |
+| Kp, dv | 191.6 ± 0.9, -6.7 ± 0.5 | 191.4 ± 0.9, -6.6 ± 0.6 | 191.8 ± 1.1, -6.8 ± 0.7 | 191.8 ± 1.0, -6.9 ± 0.6 | 191.6 ± 1.0, -6.7 ± 0.6 |
+| ln Z; highest ln L | 335.2; 363.3 | 334.9; 361.9 | 335.0; 362.5 | 301.8; 328.3 (other data) | 387.3; 415.6 |
+| noise factor | 1.54 | 1.53 | 1.51 | 1.42 | 1.42 |
+
+- **10**: ln Z and posteriors as in 1, so the default steps are enough with chatak's likelihood. The errors differ by 5-25% between the runs (up to ~45% for the slope a1).
+- **4**: no difference at R = 125,000; the run is 40% faster. chatak warns that the lines are not well sampled (R < 4 x 45,000).
+- **3**: 8 components give the same result.
+- **2** = new job 9 (all within 0.1 sigma), so both missed the 3000 K solution (ln L 434.5 against 408.2 on the laptop). T(0.01 bar) is 340 K (2.4 sigma) hotter than in 1: the phase function (below).
+
+**Cause of the hot planets with BeAR's likelihood (2026-12-31; replaces the explanation by the star alone above): the phase function.**
+Our runs used chatak's default `phase_function='dayside'` (weight 0.53 to 0.98 in this night); BeAR's paper did not (its Sect. 5.2), and smoothed the star.
+BeAR's likelihood leaves the level of the planet in the model. With a constant weight the time filter removes it; with a growing one,
+$W_j\hat S_{ji}$ x level stays, a slow change of the star and telluric lines that fits leftovers in the data and grows with the brightness of the planet. Real
+spectra are normalised, so they have no such signal. chatak's likelihood removes the level, and can use a phase function. ln L (laptop), model / same model without lines:
+
+| Likelihood, star, phase function | best model of job 1 | 3000 K model (first 9) | best model of new 9 |
+|---|---|---|---|
+| BeAR, 240 km/s, dayside (jobs 2, 9) | 377 / 18 | 435 / 65 | 408 / 60 |
+| BeAR, 240 km/s, none (the paper) | 335 / 0 | 350 / 0 | 323 / 0 |
+| BeAR, sharp, none | 338 / 0 | 353 / 0 | 326 / 0 |
+| chatak, sharp, dayside (job 1) | 358 / 0 | 330 / -37 | 341 / -9 |
+| chatak, 240 km/s, dayside, level not removed | 376 / 17 | 424 / 54 | 400 / 51 |
+| BeAR, 240 km/s, none, best line scale | 376 | 379 | 372 |
+| chatak, sharp, none, best line scale | 374 | 377 | 368 |
+
+- The jobs 2 and 9 (all runs) should be repeated without phase function. The paper's T(0.1 bar) is 1816 (+86 -71) K, log line scale 0.25 (+0.74 -0.38): like job 1.
+- Without phase function the 3000 K model is still as good as job 1's (+3; neither was fitted with this setting): only new retrievals can tell its weight.
+- The data prefer no phase function: job 1's model gains 17 in chatak's likelihood (best line scale 0.69 instead of 0.98). To be tested with a retrieval.
+- Choice of $f$: (rms of deviation / error)$^2$ from injections at many velocities (`Check_highres_uncertainties.py`): 1.40$^2$ = 2.0 here; BeAR's paper: rms ~1.7 from 4
+  injections ($f$ ~ 3). It cannot be a free parameter of $\ln\mathcal L_{\rm HR}/f$: the likelihood would always choose the smallest $f$.
+
+**What the filter leaves of a planet without lines** (2027-01-01; WASP-77 A b night, 4 patterns, `process` of a constant p; noise 6115 ppm per pixel):
+
+| Signal | level left in the model (BeAR's likelihood) | level removed (chatak's) |
+|---|---|---|
+| 1000 ppm, no phase function | 0.000 ppm | 0.000 ppm |
+| 1000 ppm, dayside phase function | 6.8 ppm (expected detection 2.7 sigma) | 0.000 ppm |
+| the same with the line scale 4.7 of jobs 2 and 9 | 32 ppm (12.6 sigma; $\Delta\ln\mathcal L=60$ is 11 sigma) | 0.000 ppm |
+| 15,000 ppm, transit in the middle half of the night | 739 ppm (290 sigma) | 0.000 ppm |
+
+With a constant weight, $\hat S_{ji}$ x level is a combination of the removed patterns; with $W_j$ it is not. **BeAR's likelihood must not be used for transits with
+exposures out of transit** (see also section 8c), nor for eclipses with a phase function.
+
+**`highres_settings['noise_factor']`** (2027-01-01; default 1): $\ln\mathcal L_{\rm HR}$ of a data set is divided by it. All codes. Errors grow by about its square root, so it is the square of
+the ratio (true / quoted uncertainty). With BeAR's likelihood, which only returns LR + HR, the LR points get the weight $f$ and the sum is divided by $f$; one value for all HR data.
+LR data (also with `'crosscorr'`) are not changed. Maps and detections stay in units of white noise; `noise_test` returns `remaining` = factor / $\sqrt f$.
+`Retrieval_highres.py --noise-factor 2` (folder tag `_f2`).
+
 Published results for this night:
 
 | | BeAR's paper (2026) | Smith et al. 2024a | Line et al. 2021 |
@@ -548,7 +650,7 @@ Tests: tests/test_highres_maps.py (9).
 | 3 | HR model and likelihood in chatak (numpy reference, then numba), `generate_highres_models()` | implemented 2026-12-28 |
 | 4 | Joint and HR-only fits with `code='bear'` and `'petit'`; LR results must not change | implemented 2026-12-28; no complete retrieval yet |
 | 5 | HR in `bear-native` with both likelihood options; checked against each other and `code='bear'` | implemented 2026-12-28; GPU check passed 2026-12-28 |
-| 6 | Validation on the cluster: WASP-77 A b emission, injection tests, model resolution | scripts and uncertainty check done 2026-12-28 (section 8f); cluster retrievals to be run |
+| 6 | Validation on the cluster: WASP-77 A b emission, injection tests, model resolution | jobs 1, 5-9 done and evaluated 2026-12-30 (section 8f); 2, 3, 4, 10 on 2026-12-31 |
 | 7 | Diagnostics and plots: $K_p$–$\Delta v$ maps, trails, dependence on the number of components, noise test | implemented 2026-12-28 (section 8g) |
 | Later | smearing within exposures, JWST time series as HR data | |
 

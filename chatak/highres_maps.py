@@ -8,6 +8,7 @@ scale alpha is close to  lnL = alpha X - alpha^2 Y / 2,   X = sum q f G / sigma^
     best line scale   X / Y  +-  Y^-1/2
     detection         X / sqrt(Y): the best line scale in units of its uncertainty (its sign included). Its square is twice the
                       highest lnL. Without a planet, it is 0 +- 1 IF the noise of the pixels is independent.
+The detections and uncertainties here are always for independent pixels (without highres_settings['noise_factor'], which only changes lnL).
 """
 import copy
 from concurrent.futures import ThreadPoolExecutor
@@ -143,7 +144,8 @@ def noise_test(hr, wavelength, spectrum, Kp, dv=0., vrot=0., sigwind=0., linesca
     noise_tracks(hr, Kp, **kwargs)).
 
     Returns a dict: factor: the scatter of the detections there. It is 1 if the pixels are independent; correlated noise and
-    residuals of the star and the tellurics make it larger, and the uncertainties of a fit are too small by about this factor;
+    residuals of the star and the tellurics make it larger, and the uncertainties of a fit with noise_factor = 1 are too small by about this factor;
+    remaining: factor / sqrt(noise_factor of hr), the same for the fit with hr's settings;
     factor_error; mean; detections and tracks; correlation: of the residuals of neighbouring pixels (1, 2, ... pixels apart)."""
     if hr.backend == 'numpy':
         raise ImportError('The noise test needs the numba package.')
@@ -168,5 +170,5 @@ def noise_test(hr, wavelength, spectrum, Kp, dv=0., vrot=0., sigwind=0., linesca
         pairs = hr.data.good[:, lag:] & hr.data.good[:, :-lag]
         correlation.append(np.sum(z[:, :, lag:] * z[:, :, :-lag] * pairs[:, None]) / ( np.sum(pairs) * hr.data.n_exposures ))
     factor = float(np.sqrt(np.mean(detection**2)))
-    return {'factor': factor, 'factor_error': factor / np.sqrt(2. * detection.size), 'mean': float(np.mean(detection)), 'detection': detection,
+    return {'factor': factor, 'remaining': factor / np.sqrt(hr.settings['noise_factor']), 'factor_error': factor / np.sqrt(2. * detection.size), 'mean': float(np.mean(detection)), 'detection': detection,
             'Kp': tracks[0], 'dv': tracks[1], 'correlation': np.array(correlation), 'linescale': float(linescale)}

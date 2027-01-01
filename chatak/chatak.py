@@ -327,7 +327,11 @@ class load(object):
         # highres_settings: one dict for all of them or {ins: dict}: 'phase_function' of the dayside flux ('dayside', default;
         #             None: constant; a function of the phase; or one value per exposure), 'limb_darkening' (default 0) of
         #             the rotation profile, 'star_smoothing' (km/s) of the stellar spectrum in eclipses (default: 0, but 240 with
-        #             BeAR's likelihood, which does not shift the stellar lines to the velocity of the star).
+        #             BeAR's likelihood, which does not shift the stellar lines to the velocity of the star), and 'noise_factor'
+        #             (default 1): the log-likelihood of the high-resolution data is divided by it, for noise that is correlated
+        #             between pixels. Uncertainties become about sqrt(noise_factor) times larger; it is (the ratio of true to
+        #             quoted uncertainties)^2, from injections of planets or about the square of RetrievalPlots.noise_test's factor.
+        #             It is a constant, not a free parameter (a fit would always choose the smallest value).
         # Normal runs save wavelength-space inputs and per-instrument modes.
         # Forward runs only need priors and output location.
         # Model settings (pressure grid, filling/CIA/Rayleigh species, etc.) are saved in setup.txt for every run;

@@ -435,7 +435,9 @@ def plot_noise_test(result):
     ax.set_xlim(-limit, limit)
     ax.set_xlabel(r'Detection without a planet [$\sigma$, white noise]')
     ax.set_ylabel('Probability density')
-    ax.set_title(rf'Uncertainties too small by a factor of {factor:.2f} $\pm$ {result["factor_error"]:.2f}')
+    ratio = result.get('remaining', factor) / factor        # (1 / sqrt(noise_factor of the fit))
+    ax.set_title(rf'True / quoted uncertainties: {factor * ratio:.2f} $\pm$ {ratio * result["factor_error"]:.2f}'
+                 + ( '' if ratio == 1. else f' (noise factor {ratio**-2:.3g})' ))
     ax.legend(loc='upper left')
     lag = 1 + np.arange(result['correlation'].size)
     corr.axhline(0., color=INK2, lw=0.8)
@@ -1457,7 +1459,8 @@ class RetrievalPlots(object):
 
     def noise_test(self, instrument=None, n=200, nthreads=4, save=False, planets=()):
         """Is the noise as the likelihood assumes? The scatter of the detections at n velocities without a planet, after subtracting the
-        median model (with its best line scale): the uncertainties of the high-resolution parameters are too small by about this factor.
+        median model (with its best line scale): the uncertainties of the high-resolution parameters are too small by about this factor
+        (result['remaining']: after the noise_factor of the fit, see highres_settings).
         planets: (Kp, dv) of other planet signals in the data, whose velocities are avoided (for injections: the real planet). Returns the
         figure, the axes, and the result of highres_maps.noise_test; saved as noise_test."""
         hr, spectrum, settings, q = self.highres_inputs(instrument)

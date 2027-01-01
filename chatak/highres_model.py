@@ -48,6 +48,8 @@ HIGHRES_DEFAULTS = {
     'limb_darkening': 0.,           # linear limb darkening coefficient of the rotation profile
     'star_smoothing': None,         # occultations: extra Gaussian smoothing (sigma, km/s) of the stellar flux; None: 0, or
                                     # BEAR_STAR_SMOOTHING with BeAR's likelihood
+    'noise_factor': 1.,             # f: lnL is divided by it, so the uncertainties are about sqrt(f) times larger. For noise that
+                                    # is correlated between pixels, which the likelihood takes as independent (1: independent)
 }
 
 ## Default star_smoothing (km/s) of occultations with BeAR's likelihood (code='bear-native'), which does not shift the stellar lines to
@@ -75,6 +77,10 @@ def _check_settings(settings, where):
         raise ValueError(f"highres_settings['limb_darkening'] must be between 0 and 1, not {out['limb_darkening']}{where}.")
     if out['star_smoothing'] is not None and not out['star_smoothing'] >= 0.:
         raise ValueError(f"highres_settings['star_smoothing'] must be >= 0 (km/s) or None{where}.")
+    factor = out['noise_factor']
+    if isinstance(factor, (bool, str)) or not np.isscalar(factor) or not ( np.isfinite(factor) and factor > 0. ):
+        raise ValueError(f"highres_settings['noise_factor'] must be a positive number, not {factor!r}{where}.")
+    out['noise_factor'] = float(factor)
     if isinstance(out['phase_function'], str) and out['phase_function'] != 'dayside':
         raise ValueError(f"highres_settings['phase_function'] must be 'dayside', None, a function, or one value per exposure, "
                          f"not {out['phase_function']!r}{where}.")
@@ -256,7 +262,7 @@ class HighResModel(object):
 
     data        HighResData with a filter; it is not changed, and has to stay as it is
     backend     'numba' (default, if installed) or 'numpy'
-    settings    phase_function, limb_darkening, star_smoothing: see HIGHRES_DEFAULTS
+    settings    phase_function, limb_darkening, star_smoothing, noise_factor: see HIGHRES_DEFAULTS
 
     The planet spectrum is given as wavelength (micron, vacuum, ascending; any spacing) and spectrum (ppm, not convolved): the
     transit depth, or Fp/Fs with star_flux, the stellar flux at the same wavelengths (any unit)."""
@@ -441,13 +447,13 @@ class HighResModel(object):
                           self._ncomp if time_filter else np.zeros_like(self._ncomp), self._poly, self._inverse)
 
     def loglike_from_sums(self, cross, power, linescale=1.):
-        """lnL of each spectrum (orders, exposures). linescale=None: the line scale that maximises the likelihood of each
+        """lnL of each spectrum (orders, exposures), divided by the noise_factor of the settings. linescale=None: the line scale that maximises the likelihood of each
         spectrum (Zucker 2003; it does not depend on the depths of the lines, nor on their sign)."""
         if linescale is None:
             change = -np.divide(cross**2, power, out=np.zeros(power.shape), where=power > 0)
         else:
             change = linescale**2 * power - 2. * linescale * cross
-        return -0.5 * self.n_pixels[:, None] * np.log1p(change / self.chi2_null)
+        return -0.5 / self.settings['noise_factor'] * self.n_pixels[:, None] * np.log1p(change / self.chi2_null)
 
     def loglike(self, wavelength, spectrum, Kp, dv=0., vrot=0., sigwind=0., linescale=1., star_flux=None):
         """Log-likelihood of the night (0: a planet without lines)."""

@@ -80,7 +80,7 @@ Ground-based high-resolution data (highres, see highres_model.py):
         * keeps the star at rest in the observatory frame (chatak: at v_sys + v_bary), and interpolates linearly. In eclipses,
           the stellar spectrum is therefore smoothed by 240 km/s by default (highres_settings['star_smoothing']).
       Not possible: clouds (BeAR's high-resolution spectra are always clear), planet velocities beyond ~280 km/s, and
-      different velocities, broadening, line scales, or resolving powers of several high-resolution data sets.
+      different velocities, broadening, line scales, noise factors, or resolving powers of several high-resolution data sets.
 """
 import copy
 import hashlib
@@ -706,7 +706,7 @@ class NativeRetrieval(object):
     def _plan_highres(self, data):
         ## Route 'bear' with high-resolution data: the checks of what BeAR's likelihood cannot do, and BeAR's velocity
         ## broadening module (it only acts on the high-resolution spectrum).
-        self.highres_data = {}
+        self.highres_data, self.highres_noise_factor = {}, 1.
         if not self.use_folder:
             return
         hint = "; use bear_settings['likelihood'] = 'chatak'"
@@ -720,11 +720,11 @@ class NativeRetrieval(object):
             different = [f'{name} priors' for name in highres_model.PARAMETERS if names[ins].get(name) != names[first].get(name)]
             if data.highres[ins].resolving_power != data.highres[first].resolving_power:
                 different.append('resolving powers')
-            different += [f"highres_settings['{key}']" for key in ('limb_darkening', 'star_smoothing')
+            different += [f"highres_settings['{key}']" for key in ('limb_darkening', 'star_smoothing', 'noise_factor')
                           if models[ins].settings[key] != models[first].settings[key]]
             if different:
                 raise BeARNativeError(f"With bear_settings['likelihood'] = 'bear', all high-resolution data have the same velocities, "
-                                      f"broadening, and line scale, but {first} and {ins} have different "
+                                      f"broadening, line scale, and noise factor, but {first} and {ins} have different "
                                       f"{', '.join(different)}{hint}.")
         used = [data.highres[ins].wavelength[data.highres[ins].good] for ins in self.highres]
         limits = ( min(np.min(w) for w in used) * ( 1. - BEAR_HIGHRES_VELOCITY / highres_model.C_KMS ),
@@ -745,6 +745,7 @@ class NativeRetrieval(object):
 
         ## chatak's stellar flux has the resolution of the instrument; BeAR smooths it with sigma in points of its grid.
         settings = models[first].settings
+        self.highres_noise_factor = settings['noise_factor']
         sigma = np.hypot(models[first].sigma_inst, settings['star_smoothing'] or 0.)
         self.star_smoothing_points = float(sigma / highres_model.C_KMS * self.highres_resolution)
         self.highres_names = dict(names[first])
@@ -958,8 +959,9 @@ class NativeRetrieval(object):
                 _write_file(folder + response, f'#filter response of {obs["name"]}\n\n#detector type\n{detector}\n' + ''.join(
                     f'{w!r} {v!r}\n' for w, v in zip(wavelength.tolist(), values.tolist())))
             columns = [obs['lower'], obs['upper'], obs['data'], obs['error']]
-            if obs['fwhm'] is not None:
-                columns += [np.asarray(obs['fwhm'], dtype=float), obs['weight']]
+            if obs['fwhm'] is not None or np.any(obs['weight'] != 1.):
+                ## (a fwhm of 0: no convolution)
+                columns += [np.zeros(obs['weight'].size) if obs['fwhm'] is None else np.asarray(obs['fwhm'], dtype=float), obs['weight']]
             _write_file(folder + f'data_{k + 1}.dat',
                         f'#observation\n#name\n{obs["name"]}\n\n#type\nband-spectroscopy\n\n#filter response\n{response}\n\n'
                         '#lower upper data error (fwhm weight)\n' + ''.join(
@@ -972,11 +974,12 @@ class NativeRetrieval(object):
 
     def _padded_observations(self):
         ## The observations as BeAR gets them: with padding bins (likelihood weight 0) of the width of the outermost bins
-        ## at both ends when convolving.
+        ## at both ends when convolving. BeAR returns the sum of the log-likelihoods of the low- and high-resolution data, which
+        ## loglike divides by the noise factor of the latter: the weights of the low-resolution data cancel this for them.
         out = []
         for obs in self.observations:
             lower, upper, data, error = obs['lower'], obs['upper'], obs['data'], obs['error']
-            weight = np.ones(lower.size)
+            weight = np.full(lower.size, self.highres_noise_factor)
             if obs['padded']:
                 lower, upper = ( np.concatenate([[2 * lower[0] - upper[0]], lower, [upper[-1]]]),
                                  np.concatenate([[lower[0]], upper, [2 * upper[-1] - lower[-1]]]) )
@@ -1313,7 +1316,7 @@ class NativeRetrieval(object):
             return None
         log_like = self.retrieval.computeLikelihood(vector)
         ## BeAR returns -1e30 for the models it rejects
-        return None if log_like <= -1e30 else float(log_like)
+        return None if log_like <= -1e30 else float(log_like) / self.highres_noise_factor
 
     @property
     def structure_object(self):

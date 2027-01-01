@@ -91,6 +91,8 @@ def parse_args():
     parser.add_argument('--likelihood', choices=['chatak', 'bear'], default='chatak')
     parser.add_argument('--star-smoothing', type=float, default=None, help='extra smoothing (sigma, km/s) of the stellar spectrum; '
                         'default: 0 with chatak, 240 with bear (as in its example)')
+    parser.add_argument('--noise-factor', type=float, default=1., help='the log-likelihood of the high-resolution data is divided by this '
+                        'number, for correlated noise (default 1: independent pixels; about 2 for this night)')
     parser.add_argument('--components', type=int, default=4, help='number of time patterns removed from each order')
     parser.add_argument('--species', nargs='+', default=['H2O', 'CO', 'CO2', 'CH4'])
     parser.add_argument('--gpu', action='store_true', help='BeAR on the GPU (with nthreads > 1: needs MPS)')
@@ -124,6 +126,7 @@ def tag(args):
         name += f'_Kp{args.track[0]:g}_dv{args.track[1]:g}' + ( '_joint' if args.joint else '' )
     return ( f'{name}_{args.likelihood}_n{args.components}_R{args.resolution}' + ( '_gpu' if args.gpu else '' )
              + ( '' if args.star_smoothing == 0. else f'_star{args.star_smoothing:g}' )
+             + ( '' if args.noise_factor == 1. else f'_f{args.noise_factor:g}' )
              + ( '' if args.slices is None else f'_slices{args.slices}' )
              + ( '' if args.species == ['H2O', 'CO', 'CO2', 'CH4'] else '_' + '-'.join(args.species) ) )
 
@@ -166,7 +169,7 @@ def setup(args, night, pout, resolution, likelihood, depth=None, truth=None, pri
         resolution = {'LR': 100000, 'IGRINS': resolution}
     low = {} if depth is None else dict(wavelength={'LR': LR_WAVE}, depth={'LR': depth}, depth_err={'LR': np.full(LR_WAVE.size, LR_ERROR)})
     return load(**low, mode='occultations', priors=priors, pout=pout, highres={'IGRINS': night}, code='bear-native', resolution=resolution,
-                highres_settings={'star_smoothing': smoothing},
+                highres_settings={'star_smoothing': smoothing, 'noise_factor': args.noise_factor},
                 pressure_range=[-6, 2.6], petit_vmr=True, filling_species={'H2': 0.5, 'He': 0.085114}, cia=['H2--H2', 'H2--He'] if has_cia else [],
                 star_effective_temperature=TEFF, bear_settings=dict(opacities, use_gpu=args.gpu, likelihood=likelihood, stellar_grid=star,
                                                                     star_logg=4.33, star_metallicity=0.))
@@ -330,7 +333,7 @@ def plots(res, args):
 
 def highres_plots(figures, args):
     """Velocity maps, trail, dependence on the time patterns, and noise test (chatak/highres_maps.py), and calibrated_errors.txt: the
-    uncertainties of the retrieval, and multiplied by the factor of the noise test."""
+    uncertainties of the retrieval, and multiplied by the factor of the noise test (the part that --noise-factor does not include)."""
     threads, q = max(args.nthreads, 4), figures.data.highres_parameters('IGRINS', figures.median_parameters)
     figures.velocity_map(nthreads=threads, save=True)
     for species in ('H2O', 'CO'):
@@ -338,13 +341,14 @@ def highres_plots(figures, args):
     figures.trail(save=True)
     figures.components(save=True)
     _, _, test = figures.noise_test(nthreads=threads, save=True, planets=[REAL_PLANET] if args.data == 'injection' else ())
-    lines = [f'# scatter of the detections without a planet: {test["factor"]:.2f} +- {test["factor_error"]:.2f} (1 for independent pixels)',
+    lines = [f'# scatter of the detections without a planet: {test["factor"]:.2f} +- {test["factor_error"]:.2f} (1 for independent pixels)'
+             + ( '' if args.noise_factor == 1. else f'; {test["remaining"]:.2f} after the noise factor of the fit, {args.noise_factor:g}' ),
              f'# {"parameter":<16s} {"median":>10s} {"+1sigma":>10s} {"-1sigma":>10s} {"+calibrated":>12s} {"-calibrated":>12s}']
     if args.joint:
         lines.insert(1, '# (joint fit: the factor only applies to what the high-resolution data determine)')
     for name, values in derived(figures.posterior, args.species).items():
         q16, q50, q84 = np.percentile(values, [16, 50, 84])
-        lines.append(f'{name.replace(" ", "_"):<18s} {q50:10.5g} {q84 - q50:10.3g} {q50 - q16:10.3g} {test["factor"] * ( q84 - q50 ):12.3g} {test["factor"] * ( q50 - q16 ):12.3g}')
+        lines.append(f'{name.replace(" ", "_"):<18s} {q50:10.5g} {q84 - q50:10.3g} {q50 - q16:10.3g} {test["remaining"] * ( q84 - q50 ):12.3g} {test["remaining"] * ( q50 - q16 ):12.3g}')
     print('\n'.join(lines))
     with open(os.path.join(figures.pout, 'calibrated_errors.txt'), 'w') as f:
         f.write('\n'.join(lines) + '\n')
