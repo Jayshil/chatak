@@ -12,6 +12,13 @@ cluster/submit_highres_retrievals_gpu.lsf.
 --joint (injection, white) adds a simulated low-resolution eclipse spectrum of the same planet (1.5-2.4 micron, 40 ppm per bin).
 The simulated planet is computed at --truth-resolution, and retrieved at --resolution.
 
+--transit (injection, white): a transit instead of an eclipse. The exposures of the night get phases around 0 (79 exposures in 4.8 hours, with a
+transit of 3 hours in the middle, trapezoidal), and the simulated planet is like HD 209458 b (TRANSIT_FIXED, TRANSIT_TRUTHS): isothermal, H2O and
+CO, a grey cloud deck at 10 mbar, and its whole transit depth, lines and level. The noise, the tellurics, and the star are those of WASP-77 A (its
+planet is still in the data of 'injection', as weak emission lines at other velocities). Free parameters (9): the four species, the temperature,
+the pressure of the cloud top, Kp, dv, and the line scale; with --joint (the transit depths at 1.5-2.4 micron) also Rp/Rs. Only chatak's
+likelihood: BeAR's is wrong for nights with exposures out of transit.
+
 --likelihood chatak: chatak's likelihood of BeAR's spectra; bear: BeAR's own (it keeps the star at rest, always subtracts a
 quadratic from the filtered spectra, and leaves the level of the planet signal in the model). Because BeAR's stellar lines are not at the
 velocity of the star, they must be smoothed out, as in BeAR's example (--star-smoothing, default 240 km/s with bear): with sharp lines,
@@ -34,6 +41,8 @@ Expected results:
       (the BeAR paper finds an rms of 1.5-2.2 sigma; see also Check_highres_uncertainties.py).
     - --slices 40: the same posteriors and lnZ as without it. If lnZ is lower and the uncertainties are larger, the sampler takes too few
       steps (as in the 'regressors' fit of Retrieval_crosscorr_injection.py), and the other retrievals need --slices as well.
+    - --transit: the same as for the eclipses. Kp has large uncertainties (the velocity of the planet changes by only ~30 km/s in the transit) and is
+      correlated with dv; temperature, line scale, cloud top, and abundances are correlated without low-resolution data.
     - joint: smaller uncertainties of the line scale, the temperatures, and the abundances.
 
 Other modes:
@@ -46,6 +55,7 @@ Other modes:
 Examples:
     python Retrieval_highres.py --data wasp77 --gpu
     python Retrieval_highres.py --data injection --track -200 -20 --joint --gpu
+    python Retrieval_highres.py --transit --data white --gpu
     python Retrieval_highres.py --data wasp77 --gpu --plots
     python Retrieval_highres.py --compare
 
@@ -74,6 +84,11 @@ REAL_PLANET = (191.6, -6.7)                         # Kp and dv of the real plan
 FIXED = {'surfgrav': 10.**3.474, 'rprs': 0.130202, 'rst': 0.91, 'refP': 0.1, 'log10Pset': -6., 'vrot': 4.52}
 ## The injected planet: about the published atmosphere (T = 1685, 1845, and 2040 K at 0.01, 0.1 and 1 bar)
 TRUTHS = {'line-logH2O': -3.7, 'line-logCO': -3.7, 'Tref': 1400., 'log10P1': 0., 'log10P2': -2., 'log10P3': 1., 'a1': 0.545, 'a2': 0.7}
+## --transit: phases of the exposures (period 3.52 days: 4.8 hours), contacts of the transit, and the planet
+TRANSIT_PHASES, TRANSIT_HALF, TRANSIT_INGRESS = (-0.0285, 0.0285), 0.0178, 0.005
+TRANSIT_FIXED = {'surfgrav': 933., 'rprs': 0.1209, 'rst': 1.16, 'refP': 0.01, 'vrot': 2.}
+TRANSIT_TRUTHS = {'line-logH2O': -3.3, 'line-logCO': -3.3, 'isotemp': 1400., 'ctp': 1e-2}
+TRACKS = {False: (-200., -20.), True: (145., -20.)} # default velocities of the simulated planet (eclipse, transit), km/s
 ABSENT = -12.                                       # log10 mixing ratio of the species that are not injected
 PRESSURES = (0.01, 0.1, 1.)                         # bar, for the temperatures in the tables
 LR_WAVE, LR_ERROR = np.linspace(1.5, 2.4, 90), 40.  # micron, ppm
@@ -91,8 +106,10 @@ PUBLISHED = {
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--data', choices=['wasp77', 'injection', 'white'], default='wasp77')
-    parser.add_argument('--track', type=float, nargs=2, default=(-200., -20.), metavar=('KP', 'DV'), help='velocities of the simulated planet, km/s')
-    parser.add_argument('--joint', action='store_true', help='with a simulated low-resolution eclipse spectrum')
+    parser.add_argument('--transit', action='store_true', help='simulated transit (with --data injection or white)')
+    parser.add_argument('--track', type=float, nargs=2, default=None, metavar=('KP', 'DV'), help='velocities of the simulated planet, km/s '
+                        '(default: -200 -20; with --transit 145 -20)')
+    parser.add_argument('--joint', action='store_true', help='with a simulated low-resolution spectrum')
     parser.add_argument('--likelihood', choices=['chatak', 'bear'], default='chatak')
     parser.add_argument('--star-smoothing', type=float, default=None, help='extra smoothing (sigma, km/s) of the stellar spectrum; '
                         'default: 0 with chatak, 240 with bear (as in its example)')
@@ -118,6 +135,9 @@ def parse_args():
     parser.add_argument('--plots', action='store_true', help='figures of the high-resolution data for a finished retrieval')
     parser.add_argument('--compare', action='store_true', help='table of the finished retrievals')
     args = parser.parse_args()
+    if args.transit and ( args.data == 'wasp77' or args.likelihood == 'bear' or args.phase_function or args.star_smoothing ):
+        parser.error("--transit needs --data injection or white, and --likelihood chatak; it has no phase function and no stellar spectrum.")
+    args.track = list(args.track or TRACKS[args.transit])
     if args.star_smoothing is None:
         args.star_smoothing = BEAR_STAR_SMOOTHING if args.likelihood == 'bear' else 0.
     if args.phase_function is None:
@@ -130,7 +150,7 @@ def parse_args():
 
 
 def tag(args):
-    name = args.data
+    name = ( 'transit_' if args.transit else '' ) + args.data
     if args.data != 'wasp77':
         name += f'_Kp{args.track[0]:g}_dv{args.track[1]:g}' + ( '_joint' if args.joint else '' )
     return ( f'{name}_{args.likelihood}_n{args.components}_R{args.resolution}' + ( '_gpu' if args.gpu else '' )
@@ -145,9 +165,13 @@ def data_folder():
     return os.path.join(os.path.expanduser(os.environ['BEAR_PATH']), 'WASP-77Ab_highres')
 
 
-def observed_night():
+def observed_night(transit=False):
     from chatak import HighResData
-    night = HighResData.from_bear_file(os.path.join(data_folder(), 'WASP-77Ab_IGRINS_em.dat'), mode='occultations', name='IGRINS')
+    settings = dict(mode='occultations')
+    if transit:
+        phase = np.linspace(*TRANSIT_PHASES, 79)
+        settings = dict(mode='transmission', phase=phase, transit_weight=np.clip(( TRANSIT_HALF - np.abs(phase) ) / TRANSIT_INGRESS, 0., 1.))
+    night = HighResData.from_bear_file(os.path.join(data_folder(), 'WASP-77Ab_IGRINS_em.dat'), name='IGRINS', **settings)
     return night.mask(min_transmission=0.3, edges=20, outliers=10)
 
 
@@ -166,36 +190,48 @@ def setup(args, night, pout, resolution, likelihood, depth=None, truth=None, pri
     else:
         Kp, dv = ( KP_REF, 0. ) if args.data == 'wasp77' else args.track
         priors = { 'line-log' + species: prior('uniform', [-12., -0.3]) for species in args.species }
-        priors.update({'Tref': prior('uniform', [500., 2500.]), 'log10P1': prior('uniform', [-5.5, 2.5]), 'log10P2': prior('uniform', [-5.5, 2.5]),
-                       'log10P3': prior('uniform', [-2., 2.]), 'a1': prior('uniform', [0.02, 2.]), 'a2': prior('uniform', [0.02, 2.]),
-                       'Kp': prior('uniform', [Kp - 20., Kp + 20.]), 'dv': prior('uniform', [dv - 20., dv + 20.]),
+        if args.transit:
+            priors.update({'isotemp': prior('uniform', [500., 2500.]), 'ctp': prior('loguniform', [1e-6, 1e2])})
+        else:
+            priors.update({'Tref': prior('uniform', [500., 2500.]), 'log10P1': prior('uniform', [-5.5, 2.5]), 'log10P2': prior('uniform', [-5.5, 2.5]),
+                           'log10P3': prior('uniform', [-2., 2.]), 'a1': prior('uniform', [0.02, 2.]), 'a2': prior('uniform', [0.02, 2.])})
+        width = 60. if args.transit else 20.
+        priors.update({'Kp': prior('uniform', [Kp - width, Kp + width]), 'dv': prior('uniform', [dv - 20., dv + 20.]),
                        'linescale_IGRINS': prior('loguniform', [0.01, 100.])})
-        priors.update({ name: prior('fixed', value) for name, value in FIXED.items() })
+        priors.update({ name: prior('fixed', value) for name, value in ( TRANSIT_FIXED if args.transit else FIXED ).items() })
+        if args.transit and args.joint:
+            priors['rprs'] = prior('uniform', [0.9 * TRANSIT_FIXED['rprs'], 1.1 * TRANSIT_FIXED['rprs']])
     ## The simulated planet always has the sharp stellar lines and the phase function
     smoothing = args.star_smoothing if truth is None else 0.
     phase_function = 'dayside' if truth is not None or args.phase_function == 'dayside' else None
     opacities, has_cia = opacity_settings()
-    star = stellar_grid(os.path.join(HERE, 'Analysis', 'HighResStar'), os.path.join(data_folder(), 'PHOENIX_5605_4.33_bear.dat'))
+    bear = dict(opacities, use_gpu=args.gpu, likelihood=likelihood)
+    if args.transit:
+        special = dict(highres_settings={'noise_factor': args.noise_factor})
+    else:
+        star = stellar_grid(os.path.join(HERE, 'Analysis', 'HighResStar'), os.path.join(data_folder(), 'PHOENIX_5605_4.33_bear.dat'))
+        bear.update(stellar_grid=star, star_logg=4.33, star_metallicity=0.)
+        special = dict(star_effective_temperature=TEFF, highres_settings={'star_smoothing': smoothing, 'phase_function': phase_function,
+                                                                          'noise_factor': args.noise_factor})
     if likelihood == 'bear' and depth is not None:
         resolution = {'LR': 100000, 'IGRINS': resolution}
     low = {} if depth is None else dict(wavelength={'LR': LR_WAVE}, depth={'LR': depth}, depth_err={'LR': np.full(LR_WAVE.size, LR_ERROR)})
-    return load(**low, mode='occultations', priors=priors, pout=pout, highres={'IGRINS': night}, code='bear-native', resolution=resolution,
-                highres_settings={'star_smoothing': smoothing, 'phase_function': phase_function, 'noise_factor': args.noise_factor},
-                pressure_range=[-6, 2.6], petit_vmr=True, filling_species={'H2': 0.5, 'He': 0.085114}, cia=['H2--H2', 'H2--He'] if has_cia else [],
-                star_effective_temperature=TEFF, bear_settings=dict(opacities, use_gpu=args.gpu, likelihood=likelihood, stellar_grid=star,
-                                                                    star_logg=4.33, star_metallicity=0.))
+    return load(**low, mode='transmission' if args.transit else 'occultations', priors=priors, pout=pout, highres={'IGRINS': night},
+                code='bear-native', resolution=resolution, bear_settings=bear, **special,
+                pressure_range=[-6, 2.6], petit_vmr=True, filling_species={'H2': 0.5, 'He': 0.085114}, cia=['H2--H2', 'H2--He'] if has_cia else [])
 
 
 def truth_values(args):
     values = { 'line-log' + species: ABSENT for species in args.species }
-    return {**values, **TRUTHS, **FIXED, 'Kp': args.track[0], 'dv': args.track[1], 'linescale_IGRINS': 1.}
+    planet = {**TRANSIT_TRUTHS, **TRANSIT_FIXED} if args.transit else {**TRUTHS, **FIXED}
+    return {**values, **planet, 'Kp': args.track[0], 'dv': args.track[1], 'linescale_IGRINS': 1.}
 
 
 def make_night(args, out):
     """The high-resolution data (filtered) and the low-resolution depths (None if there are none) of this configuration. Simulated data
     are saved in simulated.npz, which is used again if the job is resumed."""
     from chatak import model
-    night = observed_night()
+    night = observed_night(args.transit)
     if args.data == 'wasp77':
         return filter_night(night, args), None
     path = os.path.join(out, 'simulated.npz')
@@ -269,13 +305,18 @@ def check(args, out):
         p.update({'Kp': KP_REF, 'dv': -6.})
     best = loglike(m, p)
     lines.append(f'lnL {best:.2f}; changes:')
-    for name, step in (('line-logH2O', 0.3), ('line-logCO', 0.3), ('Tref', 200.), ('a1', 0.1), ('Kp', 5.), ('dv', 3.), ('linescale_IGRINS', 0.2)):
+    profile = (('isotemp', 200.), ('ctp', 0.005)) if args.transit else (('Tref', 200.), ('a1', 0.1))
+    for name, step in (('line-logH2O', 0.3), ('line-logCO', 0.3), *profile, ('Kp', 5.), ('dv', 3.), ('linescale_IGRINS', 0.2)):
         lines.append(f'    {name:17s} -{step:g}: {loglike(m, {**p, name: p[name] - step}) - best:8.1f}    +{step:g}: '
                      f'{loglike(m, {**p, name: p[name] + step}) - best:8.1f}')
     rng, times, values = np.random.default_rng(0), [], []
     for _ in range(12):
-        q = { **p, **{ 'line-log' + s: rng.uniform(-12., -0.3) for s in args.species }, 'Tref': rng.uniform(500., 2500.), 'log10P1': rng.uniform(-5.5, 2.5),
-              'log10P2': rng.uniform(-5.5, 2.5), 'log10P3': rng.uniform(-2., 2.), 'a1': rng.uniform(0.02, 2.), 'a2': rng.uniform(0.02, 2.) }
+        q = { **p, **{ 'line-log' + s: rng.uniform(-12., -0.3) for s in args.species } }
+        if args.transit:
+            q.update({'isotemp': rng.uniform(500., 2500.), 'ctp': 10.**rng.uniform(-6., 2.)})
+        else:
+            q.update({'Tref': rng.uniform(500., 2500.), 'log10P1': rng.uniform(-5.5, 2.5), 'log10P2': rng.uniform(-5.5, 2.5),
+                      'log10P3': rng.uniform(-2., 2.), 'a1': rng.uniform(0.02, 2.), 'a2': rng.uniform(0.02, 2.)})
         t0 = time.time()
         values.append(loglike(m, q))
         times.append(time.time() - t0)
@@ -291,12 +332,16 @@ def derived(samples, species):
     """The parameters of the tables, from samples or single values of the retrieved parameters."""
     from chatak.bear_utils import madhu_seager_2009
     get = lambda name: np.atleast_1d(np.asarray(samples[name], dtype=float))
-    out = { name: get(name) for name in ['line-log' + s for s in species] + ['Tref', 'log10P1', 'log10P2', 'log10P3', 'a1', 'a2'] }
-    pressures = np.logspace(-6, 2.6, 173)
-    columns = [ out[name] for name in ('log10P1', 'log10P2', 'log10P3', 'Tref', 'a1', 'a2') ]
-    T = np.array([ madhu_seager_2009(pressures, [-6., p1, p2, p3, -6.], t, [a1, a2], [0.5, 0.5]) for p1, p2, p3, t, a1, a2 in zip(*columns) ])
-    for pressure in PRESSURES:
-        out[f'T({pressure:g} bar)'] = np.array([ np.interp(np.log10(pressure), np.log10(pressures), t) for t in T ])
+    out = { 'line-log' + s: get('line-log' + s) for s in species }
+    if 'isotemp' in samples:                # --transit (rprs is only free in joint fits)
+        out.update({'isotemp': get('isotemp'), 'log10(ctp)': np.log10(get('ctp'))}, **( {'rprs': get('rprs')} if 'rprs' in samples else {} ))
+    else:
+        out.update({ name: get(name) for name in ('Tref', 'log10P1', 'log10P2', 'log10P3', 'a1', 'a2') })
+        pressures = np.logspace(-6, 2.6, 173)
+        columns = [ out[name] for name in ('log10P1', 'log10P2', 'log10P3', 'Tref', 'a1', 'a2') ]
+        T = np.array([ madhu_seager_2009(pressures, [-6., p1, p2, p3, -6.], t, [a1, a2], [0.5, 0.5]) for p1, p2, p3, t, a1, a2 in zip(*columns) ])
+        for pressure in PRESSURES:
+            out[f'T({pressure:g} bar)'] = np.array([ np.interp(np.log10(pressure), np.log10(pressures), t) for t in T ])
     out.update({'Kp': get('Kp'), 'dv': get('dv'), 'log10(linescale)': np.log10(get('linescale_IGRINS'))})
     x = { s: 10.**out['line-log' + s] for s in species }
     zero = np.zeros_like(out['Kp'])
@@ -351,7 +396,7 @@ def highres_plots(figures, args):
         figures.velocity_map(species=species, Kp=q['Kp'] + np.arange(-96., 97., 8.), dv=q['dv'] + np.arange(-99., 100., 3.), nthreads=threads, save=True)
     figures.trail(save=True)
     figures.components(save=True)
-    _, _, test = figures.noise_test(nthreads=threads, save=True, planets=[REAL_PLANET] if args.data == 'injection' else ())
+    _, _, test = figures.noise_test(nthreads=threads, save=True, planets=[REAL_PLANET] if args.data == 'injection' and not args.transit else ())
     lines = [f'# scatter of the detections without a planet: {test["factor"]:.2f} +- {test["factor_error"]:.2f} (1 for independent pixels)'
              + ( '' if args.noise_factor == 1. else f'; {test["remaining"]:.2f} after the noise factor of the fit, {args.noise_factor:g}' ),
              f'# {"parameter":<16s} {"median":>10s} {"+1sigma":>10s} {"-1sigma":>10s} {"+calibrated":>12s} {"-calibrated":>12s}']

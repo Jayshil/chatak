@@ -31,7 +31,8 @@ def main():
     from chatak import RetrievalPlots, highres_maps
     from chatak.highres_model import HighResModel
     out = os.path.join(HERE, 'Analysis', 'HighResMaps')
-    settings = argparse.Namespace(data='wasp77', species=['H2O', 'CO'], gpu=args.gpu)
+    settings = argparse.Namespace(data='wasp77', species=['H2O', 'CO'], gpu=args.gpu,
+                                  star_smoothing=0., phase_function='dayside', noise_factor=1., transit=False, joint=False)
     night, t0 = observed_night().filter(n_components=4), time.time()
     data = setup(settings, night, os.path.join(out, 'retrieval'), args.resolution, 'chatak')
 

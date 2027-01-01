@@ -15,6 +15,9 @@
 #    11 as 1, without phase function (the planet is equally bright in all exposures)
 #    12 as 2, without phase function (as the BeAR paper)
 #    13 as 8, with the noise factor 2 (the high-resolution log-likelihood is divided by 2, for the correlated noise)
+#    14 simulated transit with white noise (a planet like HD 209458 b, Kp = 145, dv = -20 km/s; 9 free parameters)
+#    15 simulated transit in the real night, noise factor 2
+#    16 as 15, together with a simulated low-resolution transmission spectrum (10 free parameters)
 # 1 to 10 are finished; 2 and 9 have the dayside phase function, with which BeAR's likelihood is wrong (see 8f in the notes): 12 replaces them.
 # 2, 9 and 12 smooth the stellar spectrum by 240 km/s, as BeAR's example does.
 # The simulated planets are computed at R = 500,000 and retrieved at R = 250,000.
@@ -25,14 +28,14 @@
 # If a job still stops with "GPUassert: out of memory": NPROC=4 bsub < ... (it resumes from its checkpoint, if there is one).
 #
 # Run time (first runs, 6 processes on a V100 with 32 GB; 1.0-1.6 million likelihoods, 5.5 million for 9): 5.6-6.9 hours with chatak's
-# likelihood, 1 hour for 2, 3 hours for 9, 15 hours for 10. Estimates: 11 and 13: 6-7 hours each, 12: 1-2 hours. A job
+# likelihood, 1 hour for 2, 3 hours for 9, 15 hours for 10. Estimates: 11 and 13: 6-7 hours each, 12: 1-2 hours, 14 to 16: 3-7 hours each. A job
 # that reaches the time limit is not lost: submit it again, and it resumes from its checkpoint (written every 10 minutes).
 #
 # CPU cores (-n 8): one for each sampler process, and one for the main process. The number of sampler processes is NPROC, not -n.
 # GPU: gpuv100 has nodes with 16 GB and with 32 GB; select[gpu32gb] asks for 32 GB. With 16 GB there
 # would only be 3 processes, i.e. twice the run time.
 #
-# Submit from the repository's tests/ folder (11, 12 and 13, in gpuv100):
+# Submit from the repository's tests/ folder (11 to 16, in gpuv100):
 #     bsub < cluster/submit_highres_retrievals_gpu.lsf
 # cluster/submit_highres_retrievals_gpudtuspace.lsf is the same for the queue gpudtuspace, if gpuv100 is full (the common part of both is
 # cluster/highres_retrievals_job.sh).
@@ -42,7 +45,7 @@
 #     python Retrieval_highres.py --compare
 # To start from scratch instead of from the checkpoint: RESTART=1 bsub < ...
 #
-#BSUB -J "chatak-highres[11-13]"
+#BSUB -J "chatak-highres[11-16]"
 #BSUB -q gpuv100
 #BSUB -gpu "num=1:mode=exclusive_process:mps=yes"
 #BSUB -n 8

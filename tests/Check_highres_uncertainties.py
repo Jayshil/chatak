@@ -32,7 +32,8 @@ SHARED = {}
 def spectra(night, out):
     """The spectrum of the planet and its derivatives: {name: spectrum}, with the wavelengths and the star."""
     from chatak import model
-    args = argparse.Namespace(data='injection', track=(0., 0.), species=['H2O', 'CO'], gpu=False)
+    args = argparse.Namespace(data='injection', track=(0., 0.), species=['H2O', 'CO'], gpu=False,
+                                  star_smoothing=0., phase_function='dayside', noise_factor=1., transit=False, joint=False)
     truth = {**TRUTHS, **FIXED, 'Kp': 0., 'dv': 0., 'linescale_IGRINS': 1.}
     wide = { name: {'distribution': 'uniform', 'hyperparameters': [-limit, limit]} for name, limit in (('Kp', 260.), ('dv', 120.)) }
     m = model(setup(args, night, os.path.join(out, 'model'), 250000, 'chatak', truth=truth, priors=wide))

@@ -578,7 +578,15 @@ exposures out of transit** (see also section 8c), nor for eclipses with a phase 
   its grid points, and its grid cannot be finer than the opacity tables (~0.7 km/s). Before, this was hidden by the level, which made ln L ~ -580 instead of -25.
 
 **Jobs 11 to 13** (written 2027-01-01, not yet run): 11: job 1 without phase function; 12: job 2 without phase function (replaces 2 and 9); 13: job 8 with the noise factor 2. All in gpuv100.
-Questions: does 12 agree with 11 and the paper; is the 3000 K solution gone; is ln Z of 11 higher than that of 1 (335.2); are Kp, dv, and the line scale of 13 within ~1 sigma.
+**Jobs 14 to 16: simulated transits** (`Retrieval_highres.py --transit`, written 2027-01-02, not yet run; also gpuv100). All retrievals before were eclipses.
+- Night: that of WASP-77 A b (real noise, tellurics, star) with new phases: 79 exposures in 4.8 h around a 3 h transit (period 3.52 d, trapezoidal weights from 0 to 1).
+- Planet: like HD 209458 b, isothermal (1400 K), log H2O = log CO = -3.3, grey deck at 10 mbar, Kp = 145, dv = -20 km/s. Its whole depth (1.5%) is in the data, so the removal of the level is tested, too.
+- 14: white noise; 15: real noise, noise factor 2; 16: 15 with transit depths at 1.5-2.4 micron (40 ppm) and free Rp/Rs. Free: 4 species, T, cloud top, Kp, dv, line scale.
+- Laptop: detection 26 sigma at the injected velocities; with white noise ln L is highest at the injected dv and line scale. WASP-77 A b is still in the data of 15 and 16, 65 to 180 km/s away
+  from the planet: it can make the factor of their noise test a little too large (1.7 instead of 1.4-1.5).
+- Questions: 14 within ~2 sigma; 15 and 16 too (with the noise factor); does 16 remove the degeneracies between T, cloud top, line scale and abundances.
+
+Questions for 11 to 13: does 12 agree with 11 and the paper; is the 3000 K solution gone; is ln Z of 11 higher than that of 1 (335.2); are Kp, dv, and the line scale of 13 within ~1 sigma.
 
 **`highres_settings['noise_factor']`** (2027-01-01; default 1): $\ln\mathcal L_{\rm HR}$ of a data set is divided by it. All codes. Errors grow by about its square root, so it is the square of
 the ratio (true / quoted uncertainty). With BeAR's likelihood, which only returns LR + HR, the LR points get the weight $f$ and the sum is divided by $f$; one value for all HR data.

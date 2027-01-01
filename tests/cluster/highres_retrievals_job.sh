@@ -23,6 +23,9 @@ CONFIGS=(
     "--data wasp77 --likelihood chatak --phase-function none"
     "--data wasp77 --likelihood bear --phase-function none"
     "--data injection --track -200 -20 --joint --noise-factor 2"
+    "--transit --data white"
+    "--transit --data injection --noise-factor 2"
+    "--transit --data injection --joint --noise-factor 2"
 )
 INDEX="${LSB_JOBINDEX:-1}"
 CONFIG="${CONFIGS[$((INDEX - 1))]}"
